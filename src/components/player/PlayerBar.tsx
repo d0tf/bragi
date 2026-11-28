@@ -22,7 +22,7 @@ import {
   PlayButton,
   Text,
 } from '@/components/ui';
-import { formatTime } from '@/lib/tauri';
+import { cleanArtistName, formatTime } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { QualityPreference } from '@/types/bragi';
 
@@ -48,6 +48,7 @@ export function PlayerBar() {
   const libraryData = useAppStore((s) => s.libraryData);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
   const openStage = useAppStore((s) => s.openStage);
+  const openArtist = useAppStore((s) => s.openArtist);
   const setQueueOpen = useAppStore((s) => s.setQueueOpen);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const toggleLikeTrack = useAppStore((s) => s.toggleLikeTrack);
@@ -134,13 +135,28 @@ export function PlayerBar() {
         ? Volume1
         : Volume2;
 
+  const handleBarClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (!track) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, a, [data-no-stage-toggle]')) return;
+    if (lyricsOpen && stageMode === 'cover') {
+      setLyricsOpen(false);
+    } else {
+      openStage('cover');
+    }
+  };
+
   return (
     <footer
       onWheel={handleWheelVolume}
-      className="h-20 shrink-0 bg-bg-deep border-t border-hairline relative z-40 px-4 grid grid-cols-[minmax(180px,1fr)_auto_minmax(max-content,1fr)] items-center gap-4"
+      onClick={handleBarClick}
+      className={`h-20 shrink-0 bg-bg-deep border-t border-hairline relative z-40 px-4 grid grid-cols-[minmax(180px,1fr)_auto_minmax(max-content,1fr)] items-center gap-4 ${
+        track ? 'cursor-pointer' : ''
+      }`}
     >
       {/* Full-width top-edge seekbar (3px -> 5px + thumb on hover, SponsorBlock markers, hover tooltip) */}
       <div
+        data-no-stage-toggle="true"
         className="group absolute inset-x-0 -top-[5px] h-3.5 flex items-center cursor-pointer z-30"
         onMouseMove={(e) => {
           if (!track || !hasDuration) return;
@@ -217,31 +233,11 @@ export function PlayerBar() {
         />
       </div>
 
-      {/* Left: Clickable 48px artwork + title/artist (opens Cover Stage) + interactive Like button */}
+      {/* Left: Artwork + title (clicks anywhere on bar open Cover Stage) + clickable Artist link + Like button */}
       <div className="min-w-0 flex items-center gap-2">
         {track ? (
           <>
-            <button
-              type="button"
-              aria-label={
-                lyricsOpen && stageMode === 'cover'
-                  ? 'Close now playing view'
-                  : 'Open full-screen now playing cover'
-              }
-              title={
-                lyricsOpen && stageMode === 'cover'
-                  ? 'Close now playing'
-                  : 'Open full-screen cover'
-              }
-              onClick={() => {
-                if (lyricsOpen && stageMode === 'cover') {
-                  setLyricsOpen(false);
-                } else {
-                  openStage('cover');
-                }
-              }}
-              className="group bragi-pressable min-w-0 flex items-center gap-3 text-left rounded-md p-1 -ml-1 hover:bg-bg-raised cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-            >
+            <div className="min-w-0 flex items-center gap-3 text-left">
               <MediaCover
                 src={track.thumbnail_url}
                 alt={track.title}
@@ -253,11 +249,15 @@ export function PlayerBar() {
                 <Text as="div" size="md" weight="medium" tone="primary" truncate>
                   {track.title}
                 </Text>
-                <Text as="div" size="sm" tone="secondary" truncate>
-                  {track.artist}
-                </Text>
+                <button
+                  type="button"
+                  onClick={() => void openArtist(track.artist, track.artist_id)}
+                  className="block max-w-full text-left text-[13px] leading-[18px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+                >
+                  {cleanArtistName(track.artist) || track.artist}
+                </button>
               </div>
-            </button>
+            </div>
             <IconButton
               label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
               size="sm"
@@ -335,13 +335,13 @@ export function PlayerBar() {
             : '0:00 / 0:00'}
         </Mono>
 
-        <div className="relative shrink-0" ref={qualityMenuRef}>
+        <div className="relative shrink-0 flex items-center" ref={qualityMenuRef}>
           <button
             type="button"
             aria-label="Audio stream quality"
             aria-expanded={qualityMenuOpen}
             onClick={() => setQualityMenuOpen((v) => !v)}
-            className="bragi-pressable cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            className="bragi-pressable inline-flex items-center justify-center cursor-pointer rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           >
             <Badge variant={player.active_stream ? 'accent' : 'neutral'} mono>
               {player.active_stream
@@ -351,7 +351,10 @@ export function PlayerBar() {
           </button>
 
           {qualityMenuOpen && (
-            <div className="bragi-popover-enter bragi-floating absolute bottom-10 right-0 w-64 rounded-lg bg-bg-card p-2 space-y-1 z-40">
+            <div
+              data-no-stage-toggle="true"
+              className="bragi-popover-enter bragi-floating absolute bottom-10 right-0 w-64 rounded-lg bg-bg-card p-1 space-y-0.5 z-40"
+            >
               <div className="px-2.5 py-1.5 flex items-center justify-between">
                 <Text as="span" size="xs" tone="muted" weight="medium">
                   Audio quality

@@ -123,6 +123,7 @@ export interface ShelfItem {
   kind: 'track' | 'album' | 'playlist' | 'artist';
   video_id?: string | null;
   duration_secs?: number | null;
+  artist_id?: string | null;
 }
 
 export interface HomeShelf {

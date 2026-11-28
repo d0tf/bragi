@@ -15,7 +15,16 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { Badge, Button, Heading, IconButton, Kbd, Mono, Text } from '@/components/ui';
+import {
+  Badge,
+  Button,
+  Heading,
+  IconButton,
+  Kbd,
+  Mono,
+  SegmentedControl,
+  Text,
+} from '@/components/ui';
 import { bragiApi } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 
@@ -311,48 +320,23 @@ export function AuthModal() {
                 <div className="rounded-lg bg-bg-deep bragi-surface p-4 space-y-3.5">
                   {/* Method switcher (neutral selection, never crimson) + quick open link */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="inline-flex rounded-md bg-bg-card bragi-surface p-0.5">
-                      <button
-                        type="button"
-                        aria-pressed={cookieTab === 'file'}
-                        onClick={() => setCookieTab('file')}
-                        className={`px-2.5 py-1.5 rounded-sm flex items-center gap-1.5 cursor-pointer ${
-                          cookieTab === 'file'
-                            ? 'bg-bg-hover text-ink-primary'
-                            : 'text-ink-secondary hover:text-ink-primary'
-                        }`}
-                      >
-                        <FileUp size={13} strokeWidth={1.75} />
-                        <Text
-                          as="span"
-                          size="xs"
-                          weight="medium"
-                          tone={cookieTab === 'file' ? 'primary' : 'secondary'}
-                        >
-                          Import cookies.txt
-                        </Text>
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={cookieTab === 'devtools'}
-                        onClick={() => setCookieTab('devtools')}
-                        className={`px-2.5 py-1.5 rounded-sm flex items-center gap-1.5 cursor-pointer ${
-                          cookieTab === 'devtools'
-                            ? 'bg-bg-hover text-ink-primary'
-                            : 'text-ink-secondary hover:text-ink-primary'
-                        }`}
-                      >
-                        <Terminal size={13} strokeWidth={1.75} />
-                        <Text
-                          as="span"
-                          size="xs"
-                          weight="medium"
-                          tone={cookieTab === 'devtools' ? 'primary' : 'secondary'}
-                        >
-                          No extension (DevTools)
-                        </Text>
-                      </button>
-                    </div>
+                    <SegmentedControl
+                      ariaLabel="Cookie sign-in method"
+                      value={cookieTab}
+                      options={[
+                        {
+                          value: 'file' as CookieGuideTab,
+                          label: 'Import cookies.txt',
+                          icon: <FileUp size={13} strokeWidth={1.75} />,
+                        },
+                        {
+                          value: 'devtools' as CookieGuideTab,
+                          label: 'No extension (DevTools)',
+                          icon: <Terminal size={13} strokeWidth={1.75} />,
+                        },
+                      ]}
+                      onChange={setCookieTab}
+                    />
 
                     <Button
                       variant="ghost"

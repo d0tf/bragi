@@ -1,6 +1,5 @@
 import {
   Compass,
-  Search,
   Library,
   SlidersHorizontal,
   Settings,
@@ -22,7 +21,6 @@ export function Sidebar() {
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: string }[] = [
     { id: 'home', label: 'Home', icon: <Compass size={18} strokeWidth={1.75} /> },
-    { id: 'search', label: 'Search', icon: <Search size={18} strokeWidth={1.75} /> },
     { id: 'library', label: 'Library', icon: <Library size={18} strokeWidth={1.75} /> },
     {
       id: 'equalizer',
@@ -55,7 +53,7 @@ export function Sidebar() {
       </nav>
 
       {/* Compact Audio engine status card (DESIGN.md §8) */}
-      <div className="rounded-lg bg-bg-card bragi-surface p-3.5 space-y-1.5">
+      <div className="rounded-lg bg-bg-card bragi-surface p-4 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <Text as="span" size="xs" tone="muted" weight="medium">
             Audio engine

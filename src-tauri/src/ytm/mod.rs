@@ -140,6 +140,21 @@ fn extract_text(val: Option<&Value>) -> String {
     String::new()
 }
 
+fn extract_artist_id_from_runs(runs: Option<&[Value]>) -> Option<String> {
+    let runs = runs?;
+    for r in runs {
+        if let Some(bid) = r
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+        {
+            if bid.starts_with("UC") && is_valid_youtube_id(bid) {
+                return Some(bid.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn parse_duration_text(text: &str) -> u32 {
     let parts: Vec<u32> = text
         .trim()
@@ -206,11 +221,12 @@ fn track_to_shelf_item(t: &TrackItem) -> ShelfItem {
     ShelfItem {
         id: t.video_id.clone(),
         title: t.title.clone(),
-        subtitle: t.artist.clone(),
+        subtitle: clean_ytm_track_subtitle(&t.artist),
         thumbnail_url: t.thumbnail_url.clone(),
         kind: "track".into(),
         video_id: Some(t.video_id.clone()),
         duration_secs: Some(t.duration_secs),
+        artist_id: t.artist_id.clone(),
     }
 }
 
@@ -390,6 +406,7 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                                 kind: "playlist".into(),
                                 video_id: None,
                                 duration_secs: None,
+                                artist_id: None,
                             });
                             return;
                         }
@@ -414,6 +431,7 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                             kind: "playlist".into(),
                             video_id: None,
                             duration_secs: None,
+                            artist_id: None,
                         });
                         return;
                     }
@@ -485,6 +503,7 @@ async fn fetch_data_api_playlists(http: &Client, access_token: &str) -> Result<V
                 kind: "playlist".into(),
                 video_id: None,
                 duration_secs: None,
+                artist_id: None,
             });
         }
     }
@@ -846,7 +865,9 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
         .to_string();
 
     let mut artist_parts: Vec<String> = Vec::new();
+    let mut artist_id: Option<String> = None;
     let mut album: Option<String> = None;
+    let mut album_id: Option<String> = None;
     let mut duration_secs = 0u32;
 
     if let Some(runs) = row
@@ -863,7 +884,12 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
                 duration_secs = parsed_dur;
                 continue;
             }
-            if text.ends_with(" plays") || text.ends_with(" views") {
+            let lower = text.to_ascii_lowercase();
+            if lower.ends_with(" plays")
+                || lower.ends_with(" views")
+                || lower.ends_with(" subscribers")
+                || lower.ends_with(" monthly audience")
+            {
                 continue;
             }
             let browse_id = r
@@ -872,8 +898,19 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
                 .unwrap_or("");
             if browse_id.starts_with("MPREb") || browse_id.starts_with("OLAK") {
                 album = Some(text.to_string());
-            } else if artist_parts.len() < 3 {
-                artist_parts.push(text.to_string());
+                if album_id.is_none() && is_valid_youtube_id(browse_id) {
+                    album_id = Some(browse_id.to_string());
+                }
+            } else {
+                if artist_id.is_none()
+                    && browse_id.starts_with("UC")
+                    && is_valid_youtube_id(browse_id)
+                {
+                    artist_id = Some(browse_id.to_string());
+                }
+                if artist_parts.len() < 3 {
+                    artist_parts.push(text.to_string());
+                }
             }
         }
     }
@@ -885,6 +922,15 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        if album_id.is_none() {
+            album_id = row
+                .pointer(
+                    "/flexColumns/2/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/browseEndpoint/browseId",
+                )
+                .and_then(|v| v.as_str())
+                .filter(|id| (id.starts_with("MPREb") || id.starts_with("OLAK")) && is_valid_youtube_id(id))
+                .map(str::to_string);
+        }
     }
 
     if duration_secs == 0 {
@@ -915,9 +961,9 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
         } else {
             artist_parts.join(", ")
         },
-        artist_id: None,
+        artist_id,
         album,
-        album_id: None,
+        album_id,
         duration_secs,
         thumbnail_url: if thumb.is_empty() {
             format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
@@ -1007,6 +1053,7 @@ pub fn extract_web_remix_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit:
                                     kind: "playlist".into(),
                                     video_id: None,
                                     duration_secs: None,
+                                    artist_id: None,
                                 });
                                 return;
                             }
@@ -1298,6 +1345,7 @@ pub async fn fetch_home_shelves(
                         kind: "album".into(),
                         video_id: None,
                         duration_secs: None,
+                        artist_id: a.artists.first().and_then(|ar| ar.id.clone()),
                     })
                     .collect(),
             });
@@ -1363,15 +1411,15 @@ async fn fetch_web_remix_home(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let item_sub = card
-                    .pointer("/subtitle/runs")
-                    .and_then(|v| v.as_array())
+                let sub_runs = card.pointer("/subtitle/runs").and_then(|v| v.as_array());
+                let item_sub = sub_runs
                     .map(|runs| {
                         runs.iter()
                             .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
                             .collect::<String>()
                     })
                     .unwrap_or_default();
+                let sub_artist_id = extract_artist_id_from_runs(sub_runs.map(Vec::as_slice));
                 let thumb = best_json_thumbnail(
                     card.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
                         .unwrap_or(&Value::Null),
@@ -1390,6 +1438,7 @@ async fn fetch_web_remix_home(
                         kind: "track".into(),
                         video_id: Some(vid.to_string()),
                         duration_secs: None,
+                        artist_id: sub_artist_id,
                     });
                 } else if let Some(browse_id) = card
                     .pointer("/navigationEndpoint/browseEndpoint/browseId")
@@ -1402,14 +1451,24 @@ async fn fetch_web_remix_home(
                     } else {
                         "playlist"
                     };
+                    let item_artist_id = if kind == "artist" {
+                        Some(browse_id.to_string())
+                    } else {
+                        sub_artist_id
+                    };
                     items.push(ShelfItem {
                         id: browse_id.to_string(),
                         title: item_title,
-                        subtitle: item_sub,
+                        subtitle: if kind == "album" {
+                            clean_ytm_track_subtitle(&item_sub)
+                        } else {
+                            item_sub
+                        },
                         thumbnail_url: thumb,
                         kind: kind.into(),
                         video_id: None,
                         duration_secs: None,
+                        artist_id: item_artist_id,
                     });
                 }
             } else if let Some(row) = entry.get("musicResponsiveListItemRenderer") {
@@ -1425,16 +1484,18 @@ async fn fetch_web_remix_home(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let item_sub = row
+                let sub_runs = row
                     .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
-                    .and_then(|v| v.as_array())
+                    .and_then(|v| v.as_array());
+                let raw_sub = sub_runs
                     .map(|runs| {
                         runs.iter()
                             .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
-                            .take(3)
                             .collect::<String>()
                     })
                     .unwrap_or_default();
+                let clean_sub = clean_ytm_track_subtitle(&raw_sub);
+                let row_artist_id = extract_artist_id_from_runs(sub_runs.map(Vec::as_slice));
                 let thumb = best_json_thumbnail(
                     row.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
                         .unwrap_or(&Value::Null),
@@ -1444,11 +1505,12 @@ async fn fetch_web_remix_home(
                     items.push(ShelfItem {
                         id: video_id.to_string(),
                         title: item_title,
-                        subtitle: item_sub,
+                        subtitle: clean_sub,
                         thumbnail_url: thumb,
                         kind: "track".into(),
                         video_id: Some(video_id.to_string()),
                         duration_secs: None,
+                        artist_id: row_artist_id,
                     });
                 }
             }
@@ -1545,8 +1607,29 @@ pub async fn search_tracks(rp: &RustyPipe, query: &str) -> Result<Vec<TrackItem>
 }
 
 pub async fn search_collections(rp: &RustyPipe, query: &str) -> Result<Vec<ShelfItem>, String> {
+    let q = rp.query();
+    let (artists_res, albums_res, playlists_res) = tokio::join!(
+        q.music_search_artists(query),
+        q.music_search_albums(query),
+        q.music_search_playlists(query, true),
+    );
+
     let mut items = Vec::new();
-    if let Ok(albums) = rp.query().music_search_albums(query).await {
+    if let Ok(artists) = artists_res {
+        for ar in artists.items.items.iter().take(6) {
+            items.push(ShelfItem {
+                id: ar.id.clone(),
+                title: ar.name.clone(),
+                subtitle: "Artist".into(),
+                thumbnail_url: best_thumbnail(&ar.avatar),
+                kind: "artist".into(),
+                video_id: None,
+                duration_secs: None,
+                artist_id: Some(ar.id.clone()),
+            });
+        }
+    }
+    if let Ok(albums) = albums_res {
         for a in albums.items.items.iter().take(6) {
             items.push(ShelfItem {
                 id: a.id.clone(),
@@ -1561,10 +1644,11 @@ pub async fn search_collections(rp: &RustyPipe, query: &str) -> Result<Vec<Shelf
                 kind: "album".into(),
                 video_id: None,
                 duration_secs: None,
+                artist_id: a.artists.first().and_then(|ar| ar.id.clone()),
             });
         }
     }
-    if let Ok(playlists) = rp.query().music_search_playlists(query, true).await {
+    if let Ok(playlists) = playlists_res {
         for p in playlists.items.items.iter().take(6) {
             items.push(ShelfItem {
                 id: p.id.clone(),
@@ -1578,6 +1662,7 @@ pub async fn search_collections(rp: &RustyPipe, query: &str) -> Result<Vec<Shelf
                 kind: "playlist".into(),
                 video_id: None,
                 duration_secs: None,
+                artist_id: None,
             });
         }
     }
@@ -1615,19 +1700,74 @@ pub async fn get_collection(
             })
         }
         "artist" => {
-            let artist = rp
-                .query()
-                .music_artist(id, false)
-                .await
-                .map_err(|e| format!("Failed to load artist: {e}"))?;
-            Ok(CollectionDetail {
-                id: artist.id,
-                title: artist.name,
-                subtitle: "Artist • Top Songs".into(),
-                thumbnail_url: best_thumbnail(&artist.header_image),
-                kind: "artist".into(),
-                tracks: artist.tracks.iter().map(map_rp_track).collect(),
-            })
+            if let Ok(artist) = rp.query().music_artist(id, false).await {
+                let tracks: Vec<TrackItem> = artist.tracks.iter().map(map_rp_track).collect();
+                let header_thumb = best_thumbnail(&artist.header_image);
+                let thumbnail_url = if header_thumb.is_empty() {
+                    tracks
+                        .first()
+                        .map(|t| t.thumbnail_url.clone())
+                        .unwrap_or_default()
+                } else {
+                    header_thumb
+                };
+                if !tracks.is_empty() || !artist.name.is_empty() {
+                    return Ok(CollectionDetail {
+                        id: artist.id,
+                        title: artist.name,
+                        subtitle: "Artist • Top Songs".into(),
+                        thumbnail_url,
+                        kind: "artist".into(),
+                        tracks,
+                    });
+                }
+            }
+
+            // Fallback: direct WEB_REMIX browse for artist channel pages
+            if is_valid_youtube_id(id) {
+                if let Ok(val) = web_remix_browse(http, ytm_cookie, Some(id), None, None, None).await
+                {
+                    let title = val
+                        .pointer("/header/musicImmersiveHeaderRenderer/title/runs/0/text")
+                        .or_else(|| val.pointer("/header/musicVisualHeaderRenderer/title/runs/0/text"))
+                        .or_else(|| val.pointer("/header/musicDetailHeaderRenderer/title/runs/0/text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Artist")
+                        .to_string();
+                    let header_thumb = val
+                        .pointer("/header/musicImmersiveHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                        .or_else(|| {
+                            val.pointer("/header/musicVisualHeaderRenderer/foregroundThumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                        })
+                        .or_else(|| {
+                            val.pointer("/header/musicVisualHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                        })
+                        .map(best_json_thumbnail)
+                        .unwrap_or_default();
+                    let mut tracks = Vec::new();
+                    extract_web_remix_tracks(&val, &mut tracks, 50);
+                    let thumbnail_url = if header_thumb.is_empty() {
+                        tracks
+                            .first()
+                            .map(|t| t.thumbnail_url.clone())
+                            .unwrap_or_default()
+                    } else {
+                        header_thumb
+                    };
+                    if !tracks.is_empty() || title != "Artist" {
+                        return Ok(CollectionDetail {
+                            id: id.to_string(),
+                            title,
+                            subtitle: "Artist • Top Songs".into(),
+                            thumbnail_url,
+                            kind: "artist".into(),
+                            tracks,
+                        });
+                    }
+                }
+            }
+
+            Err("Failed to load artist.".into())
         }
         _ => {
             let clean_id = id.strip_prefix("VL").unwrap_or(id);
@@ -1731,7 +1871,7 @@ pub fn clean_ytm_track_subtitle(raw: &str) -> String {
         let lower = first.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "song" | "video" | "single" | "episode" | "track"
+            "song" | "video" | "single" | "episode" | "track" | "album" | "ep"
         ) {
             parts.remove(0);
         } else {
@@ -1741,7 +1881,12 @@ pub fn clean_ytm_track_subtitle(raw: &str) -> String {
 
     parts.retain(|p| {
         let lower = p.to_ascii_lowercase();
-        !lower.ends_with(" plays") && !lower.ends_with(" views")
+        !lower.ends_with(" plays")
+            && !lower.ends_with(" views")
+            && !lower.ends_with(" subscribers")
+            && !lower.ends_with(" monthly audience")
+            && !lower.ends_with(" listeners")
+            && !(p.len() == 4 && p.chars().all(|c| c.is_ascii_digit()))
     });
 
     if parts.is_empty() {
@@ -1761,11 +1906,17 @@ pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: u
             if let Some(item) = map.get("playlistPanelVideoRenderer") {
                 if let Some(vid) = item.get("videoId").and_then(|v| v.as_str()) {
                     let title = extract_text(item.get("title"));
-                    let byline = extract_text(
-                        item.get("shortBylineText")
-                            .or_else(|| item.get("longBylineText")),
-                    );
+                    let byline_val = item
+                        .get("shortBylineText")
+                        .or_else(|| item.get("longBylineText"));
+                    let byline = extract_text(byline_val);
                     let artist = clean_ytm_track_subtitle(&byline);
+                    let artist_id = extract_artist_id_from_runs(
+                        byline_val
+                            .and_then(|v| v.get("runs"))
+                            .and_then(|r| r.as_array())
+                            .map(Vec::as_slice),
+                    );
                     let dur_text = extract_text(item.get("lengthText"));
                     let thumb = best_json_thumbnail(
                         item.pointer("/thumbnail/thumbnails")
@@ -1783,7 +1934,7 @@ pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: u
                             } else {
                                 artist
                             },
-                            artist_id: None,
+                            artist_id,
                             album: None,
                             album_id: None,
                             duration_secs: parse_duration_text(&dur_text),
@@ -1937,6 +2088,7 @@ pub async fn fetch_library(
                         kind: "playlist".into(),
                         video_id: None,
                         duration_secs: None,
+                        artist_id: None,
                     })
                     .collect();
             }
@@ -2813,6 +2965,7 @@ mod tests {
     #[test]
     fn cleans_ytm_subtitles_and_extracts_next_radio_tracks() {
         assert_eq!(clean_ytm_track_subtitle("Song • Joji"), "Joji");
+        assert_eq!(clean_ytm_track_subtitle("moshc0re • 58K plays"), "moshc0re");
         assert_eq!(
             clean_ytm_track_subtitle("Song • Don Toliver, CHASE B & SoFaygo • 14M plays"),
             "Don Toliver, CHASE B & SoFaygo"
@@ -2825,7 +2978,14 @@ mod tests {
                         "playlistPanelVideoRenderer": {
                             "videoId": "rad12345678",
                             "title": { "runs": [{ "text": "Satellite" }] },
-                            "shortBylineText": { "runs": [{ "text": "Don Toliver" }] },
+                            "shortBylineText": {
+                                "runs": [{
+                                    "text": "Don Toliver",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": { "browseId": "UC_don_toliver_123" }
+                                    }
+                                }]
+                            },
                             "lengthText": { "runs": [{ "text": "3:18" }] },
                             "thumbnail": { "thumbnails": [{ "url": "https://img/sat.jpg" }] }
                         }
@@ -2839,6 +2999,7 @@ mod tests {
         assert_eq!(tracks[0].video_id, "rad12345678");
         assert_eq!(tracks[0].title, "Satellite");
         assert_eq!(tracks[0].artist, "Don Toliver");
+        assert_eq!(tracks[0].artist_id.as_deref(), Some("UC_don_toliver_123"));
         assert_eq!(tracks[0].duration_secs, 198);
     }
 
@@ -2861,7 +3022,10 @@ mod tests {
                                     "musicResponsiveListItemFlexColumnRenderer": {
                                         "text": {
                                             "runs": [
-                                                { "text": "Joji" },
+                                                {
+                                                    "text": "Joji",
+                                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UCFl7yKfcRcBxZN0sr98s0Xw" } }
+                                                },
                                                 { "text": " • " },
                                                 {
                                                     "text": "Nectar",
@@ -2890,7 +3054,9 @@ mod tests {
         assert_eq!(tracks[0].video_id, "dHq_AS62ioY");
         assert_eq!(tracks[0].title, "NITROUS");
         assert_eq!(tracks[0].artist, "Joji");
+        assert_eq!(tracks[0].artist_id.as_deref(), Some("UCFl7yKfcRcBxZN0sr98s0Xw"));
         assert_eq!(tracks[0].album.as_deref(), Some("Nectar"));
+        assert_eq!(tracks[0].album_id.as_deref(), Some("MPREb_123"));
         assert_eq!(tracks[0].duration_secs, 132);
         assert_eq!(
             extract_web_remix_continuation(&liked_sample).as_deref(),

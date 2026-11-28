@@ -8,6 +8,7 @@ import {
   QueueItem,
   Text,
 } from '@/components/ui';
+import { cleanArtistName } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 
 /**
@@ -20,6 +21,7 @@ export function QueueDrawer() {
   const player = useAppStore((s) => s.player);
   const config = useAppStore((s) => s.config);
   const playTrack = useAppStore((s) => s.playTrack);
+  const openArtist = useAppStore((s) => s.openArtist);
   const loadMoreRadio = useAppStore((s) => s.loadMoreRadio);
 
   const [discovering, setDiscovering] = useState(false);
@@ -77,12 +79,13 @@ export function QueueDrawer() {
               <Label className="px-2">Now playing</Label>
               <QueueItem
                 title={currentTrack.title}
-                artist={currentTrack.artist}
+                artist={cleanArtistName(currentTrack.artist) || currentTrack.artist}
                 durationSecs={currentTrack.duration_secs}
                 thumbnailUrl={currentTrack.thumbnail_url}
                 current
                 paused={!player.is_playing}
                 onClick={() => void playTrack(currentTrack, player.queue, player.queue_index)}
+                onArtistClick={() => void openArtist(currentTrack.artist, currentTrack.artist_id)}
               />
             </div>
           )}
@@ -105,10 +108,11 @@ export function QueueDrawer() {
                   <QueueItem
                     key={`${track.video_id}-${idx}`}
                     title={track.title}
-                    artist={track.artist}
+                    artist={cleanArtistName(track.artist) || track.artist}
                     durationSecs={track.duration_secs}
                     thumbnailUrl={track.thumbnail_url}
                     onClick={() => void playTrack(track, player.queue, idx)}
+                    onArtistClick={() => void openArtist(track.artist, track.artist_id)}
                   />
                 ))}
                 {discovering && (

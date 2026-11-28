@@ -21,10 +21,11 @@ import {
   MediaCover,
   Mono,
   PlayButton,
+  SegmentedControl,
   Text,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
-import { formatTime } from '@/lib/tauri';
+import { cleanArtistName, formatTime } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { LyricLine, LyricsProviderId } from '@/types/bragi';
 
@@ -39,6 +40,7 @@ export function LyricsStage() {
   const stageMode = useAppStore((s) => s.stageMode);
   const setOpen = useAppStore((s) => s.setLyricsOpen);
   const openStage = useAppStore((s) => s.openStage);
+  const openArtist = useAppStore((s) => s.openArtist);
   const player = useAppStore((s) => s.player);
   const config = useAppStore((s) => s.config);
   const libraryData = useAppStore((s) => s.libraryData);
@@ -218,66 +220,30 @@ export function LyricsStage() {
     >
       {/* Top-right tools: Cover | Lyrics mode switch · provider switch (lyrics mode) · reload · close */}
       <div className="absolute top-4 right-5 z-20 flex items-center gap-2">
-        <div className="inline-flex items-center rounded-md bg-bg-card bragi-surface p-0.5 h-9">
-          {(['cover', 'lyrics'] as const).map((mode) => {
-            const active = stageMode === mode;
-            return (
-              <button
-                key={mode}
-                type="button"
-                aria-pressed={active}
-                onClick={() => openStage(mode)}
-                className={`bragi-pressable h-8 px-3 rounded-sm cursor-pointer ${
-                  active
-                    ? 'bg-bg-hover text-ink-primary'
-                    : 'text-ink-secondary hover:text-ink-primary'
-                }`}
-              >
-                <Text
-                  as="span"
-                  size="xs"
-                  weight="medium"
-                  tone={active ? 'primary' : 'secondary'}
-                >
-                  {mode === 'cover' ? 'Cover' : 'Lyrics'}
-                </Text>
-              </button>
-            );
-          })}
-        </div>
+        <SegmentedControl
+          ariaLabel="Stage view"
+          value={stageMode}
+          options={[
+            { value: 'cover', label: 'Cover' },
+            { value: 'lyrics', label: 'Lyrics' },
+          ]}
+          onChange={(mode) => openStage(mode)}
+        />
 
         {stageMode === 'lyrics' && (
           <>
-            <div className="inline-flex items-center rounded-md bg-bg-card bragi-surface p-0.5 h-9">
-              {(['lrclib', 'ytmusic'] as LyricsProviderId[]).map((pid) => {
-                const active = (lyrics?.provider ?? selectedProvider) === pid;
-                return (
-                  <button
-                    key={pid}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => {
-                      setSelectedProvider(pid);
-                      void loadLyrics(pid);
-                    }}
-                    className={`bragi-pressable h-8 px-3 rounded-sm cursor-pointer ${
-                      active
-                        ? 'bg-bg-hover text-ink-primary'
-                        : 'text-ink-secondary hover:text-ink-primary'
-                    }`}
-                  >
-                    <Text
-                      as="span"
-                      size="xs"
-                      weight="medium"
-                      tone={active ? 'primary' : 'secondary'}
-                    >
-                      {pid === 'lrclib' ? 'LRCLIB' : 'YouTube Music'}
-                    </Text>
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl
+              ariaLabel="Lyrics source"
+              value={lyrics?.provider ?? selectedProvider}
+              options={[
+                { value: 'lrclib' as LyricsProviderId, label: 'LRCLIB' },
+                { value: 'ytmusic' as LyricsProviderId, label: 'YouTube Music' },
+              ]}
+              onChange={(pid) => {
+                setSelectedProvider(pid);
+                void loadLyrics(pid);
+              }}
+            />
 
             <IconButton
               label="Reload lyrics"
@@ -323,9 +289,20 @@ export function LyricsStage() {
                 <Heading level={1} className="truncate">
                   {track.title}
                 </Heading>
-                <Text size="md" tone="secondary" truncate>
-                  {track.album ? `${track.artist} · ${track.album}` : track.artist}
-                </Text>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => void openArtist(track.artist, track.artist_id)}
+                    className="text-[14px] leading-[20px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+                  >
+                    {cleanArtistName(track.artist) || track.artist}
+                  </button>
+                  {track.album && (
+                    <Text as="span" size="md" tone="muted" truncate>
+                      · {track.album}
+                    </Text>
+                  )}
+                </div>
               </div>
               <IconButton
                 label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
@@ -398,9 +375,20 @@ export function LyricsStage() {
                   <Heading level={1} className="truncate">
                     {track.title}
                   </Heading>
-                  <Text size="md" tone="secondary" truncate>
-                    {track.album ? `${track.artist} · ${track.album}` : track.artist}
-                  </Text>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => void openArtist(track.artist, track.artist_id)}
+                      className="text-[14px] leading-[20px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+                    >
+                      {cleanArtistName(track.artist) || track.artist}
+                    </button>
+                    {track.album && (
+                      <Text as="span" size="md" tone="muted" truncate>
+                        · {track.album}
+                      </Text>
+                    )}
+                  </div>
                 </div>
                 <IconButton
                   label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
