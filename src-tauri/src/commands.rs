@@ -515,6 +515,10 @@ pub async fn play_track(
                 auto_play: true,
             });
 
+            // Promote Bragi as the active Windows SMTC media session so hardware media keys route here
+            state.update_smtc_metadata(&enriched_track);
+            state.update_smtc_playback(true, 0.0);
+
             state
                 .discord
                 .update_track(enriched_track.clone(), true, 0.0, resolved_dur);

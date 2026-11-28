@@ -6,7 +6,6 @@ import {
   Shuffle,
   Repeat,
   Repeat1,
-  LocateFixed,
   RefreshCw,
   MicVocal,
   Music,
@@ -572,7 +571,6 @@ export function LyricsStage() {
                         scrollToActive(true);
                       }}
                     >
-                      <LocateFixed size={14} strokeWidth={1.75} />
                       Back to live line
                     </Button>
                   </div>

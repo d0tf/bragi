@@ -87,23 +87,40 @@ impl AppState {
 
     pub fn update_smtc_metadata(&self, track: &TrackItem) {
         if let Some(controls) = self.smtc.lock().as_mut() {
-            let cover = if track.thumbnail_url.is_empty() {
-                None
+            let trimmed_cover = track.thumbnail_url.trim();
+            let cover = if trimmed_cover.starts_with("https://")
+                || trimmed_cover.starts_with("http://")
+            {
+                Some(trimmed_cover)
             } else {
-                Some(track.thumbnail_url.as_str())
+                None
             };
             let dur = if track.duration_secs > 0 {
                 Some(std::time::Duration::from_secs(track.duration_secs as u64))
             } else {
                 None
             };
-            let _ = controls.set_metadata(souvlaki::MediaMetadata {
+            let res = controls.set_metadata(souvlaki::MediaMetadata {
                 title: Some(&track.title),
                 artist: Some(&track.artist),
                 album: track.album.as_deref(),
                 cover_url: cover,
                 duration: dur,
             });
+            if let Err(err) = res {
+                tracing::warn!("SMTC set_metadata failed (retrying without cover): {err}");
+                if cover.is_some() {
+                    if let Err(retry_err) = controls.set_metadata(souvlaki::MediaMetadata {
+                        title: Some(&track.title),
+                        artist: Some(&track.artist),
+                        album: track.album.as_deref(),
+                        cover_url: None,
+                        duration: dur,
+                    }) {
+                        tracing::warn!("SMTC set_metadata retry failed: {retry_err}");
+                    }
+                }
+            }
         }
     }
 
@@ -117,7 +134,17 @@ impl AppState {
             } else {
                 souvlaki::MediaPlayback::Paused { progress: pos }
             };
-            let _ = controls.set_playback(playback);
+            if let Err(err) = controls.set_playback(playback) {
+                tracing::warn!("SMTC set_playback failed: {err}");
+            }
+        }
+    }
+
+    pub fn update_smtc_stopped(&self) {
+        if let Some(controls) = self.smtc.lock().as_mut() {
+            if let Err(err) = controls.set_playback(souvlaki::MediaPlayback::Stopped) {
+                tracing::warn!("SMTC set_playback(Stopped) failed: {err}");
+            }
         }
     }
 

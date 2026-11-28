@@ -125,12 +125,13 @@ pub fn run() {
                             }
                         }
                         AudioEvent::TrackEnded => {
-                            let snap = {
+                            let (snap, pos) = {
                                 let mut ps = st.player_state.lock();
                                 ps.is_playing = false;
                                 ps.is_buffering = false;
-                                ps.clone()
+                                (ps.clone(), ps.position_secs)
                             };
+                            st.update_smtc_playback(false, pos);
                             let _ = app_handle_audio.emit("player:state", snap);
                             let _ = app_handle_audio.emit("player:ended", ());
                         }
@@ -138,13 +139,15 @@ pub fn run() {
                             let _ = app_handle_audio.emit("sponsorblock:skipped", skip_evt);
                         }
                         AudioEvent::Error(msg) => {
-                            {
+                            let (snap, pos) = {
                                 let mut ps = st.player_state.lock();
                                 ps.is_buffering = false;
                                 ps.is_playing = false;
                                 ps.error_message = Some(msg);
-                            }
-                            let _ = app_handle_audio.emit("player:state", st.player_state.lock().clone());
+                                (ps.clone(), ps.position_secs)
+                            };
+                            st.update_smtc_playback(false, pos);
+                            let _ = app_handle_audio.emit("player:state", snap);
                         }
                     }
                 },
