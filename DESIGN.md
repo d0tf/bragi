@@ -111,8 +111,8 @@ Scale (owned exclusively by `Heading`, `Text`, `Label`, `Badge`, `Display`, `Lyr
 
 ## 4. Brand & Icons
 
-- **App icon / mark**: the **Berkanan rune ᛒ** (Elder Futhark "B") drawn as one continuous round-capped stroke. Files in `icons/`:
-  - `bragi-icon.svg` / `icon.ico` / `icon.png` / `32x32.png` / `128x128.png` / `128x128@2x.png` — white rune on `#e11d48` squircle. Generate all Tauri sizes with `npx tauri icon icons/bragi-icon-1024.png`.
+- **App icon / mark**: the **Berkanan rune ᛒ** (Elder Futhark "B") drawn as one continuous round-capped stroke. Files in `src/assets/icons/`:
+  - `bragi-icon.svg` / `icon.ico` / `icon.png` / `32x32.png` / `128x128.png` / `128x128@2x.png` — white rune on `#e11d48` squircle. Generate all Tauri sizes with `npx tauri icon src/assets/icons/bragi-icon-1024.png`.
   - `bragi-icon-dark.svg` — crimson rune on obsidian (alternative).
   - `bragi-mark.svg` — rune alone, `#f43f5e`; title bar at 18px next to the "Bragi" wordmark (Clash Display 600, 16px).
   - `bragi-tray.svg` / `bragi-tray-16.png` — white single-ink tray icon (use `#09090b` stroke for light taskbars).
