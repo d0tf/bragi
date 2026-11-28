@@ -33,6 +33,9 @@ pub fn update_config(
     state: State<'_, SharedAppState>,
     new_config: AppConfig,
 ) -> Result<AppConfig, String> {
+    ytm::validate_yt_dlp_path(&new_config.quality_changer.yt_dlp_path)?;
+    sponsorblock::validate_sponsorblock_url(&new_config.sponsorblock.api_url)?;
+
     let prev = state.config.lock().clone();
     *state.config.lock() = new_config.clone();
     state.persist_config();
@@ -214,6 +217,9 @@ pub async fn get_collection_detail(
     id: String,
     kind: String,
 ) -> Result<CollectionDetail, String> {
+    if !ytm::is_valid_youtube_id(&id) {
+        return Err("Invalid collection ID".into());
+    }
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     ytm::get_collection(&state.http, &state.rustypipe, is_logged_in, &id, &kind).await
 }
