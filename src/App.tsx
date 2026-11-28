@@ -10,6 +10,7 @@ import { VolumeHud } from '@/components/player/VolumeHud';
 import { SponsorBlockToast } from '@/components/player/SponsorBlockToast';
 import { LyricsStage } from '@/components/overlays/LyricsStage';
 import { AuthModal } from '@/components/overlays/AuthModal';
+import { AppContextMenu } from '@/components/overlays/AppContextMenu';
 import { HomePage } from '@/pages/HomePage';
 import { CollectionPage } from '@/pages/CollectionPage';
 import { SearchPage } from '@/pages/SearchPage';
@@ -98,7 +99,24 @@ export default function App() {
         return;
       }
 
+      // Suppress irrelevant browser shortcuts (Print, Save As, View Source; DevTools in production)
+      if (!import.meta.env.DEV && e.key === 'F12') {
+        e.preventDefault();
+        return;
+      }
+
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+
+      const lowerKey = e.key.toLowerCase();
+      if (
+        lowerKey === 'p' ||
+        lowerKey === 's' ||
+        lowerKey === 'u' ||
+        (!import.meta.env.DEV && e.shiftKey && (lowerKey === 'i' || lowerKey === 'j' || lowerKey === 'c'))
+      ) {
+        e.preventDefault();
+        return;
+      }
 
       if (e.key === ',' || e.code === 'Comma') {
         e.preventDefault();
@@ -234,6 +252,7 @@ export default function App() {
       )}
       <SponsorBlockToast />
       <AuthModal />
+      <AppContextMenu />
     </div>
   );
 }
