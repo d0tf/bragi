@@ -3,20 +3,20 @@ import {
   RotateCcw,
   Plus,
   Trash2,
-  Shield,
   Sliders,
-  Power,
   SplitSquareHorizontal,
 } from 'lucide-react';
 import {
-  Badge,
   Button,
   Card,
+  Chip,
   Heading,
+  IconButton,
   Input,
   Label,
-  Switch,
+  Mono,
   Text,
+  Toggle,
 } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
 import type { EqBandConfig, EqPreset, FilterType } from '@/types/bragi';
@@ -108,7 +108,7 @@ export function EqualizerPage() {
     return [...builtinPresets, ...eq.custom_presets];
   }, [builtinPresets, eq]);
 
-  // 1:1 immediate mathematical SVG response curve (unanimated per Emil's functional data rule)
+  // 1:1 immediate mathematical SVG frequency response curve
   const { curvePath, fillPath, bandDots } = useMemo(() => {
     if (!eq) return { curvePath: '', fillPath: '', bandDots: [] as { x: number; y: number }[] };
     const W = 760;
@@ -211,71 +211,60 @@ export function EqualizerPage() {
   const isProcessing = eq.enabled && !eq.bypass;
 
   return (
-    <div className="p-6 max-w-[1180px] mx-auto space-y-5">
+    <div className="p-8 max-w-[1280px] mx-auto space-y-6 pb-12">
+      {/* Header: title + single Toggle + secondary A/B bypass & Pro parametric (DESIGN.md §8) */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
-            <Heading level={1}>Equalizer Studio</Heading>
-            <Badge variant={isProcessing ? 'accent' : 'neutral'} mono>
-              {isProcessing ? '64-bit Cascaded Biquad' : eq.bypass ? 'A/B Bypass' : 'Disabled'}
-            </Badge>
+          <div className="flex items-center gap-3">
+            <Heading level={1}>Equalizer</Heading>
+            <Toggle
+              label="Enable equalizer"
+              checked={eq.enabled}
+              onChange={(v) => void updateEqualizer({ ...eq, enabled: v })}
+            />
           </div>
           <Text size="sm" tone="secondary">
-            Zero-pop 10-band studio DSP running natively in Rust with soft-knee anti-clipping protection.
+            10-band equalizer with a soft limiter, so boosts never clip.
           </Text>
         </div>
 
         <div className="flex items-center gap-2">
           <Button
-            variant={eq.bypass ? 'primary' : 'secondary'}
+            variant="secondary"
             size="sm"
             disabled={!eq.enabled}
+            aria-pressed={eq.bypass}
             onClick={() => void updateEqualizer({ ...eq, bypass: !eq.bypass })}
           >
             <SplitSquareHorizontal size={14} strokeWidth={1.75} />
-            {eq.bypass ? 'Bypass Active (Raw)' : 'A/B Bypass'}
+            {eq.bypass ? 'Bypass on' : 'A/B bypass'}
           </Button>
           <Button
-            variant={eq.pro_mode ? 'primary' : 'secondary'}
+            variant="secondary"
             size="sm"
+            aria-pressed={eq.pro_mode}
             onClick={() => void updateEqualizer({ ...eq, pro_mode: !eq.pro_mode })}
           >
             <Sliders size={14} strokeWidth={1.75} />
-            Pro Parametric
+            {eq.pro_mode ? 'Pro parametric on' : 'Pro parametric'}
           </Button>
           <Button variant="secondary" size="sm" onClick={resetFlat}>
             <RotateCcw size={14} strokeWidth={1.75} />
             Flat
           </Button>
-          <Button
-            variant={eq.enabled ? 'secondary' : 'primary'}
-            size="sm"
-            onClick={() => void updateEqualizer({ ...eq, enabled: !eq.enabled })}
-          >
-            <Power size={14} strokeWidth={1.75} />
-            {eq.enabled ? 'Enabled' : 'Turn On'}
-          </Button>
         </div>
       </div>
 
-      {/* Live Mathematical Frequency Response Curve */}
+      {/* Live Frequency Response Curve */}
       <Card padding="md" className="space-y-3">
         <div className="flex items-center justify-between">
-          <Text as="span" size="xs" tone="muted" weight="medium">
-            Transfer Function Response (20 Hz – 20 kHz)
-          </Text>
-          <div className="flex items-center gap-3">
-            <Badge variant={eq.limiter_enabled ? 'moss' : 'neutral'}>
-              <Shield size={11} strokeWidth={1.75} />
-              {eq.limiter_enabled ? 'Soft Limiter On' : 'Limiter Off'}
-            </Badge>
-            <Text as="span" size="xs" tone="muted" mono>
-              Preamp {eq.preamp_db >= 0 ? `+${eq.preamp_db.toFixed(1)}` : eq.preamp_db.toFixed(1)} dB
-            </Text>
-          </div>
+          <Label>Frequency response · 20 Hz – 20 kHz</Label>
+          <Mono tone="secondary">
+            Preamp {eq.preamp_db >= 0 ? `+${eq.preamp_db.toFixed(1)}` : eq.preamp_db.toFixed(1)} dB
+          </Mono>
         </div>
 
-        <div className="rounded-lg bg-bg-deep border border-border-hairline overflow-hidden p-3">
+        <div className="rounded-md bg-bg-deep bragi-surface overflow-hidden p-3">
           <svg
             viewBox="0 0 760 190"
             className="w-full h-[180px] block"
@@ -292,18 +281,21 @@ export function EqualizerPage() {
                     x2={760}
                     y2={y}
                     stroke="currentColor"
-                    className={db === 0 ? 'text-border-strong' : 'text-border-hairline'}
+                    className={db === 0 ? 'text-hairline-strong' : 'text-hairline'}
                     strokeDasharray={db === 0 ? undefined : '3 4'}
                     strokeWidth={1}
                   />
-                  <text x={6} y={y - 3} className="fill-ink-muted font-mono text-[9px]">
+                  <text x={6} y={y - 3} className="fill-ink-muted font-mono text-[10px]">
                     {db > 0 ? `+${db}` : db} dB
                   </text>
                 </g>
               );
             })}
 
-            <path d={fillPath} className="fill-accent/14" />
+            <path
+              d={fillPath}
+              className={isProcessing ? 'fill-accent-soft' : 'fill-transparent'}
+            />
 
             <path
               d={curvePath}
@@ -332,12 +324,10 @@ export function EqualizerPage() {
         </div>
       </Card>
 
-      {/* Preset Bar */}
+      {/* Presets as neutral Chips (selected = ink-primary, never crimson) */}
       <Card padding="md" className="space-y-3">
         <div className="flex items-center justify-between gap-3">
-          <Text as="span" size="xs" tone="muted" weight="medium">
-            Presets
-          </Text>
+          <Label>Presets</Label>
           {savingPreset ? (
             <div className="flex items-center gap-2">
               <Input
@@ -358,53 +348,45 @@ export function EqualizerPage() {
             </div>
           ) : (
             <Button variant="ghost" size="sm" onClick={() => setSavingPreset(true)}>
-              <Plus size={13} strokeWidth={1.75} />
-              Save Custom Preset
+              <Plus size={14} strokeWidth={1.75} />
+              Save preset
             </Button>
           )}
         </div>
 
-        <div className="flex flex-wrap gap-1.5">
-          {allPresets.map((preset) => {
-            const active = eq.active_preset === preset.name;
-            return (
-              <div key={preset.name} className="inline-flex items-center">
-                <button
-                  type="button"
-                  onClick={() => applyPreset(preset)}
-                  className={`bragi-pressable h-8 px-3 rounded-lg text-[12px] font-medium border cursor-pointer ${
-                    active
-                      ? 'bg-accent text-accent-ink border-accent'
-                      : 'bg-bg-raised text-ink-secondary border-border-hairline hover:text-ink-primary hover:border-border-strong'
-                  }`}
+        <div className="flex flex-wrap gap-2">
+          {allPresets.map((preset) => (
+            <div key={preset.name} className="inline-flex items-center gap-1">
+              <Chip
+                selected={eq.active_preset === preset.name}
+                onClick={() => applyPreset(preset)}
+              >
+                {preset.name}
+              </Chip>
+              {!preset.builtin && (
+                <IconButton
+                  label={`Delete ${preset.name}`}
+                  variant="danger"
+                  size="sm"
+                  onClick={() => deleteCustomPreset(preset.name)}
                 >
-                  {preset.name}
-                </button>
-                {!preset.builtin && (
-                  <button
-                    type="button"
-                    aria-label={`Delete ${preset.name}`}
-                    onClick={() => deleteCustomPreset(preset.name)}
-                    className="bragi-pressable ml-1 h-7 w-7 rounded-md flex items-center justify-center text-ink-muted hover:text-ember hover:bg-ember-subtle cursor-pointer"
-                  >
-                    <Trash2 size={12} strokeWidth={1.75} />
-                  </button>
-                )}
-              </div>
-            );
-          })}
+                  <Trash2 size={13} strokeWidth={1.75} />
+                </IconButton>
+              )}
+            </div>
+          ))}
         </div>
       </Card>
 
       {/* Main 10-Band Fader Bank + Preamp / Protection Controls */}
-      <div className="grid grid-cols-1 lg:grid-cols-[220px_1fr] gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4">
         <Card padding="md" className="space-y-4">
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <Label>Preamp Gain</Label>
-              <Text as="span" size="xs" tone="accent" mono>
+              <Label>Preamp gain</Label>
+              <Mono tone={isProcessing && Math.abs(eq.preamp_db) > 0.05 ? 'accent' : 'secondary'}>
                 {eq.preamp_db >= 0 ? `+${eq.preamp_db.toFixed(1)}` : eq.preamp_db.toFixed(1)} dB
-              </Text>
+              </Mono>
             </div>
             <input
               type="range"
@@ -420,38 +402,38 @@ export function EqualizerPage() {
               className="bragi-range w-full accent-accent"
             />
             <Text size="xs" tone="muted">
-              Double-click slider to reset to 0.0 dB.
+              Double-click any slider to reset to 0.0 dB.
             </Text>
           </div>
 
-          <div className="border-t border-border-hairline pt-3 space-y-3">
+          <div className="border-t border-hairline pt-4 space-y-4">
             <div className="flex items-center justify-between gap-3">
-              <div>
-                <Text size="xs" weight="medium" tone="primary">
-                  Soft-Knee Limiter
+              <div className="space-y-0.5">
+                <Text size="sm" weight="medium" tone="primary">
+                  Soft limiter
                 </Text>
-                <Text size="xs" tone="muted">
-                  Prevents distortion above -0.9 dBFS
+                <Text size="xs" tone="secondary">
+                  Prevents clipping on heavy boosts
                 </Text>
               </div>
-              <Switch
-                label="Soft-Knee Limiter"
+              <Toggle
+                label="Soft limiter"
                 checked={eq.limiter_enabled}
                 onChange={(v) => void updateEqualizer({ ...eq, limiter_enabled: v })}
               />
             </div>
 
             <div className="flex items-center justify-between gap-3">
-              <div>
-                <Text size="xs" weight="medium" tone="primary">
-                  Auto Headroom
+              <div className="space-y-0.5">
+                <Text size="sm" weight="medium" tone="primary">
+                  Auto headroom
                 </Text>
-                <Text size="xs" tone="muted">
-                  Compensates heavy boosts
+                <Text size="xs" tone="secondary">
+                  Balances level when boosting bands
                 </Text>
               </div>
-              <Switch
-                label="Auto Headroom"
+              <Toggle
+                label="Auto headroom"
                 checked={eq.auto_preamp}
                 onChange={(v) => void updateEqualizer({ ...eq, auto_preamp: v })}
               />
@@ -464,18 +446,11 @@ export function EqualizerPage() {
             {eq.bands.map((band, idx) => (
               <div
                 key={idx}
-                className="flex flex-col items-center gap-2 rounded-lg bg-bg-deep border border-border-hairline py-3 px-1.5"
+                className="flex flex-col items-center gap-2 rounded-md bg-bg-deep bragi-surface py-3 px-1.5"
               >
-                <Text
-                  as="span"
-                  size="xs"
-                  tone={Math.abs(band.gain_db) > 0.05 ? 'accent' : 'muted'}
-                  mono
-                >
-                  {band.gain_db >= 0
-                    ? `+${band.gain_db.toFixed(1)}`
-                    : band.gain_db.toFixed(1)}
-                </Text>
+                <Mono tone={isProcessing && Math.abs(band.gain_db) > 0.05 ? 'accent' : 'muted'}>
+                  {band.gain_db >= 0 ? `+${band.gain_db.toFixed(1)}` : band.gain_db.toFixed(1)}
+                </Mono>
 
                 <div className="h-36 w-8 flex items-center justify-center relative">
                   <div className="h-full w-1.5 rounded-full bg-bg-raised relative overflow-hidden">
@@ -502,12 +477,10 @@ export function EqualizerPage() {
                   />
                 </div>
 
-                <Text as="span" size="xs" weight="medium" tone="secondary" mono>
-                  {formatFreq(band.freq_hz)}
-                </Text>
+                <Mono tone="secondary">{formatFreq(band.freq_hz)}</Mono>
 
                 {eq.pro_mode && (
-                  <div className="w-full pt-2 mt-1 border-t border-border-hairline space-y-1.5">
+                  <div className="w-full pt-2 mt-1 border-t border-hairline space-y-1.5">
                     <input
                       type="number"
                       aria-label={`Band ${idx + 1} frequency Hz`}
@@ -519,8 +492,8 @@ export function EqualizerPage() {
                           freq_hz: Math.max(20, Math.min(20000, Number(e.target.value) || 1000)),
                         })
                       }
-                      className="w-full h-6 rounded-sm bg-bg-raised border border-border-hairline px-1 text-center font-mono text-[10px] text-ink-primary"
-                      title="Center Frequency (Hz)"
+                      className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[11px] text-ink-primary"
+                      title="Center frequency (Hz)"
                     />
                     <input
                       type="number"
@@ -534,8 +507,8 @@ export function EqualizerPage() {
                           q_factor: Math.max(0.3, Math.min(10, Number(e.target.value) || 1.41)),
                         })
                       }
-                      className="w-full h-6 rounded-sm bg-bg-raised border border-border-hairline px-1 text-center font-mono text-[10px] text-ink-secondary"
-                      title="Q-Factor (Bandwidth)"
+                      className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[11px] text-ink-secondary"
+                      title="Q factor"
                     />
                     <select
                       aria-label={`Band ${idx + 1} filter type`}
@@ -543,7 +516,7 @@ export function EqualizerPage() {
                       onChange={(e) =>
                         setBand(idx, { filter_type: e.target.value as FilterType })
                       }
-                      className="w-full h-6 rounded-sm bg-bg-raised border border-border-hairline px-0.5 font-mono text-[9px] text-ink-muted"
+                      className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-0.5 font-mono text-[10px] text-ink-muted"
                     >
                       <option value="lowshelf">LS</option>
                       <option value="peaking">PK</option>
