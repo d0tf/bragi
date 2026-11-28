@@ -394,6 +394,69 @@ export function Chip({
 }
 Chip.displayName = 'Chip';
 
+export interface SegmentedControlOption<T extends string> {
+  value: T;
+  label: string;
+  icon?: React.ReactNode;
+}
+
+export interface SegmentedControlProps<T extends string> {
+  value: T | null | undefined;
+  options: readonly SegmentedControlOption<T>[];
+  onChange: (value: T) => void;
+  ariaLabel?: string;
+  className?: string;
+}
+
+/**
+ * Symmetric concentric segmented switcher (DESIGN.md §3 & §7):
+ * - Outer track: 36px height (`h-9`), 4px uniform inset (`p-1`), 10px radius (`rounded-md`).
+ * - Inner item: 28px height (`h-7`), 6px radius (`rounded-sm`) -> exact concentric `10 - 4 = 6px`
+ *   and symmetric `4 + 28 + 4 = 36px` on all 4 sides.
+ * - Neutral active fill (`bg-bg-hover`), never crimson.
+ */
+export function SegmentedControl<T extends string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  className,
+}: SegmentedControlProps<T>) {
+  return (
+    <div
+      role="group"
+      aria-label={ariaLabel}
+      className={clsx(
+        'inline-flex items-center h-9 p-1 gap-1 rounded-md bg-bg-card bragi-surface shrink-0',
+        className,
+      )}
+    >
+      {options.map((opt) => {
+        const active = value === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onChange(opt.value)}
+            className={clsx(
+              'bragi-pressable inline-flex items-center justify-center gap-1.5 h-7 px-3 rounded-sm text-[12px] leading-none font-medium whitespace-nowrap cursor-pointer',
+              'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+              active
+                ? 'bg-bg-hover text-ink-primary'
+                : 'text-ink-secondary hover:text-ink-primary',
+            )}
+          >
+            {opt.icon}
+            <span>{opt.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+SegmentedControl.displayName = 'SegmentedControl';
+
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
   size?: 'sm' | 'md';
@@ -903,6 +966,7 @@ export interface MediaCardProps {
   paused?: boolean;
   rounded?: 'square' | 'circle';
   onClick: () => void;
+  onSubtitleClick?: () => void;
 }
 
 export function MediaCard({
@@ -913,15 +977,10 @@ export function MediaCard({
   paused = false,
   rounded = 'square',
   onClick,
+  onSubtitleClick,
 }: MediaCardProps) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={clsx(
-        'group bragi-pressable w-full text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-lg',
-      )}
-    >
+  const coverAndTitle = (
+    <>
       <div
         className={clsx(
           'relative aspect-square w-full overflow-hidden bg-bg-raised bragi-surface mb-2.5',
@@ -952,6 +1011,39 @@ export function MediaCard({
           {title}
         </Text>
       </div>
+    </>
+  );
+
+  if (onSubtitleClick && subtitle) {
+    return (
+      <div className="group w-full text-left">
+        <button
+          type="button"
+          onClick={onClick}
+          className="bragi-pressable block w-full text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-lg"
+        >
+          {coverAndTitle}
+        </button>
+        <button
+          type="button"
+          onClick={onSubtitleClick}
+          className="mt-0.5 block max-w-full text-left text-[13px] leading-[18px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+        >
+          {subtitle}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={clsx(
+        'group bragi-pressable w-full text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-lg',
+      )}
+    >
+      {coverAndTitle}
       {subtitle && (
         <Text as="div" size="sm" tone="secondary" truncate className="mt-0.5">
           {subtitle}
@@ -994,6 +1086,7 @@ export interface TrackRowProps {
   compact?: boolean;
   showAlbum?: boolean;
   onClick: () => void;
+  onArtistClick?: () => void;
   style?: React.CSSProperties;
 }
 
@@ -1009,20 +1102,42 @@ export function TrackRow({
   compact = false,
   showAlbum = true,
   onClick,
+  onArtistClick,
   style,
 }: TrackRowProps) {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onClick();
+    }
+  };
+
+  const artistEl = onArtistClick ? (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onArtistClick();
+      }}
+      className="block max-w-full text-left text-[13px] leading-[18px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+    >
+      {artist}
+    </button>
+  ) : (
+    <Text as="div" size="sm" tone="secondary" truncate>
+      {artist}
+    </Text>
+  );
+
   if (compact) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        style={style}
-        className={clsx(
-          'group bragi-pressable w-full h-14 px-2.5 rounded-md flex items-center gap-3 text-left cursor-pointer',
-          'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
-          playing ? 'bg-accent-soft' : 'hover:bg-bg-raised',
-        )}
-      >
+    const cls = clsx(
+      'group bragi-pressable w-full h-14 px-2.5 rounded-md flex items-center gap-3 text-left cursor-pointer',
+      'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+      playing ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+    );
+    const body = (
+      <>
         <div className="relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
           <MediaCover
             src={thumbnailUrl}
@@ -1047,33 +1162,48 @@ export function TrackRow({
           >
             {title}
           </Text>
-          <Text as="div" size="sm" tone="secondary" truncate>
-            {artist}
-          </Text>
+          {artistEl}
         </div>
         {durationSecs > 0 && (
           <Mono tone="muted" align="right" className="shrink-0">
             {formatTime(durationSecs)}
           </Mono>
         )}
+      </>
+    );
+
+    if (onArtistClick) {
+      return (
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={onClick}
+          onKeyDown={handleKeyDown}
+          style={style}
+          className={cls}
+        >
+          {body}
+        </div>
+      );
+    }
+
+    return (
+      <button type="button" onClick={onClick} style={style} className={cls}>
+        {body}
       </button>
     );
   }
 
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      style={style}
-      className={clsx(
-        'group bragi-pressable w-full h-14 px-3 rounded-md grid items-center gap-3 text-left cursor-pointer',
-        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
-        showAlbum
-          ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
-          : 'grid-cols-[28px_40px_minmax(0,1fr)_52px]',
-        playing ? 'bg-accent-soft' : 'hover:bg-bg-raised',
-      )}
-    >
+  const rowCls = clsx(
+    'group bragi-pressable w-full h-14 px-3 rounded-md grid items-center gap-3 text-left cursor-pointer',
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+    showAlbum
+      ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
+      : 'grid-cols-[28px_40px_minmax(0,1fr)_52px]',
+    playing ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+  );
+  const rowBody = (
+    <>
       <div className="flex items-center justify-end">
         {playing ? (
           <NowPlayingBars paused={paused} />
@@ -1099,9 +1229,7 @@ export function TrackRow({
         >
           {title}
         </Text>
-        <Text as="div" size="sm" tone="secondary" truncate>
-          {artist}
-        </Text>
+        {artistEl}
       </div>
       {showAlbum && (
         <Text as="div" size="sm" tone="secondary" truncate className="hidden md:block">
@@ -1111,6 +1239,27 @@ export function TrackRow({
       <Mono tone="muted" align="right">
         {durationSecs > 0 ? formatTime(durationSecs) : ''}
       </Mono>
+    </>
+  );
+
+  if (onArtistClick) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={onClick}
+        onKeyDown={handleKeyDown}
+        style={style}
+        className={rowCls}
+      >
+        {rowBody}
+      </div>
+    );
+  }
+
+  return (
+    <button type="button" onClick={onClick} style={style} className={rowCls}>
+      {rowBody}
     </button>
   );
 }
@@ -1124,6 +1273,7 @@ export interface QueueItemProps {
   current?: boolean;
   paused?: boolean;
   onClick: () => void;
+  onArtistClick?: () => void;
 }
 
 export function QueueItem({
@@ -1134,17 +1284,15 @@ export function QueueItem({
   current = false,
   paused = false,
   onClick,
+  onArtistClick,
 }: QueueItemProps) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={clsx(
-        'bragi-pressable w-full flex items-center gap-3 p-2 rounded-md text-left cursor-pointer',
-        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
-        current ? 'bg-accent-soft' : 'hover:bg-bg-raised',
-      )}
-    >
+  const cls = clsx(
+    'bragi-pressable w-full flex items-center gap-3 p-2 rounded-md text-left cursor-pointer',
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+    current ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+  );
+  const content = (
+    <>
       <div className="relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
         <MediaCover src={thumbnailUrl} alt={title} iconSize={15} className="h-full w-full" />
         {current && (
@@ -1163,15 +1311,54 @@ export function QueueItem({
         >
           {title}
         </Text>
-        <Text as="div" size="sm" tone="secondary" truncate>
-          {artist}
-        </Text>
+        {onArtistClick ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onArtistClick();
+            }}
+            className="block max-w-full text-left text-[13px] leading-[18px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+          >
+            {artist}
+          </button>
+        ) : (
+          <Text as="div" size="sm" tone="secondary" truncate>
+            {artist}
+          </Text>
+        )}
       </div>
       {durationSecs > 0 && (
         <Mono tone="muted" align="right" className="shrink-0">
           {formatTime(durationSecs)}
         </Mono>
       )}
+    </>
+  );
+
+  if (onArtistClick) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={onClick}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onClick();
+          }
+        }}
+        className={cls}
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <button type="button" onClick={onClick} className={cls}>
+      {content}
     </button>
   );
 }

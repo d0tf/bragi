@@ -106,3 +106,41 @@ export function formatTime(seconds: number): string {
   const secs = total % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
+
+const TRACK_PREFIX_LABELS = new Set(['song', 'video', 'single', 'episode', 'track', 'album', 'ep']);
+const METADATA_SUFFIX_RE = /\b(plays|views|subscribers|monthly audience|listeners|songs|tracks)$/i;
+
+/**
+ * Strip YouTube Music card type prefixes ("Song • ") and trailing view/play counts
+ * ("• 58K plays", "• 1.2M views") so artist names display cleanly and resolve accurately.
+ */
+export function cleanArtistName(raw: string | null | undefined): string {
+  const input = (raw ?? '').trim();
+  if (!input) return '';
+
+  const parts = input
+    .split(/[•·]/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  while (parts.length > 0 && TRACK_PREFIX_LABELS.has(parts[0].toLowerCase())) {
+    parts.shift();
+  }
+
+  const kept = parts.filter((p) => !METADATA_SUFFIX_RE.test(p) && !/^\d{4}$/.test(p));
+  if (kept.length > 0) {
+    return kept.join(' · ');
+  }
+  return parts.join(' · ') || input;
+}
+
+/**
+ * Extract the lead artist name for search resolution when a track credits multiple artists
+ * (e.g. "Don Toliver, CHASE B & SoFaygo" -> "Don Toliver").
+ */
+export function primaryArtistName(raw: string | null | undefined): string {
+  const cleaned = cleanArtistName(raw);
+  if (!cleaned) return '';
+  const lead = cleaned.split(/\s*(?:,|&|feat\.?|ft\.?|x|·)\s*/i)[0]?.trim();
+  return lead || cleaned;
+}

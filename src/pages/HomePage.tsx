@@ -16,6 +16,7 @@ import {
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
+import { cleanArtistName } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { HomeShelf, ShelfItem, TrackItem } from '@/types/bragi';
 
@@ -36,13 +37,12 @@ function getTimeEyebrow(): string {
 }
 
 function shelfItemToTrack(item: ShelfItem): TrackItem {
-  const cleanArtist = (item.subtitle || 'Unknown artist')
-    .replace(/^(Song|Video|Single|Episode|Track)\s*[•·]\s*/i, '')
-    .trim();
+  const cleanArtist = cleanArtistName(item.subtitle) || 'Unknown artist';
   return {
     video_id: item.video_id ?? item.id,
     title: item.title,
-    artist: cleanArtist || 'Unknown artist',
+    artist: cleanArtist,
+    artist_id: item.artist_id ?? null,
     duration_secs: item.duration_secs ?? 0,
     thumbnail_url: item.thumbnail_url,
   };
@@ -60,6 +60,7 @@ export function HomePage() {
   const loadHome = useAppStore((s) => s.loadHome);
   const loadLibrary = useAppStore((s) => s.loadLibrary);
   const openCollection = useAppStore((s) => s.openCollection);
+  const openArtist = useAppStore((s) => s.openArtist);
   const closeCollection = useAppStore((s) => s.closeCollection);
   const playTrack = useAppStore((s) => s.playTrack);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
@@ -118,7 +119,9 @@ export function HomePage() {
                 alt={activeCollection.title}
                 iconSize={36}
                 loading="eager"
-                className="h-44 w-44 rounded-xl bragi-floating shrink-0"
+                className={`h-44 w-44 bragi-floating shrink-0 ${
+                  activeCollection.kind === 'artist' ? 'rounded-full' : 'rounded-xl'
+                }`}
               />
               <div className="space-y-3 min-w-0">
                 <Label>{activeCollection.kind}</Label>
@@ -159,13 +162,14 @@ export function HomePage() {
                     key={`${track.video_id}-${idx}`}
                     index={idx}
                     title={track.title}
-                    artist={track.artist}
+                    artist={cleanArtistName(track.artist) || track.artist}
                     album={track.album}
                     durationSecs={track.duration_secs}
                     thumbnailUrl={track.thumbnail_url}
                     playing={isCurrent}
                     paused={!player.is_playing}
                     onClick={() => void playTrack(track, activeCollection.tracks, idx)}
+                    onArtistClick={() => void openArtist(track.artist, track.artist_id)}
                   />
                 );
               })}
@@ -206,7 +210,7 @@ export function HomePage() {
                 <MoreHorizontal size={16} strokeWidth={1.75} />
               </IconButton>
               {menuOpen && (
-                <div className="bragi-menu-enter bragi-floating absolute right-0 top-9 w-44 rounded-lg bg-bg-card p-1.5 z-30">
+                <div className="bragi-menu-enter bragi-floating absolute right-0 top-9 w-44 rounded-lg bg-bg-card p-1 z-30">
                   <button
                     type="button"
                     onClick={() => {
@@ -264,9 +268,13 @@ export function HomePage() {
                   <Text as="div" size="md" weight="medium" tone="primary" truncate>
                     {resumeTrack.title}
                   </Text>
-                  <Text as="div" size="sm" tone="secondary" truncate>
-                    {resumeTrack.artist}
-                  </Text>
+                  <button
+                    type="button"
+                    onClick={() => void openArtist(resumeTrack.artist, resumeTrack.artist_id)}
+                    className="block max-w-full text-left text-[13px] leading-[18px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+                  >
+                    {cleanArtistName(resumeTrack.artist) || resumeTrack.artist}
+                  </button>
                 </div>
                 <PlayButton
                   size="sm"
@@ -317,6 +325,7 @@ export function HomePage() {
               currentVideoId={player.current_track?.video_id ?? null}
               isPlaying={player.is_playing}
               onSelect={handleShelfItemClick}
+              onArtistClick={(name, id) => void openArtist(name, id)}
               onPlayAll={(tracks) => {
                 if (tracks.length > 0) void playTrack(tracks[0], tracks, 0);
               }}
@@ -334,6 +343,7 @@ function ShelfSection({
   currentVideoId,
   isPlaying,
   onSelect,
+  onArtistClick,
   onPlayAll,
 }: {
   shelf: HomeShelf;
@@ -341,6 +351,7 @@ function ShelfSection({
   currentVideoId: string | null;
   isPlaying: boolean;
   onSelect: (item: ShelfItem) => void;
+  onArtistClick: (artistName: string, artistId?: string | null) => void;
   onPlayAll: (tracks: TrackItem[]) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -378,6 +389,7 @@ function ShelfSection({
                 playing={isCurrent}
                 paused={!isPlaying}
                 onClick={() => onSelect(item)}
+                onArtistClick={() => onArtistClick(track.artist, track.artist_id)}
               />
             );
           })}
@@ -407,16 +419,26 @@ function ShelfSection({
       <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
         {visibleItems.map((item, iIdx) => {
           const isCurrent = Boolean(item.video_id && currentVideoId === item.video_id);
+          const isArtistSubtitle =
+            (item.kind === 'track' || item.kind === 'album') && Boolean(item.subtitle.trim());
+          const displaySubtitle = isArtistSubtitle
+            ? cleanArtistName(item.subtitle) || item.subtitle
+            : item.subtitle || item.kind;
           return (
             <MediaCard
               key={`${item.id}-${iIdx}`}
               title={item.title}
-              subtitle={item.subtitle || item.kind}
+              subtitle={displaySubtitle}
               thumbnailUrl={item.thumbnail_url}
               playing={isCurrent}
               paused={!isPlaying}
               rounded={item.kind === 'artist' ? 'circle' : 'square'}
               onClick={() => onSelect(item)}
+              onSubtitleClick={
+                isArtistSubtitle
+                  ? () => onArtistClick(displaySubtitle, item.artist_id)
+                  : undefined
+              }
             />
           );
         })}

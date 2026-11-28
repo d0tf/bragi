@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { listen } from '@tauri-apps/api/event';
-import { bragiApi, type LibraryData } from '@/lib/tauri';
+import { bragiApi, cleanArtistName, primaryArtistName, type LibraryData } from '@/lib/tauri';
 import type {
   AppConfig,
   AuthState,
@@ -83,6 +83,7 @@ interface AppStore {
   loadHome: (force?: boolean) => Promise<void>;
   loadLibrary: (force?: boolean) => Promise<void>;
   openCollection: (id: string, kind: string) => Promise<void>;
+  openArtist: (artistName: string, artistId?: string | null) => Promise<void>;
   closeCollection: () => void;
 
   playTrack: (track: TrackItem, queue?: TrackItem[], queueIndex?: number) => Promise<void>;
@@ -483,15 +484,73 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   openCollection: async (id, kind) => {
-    set({ collectionLoading: true });
+    set({ lyricsOpen: false, activeTab: 'home', collectionLoading: true });
     try {
       const detail = await bragiApi.getCollectionDetail(id, kind);
-      const { activeTab, navHistory, navIndex } = get();
+      const { navHistory, navIndex } = get();
       const next = pushNavEntry(navHistory, navIndex, {
-        activeTab,
+        activeTab: 'home',
         activeCollection: detail,
       });
-      set({ activeCollection: detail, ...next });
+      set({ activeTab: 'home', activeCollection: detail, ...next });
+    } catch {
+      set({ homeSyncError: `Could not load ${kind}.` });
+    } finally {
+      set({ collectionLoading: false });
+    }
+  },
+  openArtist: async (artistName, artistId) => {
+    const directId = artistId?.trim();
+    if (directId && directId.startsWith('UC')) {
+      await get().openCollection(directId, 'artist');
+      return;
+    }
+
+    const cleaned = cleanArtistName(artistName);
+    const primary = primaryArtistName(cleaned);
+    if (
+      !primary ||
+      primary.toLowerCase() === 'unknown artist' ||
+      primary.toLowerCase() === 'youtube music'
+    ) {
+      return;
+    }
+
+    set({ lyricsOpen: false, activeTab: 'home', collectionLoading: true });
+    try {
+      const [foundTracks, foundCollections] = await bragiApi.searchMusic(primary);
+      const lower = primary.toLowerCase();
+      const artists = foundCollections.filter((c) => c.kind === 'artist');
+      const matchedArtist =
+        artists.find((a) => a.title.trim().toLowerCase() === lower) ??
+        artists.find((a) => a.title.trim().toLowerCase().includes(lower)) ??
+        artists[0];
+
+      const resolvedId =
+        matchedArtist?.id ??
+        foundTracks.find(
+          (t) => t.artist_id && cleanArtistName(t.artist).toLowerCase().includes(lower),
+        )?.artist_id ??
+        foundTracks.find((t) => Boolean(t.artist_id))?.artist_id ??
+        null;
+
+      if (resolvedId) {
+        const detail = await bragiApi.getCollectionDetail(resolvedId, 'artist');
+        const { navHistory, navIndex } = get();
+        const next = pushNavEntry(navHistory, navIndex, {
+          activeTab: 'home',
+          activeCollection: detail,
+        });
+        set({ activeTab: 'home', activeCollection: detail, ...next });
+        return;
+      }
+
+      // Graceful fallback: open search results for the artist if no channel exists
+      set({ searchQuery: primary });
+      get().setActiveTab('search');
+    } catch {
+      set({ searchQuery: primary });
+      get().setActiveTab('search');
     } finally {
       set({ collectionLoading: false });
     }

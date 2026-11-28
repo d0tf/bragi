@@ -4,7 +4,6 @@ import {
   Card,
   Chip,
   Heading,
-  IconButton,
   Input,
   Kbd,
   Mono,
@@ -134,7 +133,7 @@ export function SettingsPage() {
                 key={sec.id}
                 type="button"
                 onClick={() => scrollToSection(sec.id)}
-                className={`bragi-pressable h-9 px-3 rounded-md text-left whitespace-nowrap cursor-pointer ${
+                className={`bragi-pressable flex items-center h-9 px-3 rounded-md text-left whitespace-nowrap cursor-pointer ${
                   active
                     ? 'bg-bg-raised text-ink-primary'
                     : 'text-ink-secondary hover:bg-bg-card hover:text-ink-primary'
@@ -183,31 +182,35 @@ export function SettingsPage() {
                 title="Interface zoom"
                 description="Resize the entire window with Ctrl +, Ctrl -, or Ctrl 0."
                 control={
-                  <div className="inline-flex items-center gap-1 rounded-md bg-bg-raised bragi-inset-strong p-0.5">
-                    <IconButton
-                      label="Zoom out (Ctrl -)"
-                      size="sm"
+                  <div className="inline-flex items-center h-9 p-1 gap-1 rounded-md bg-bg-raised bragi-inset-strong">
+                    <button
+                      type="button"
+                      aria-label="Zoom out (Ctrl -)"
+                      title="Zoom out (Ctrl -)"
                       disabled={uiZoom <= 0.8}
                       onClick={() => stepUiZoom(-0.1)}
+                      className="bragi-pressable inline-flex items-center justify-center h-7 w-7 rounded-sm text-ink-secondary hover:bg-bg-hover hover:text-ink-primary disabled:opacity-40 disabled:pointer-events-none cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                     >
                       <Minus size={13} strokeWidth={1.75} />
-                    </IconButton>
+                    </button>
                     <button
                       type="button"
                       onClick={resetUiZoom}
                       title="Reset zoom to 100% (Ctrl 0)"
-                      className="h-7 min-w-[52px] px-2 rounded-sm hover:bg-bg-hover cursor-pointer"
+                      className="bragi-pressable inline-flex items-center justify-center h-7 min-w-[52px] px-2 rounded-sm hover:bg-bg-hover cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                     >
                       <Mono tone="primary">{Math.round(uiZoom * 100)}%</Mono>
                     </button>
-                    <IconButton
-                      label="Zoom in (Ctrl +)"
-                      size="sm"
+                    <button
+                      type="button"
+                      aria-label="Zoom in (Ctrl +)"
+                      title="Zoom in (Ctrl +)"
                       disabled={uiZoom >= 1.5}
                       onClick={() => stepUiZoom(0.1)}
+                      className="bragi-pressable inline-flex items-center justify-center h-7 w-7 rounded-sm text-ink-secondary hover:bg-bg-hover hover:text-ink-primary disabled:opacity-40 disabled:pointer-events-none cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                     >
                       <Plus size={13} strokeWidth={1.75} />
-                    </IconButton>
+                    </button>
                   </div>
                 }
               />
@@ -557,7 +560,7 @@ export function SettingsPage() {
                 title="Skip categories"
                 description="Choose which segments SponsorBlock jumps past."
                 control={
-                  <div className="flex flex-wrap justify-end gap-1.5 max-w-md">
+                  <div className="flex flex-wrap justify-end gap-2 max-w-md">
                     {SPONSOR_CATEGORIES.map((c) => (
                       <Chip
                         key={c.id}
@@ -742,7 +745,7 @@ export function SettingsPage() {
                 title="Keyboard shortcuts"
                 description="Search, settings, sidebar, zoom, and playback."
                 control={
-                  <div className="flex flex-wrap justify-end gap-1.5">
+                  <div className="flex flex-wrap justify-end gap-2">
                     <Kbd>Ctrl K</Kbd>
                     <Kbd>Ctrl ,</Kbd>
                     <Kbd>Ctrl B</Kbd>

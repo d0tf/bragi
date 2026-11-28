@@ -22,6 +22,8 @@ pub struct ShelfItem {
     pub kind: String, // "track" | "album" | "playlist" | "artist"
     pub video_id: Option<String>,
     pub duration_secs: Option<u32>,
+    #[serde(default)]
+    pub artist_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

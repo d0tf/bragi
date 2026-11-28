@@ -25,6 +25,7 @@ const mockBragiApi = {
   updateEqualizer: vi.fn(),
   getAuthState: vi.fn(),
   getHomeFeed: vi.fn(),
+  searchMusic: vi.fn(),
   getCollectionDetail: vi.fn(),
   getPlayerState: vi.fn(),
   playTrack: vi.fn(),
@@ -44,10 +45,15 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: mockListen,
 }));
 
-vi.mock('@/lib/tauri', () => ({
-  bragiApi: mockBragiApi,
-}));
+vi.mock('@/lib/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tauri')>();
+  return {
+    ...actual,
+    bragiApi: mockBragiApi,
+  };
+});
 
+const { cleanArtistName, primaryArtistName } = await import('@/lib/tauri');
 const { useAppStore } = await import('@/stores/appStore');
 
 const TRACK_A: TrackItem = {
@@ -617,5 +623,55 @@ describe('useAppStore', () => {
 
     useAppStore.getState().navigateForward();
     expect(useAppStore.getState().activeTab).toBe('library');
+  });
+
+  it('cleans artist metadata and resolves artist navigation directly, via search, or search fallback', async () => {
+    expect(cleanArtistName('moshc0re • 58K plays')).toBe('moshc0re');
+    expect(cleanArtistName('Song • Joji · 14M views')).toBe('Joji');
+    expect(primaryArtistName('Don Toliver, CHASE B & SoFaygo • 14M plays')).toBe('Don Toliver');
+
+    const artistDetail = {
+      id: 'UC_moshc0re_01',
+      title: 'moshc0re',
+      subtitle: 'Artist • Top Songs',
+      thumbnail_url: 'https://img.example/mosh.jpg',
+      kind: 'artist' as const,
+      tracks: [TRACK_A],
+    };
+
+    // 1. Direct artist_id navigation closes LyricsStage and opens the Artist collection immediately
+    mockBragiApi.getCollectionDetail.mockResolvedValueOnce(artistDetail);
+    useAppStore.setState({ lyricsOpen: true, stageMode: 'lyrics', activeTab: 'library' });
+    await useAppStore.getState().openArtist('moshc0re • 58K plays', 'UC_moshc0re_01');
+    expect(mockBragiApi.getCollectionDetail).toHaveBeenLastCalledWith('UC_moshc0re_01', 'artist');
+    expect(useAppStore.getState().lyricsOpen).toBe(false);
+    expect(useAppStore.getState().activeTab).toBe('home');
+    expect(useAppStore.getState().activeCollection?.id).toBe('UC_moshc0re_01');
+
+    // 2. Without artist_id, searches cleaned artist name and opens matching artist channel
+    mockBragiApi.searchMusic.mockResolvedValueOnce([
+      [],
+      [
+        {
+          id: 'UC_moshc0re_01',
+          title: 'moshc0re',
+          subtitle: 'Artist',
+          thumbnail_url: 'https://img.example/mosh.jpg',
+          kind: 'artist',
+        },
+      ],
+    ]);
+    mockBragiApi.getCollectionDetail.mockResolvedValueOnce(artistDetail);
+    useAppStore.setState({ activeCollection: null, lyricsOpen: true });
+    await useAppStore.getState().openArtist('moshc0re • 58K plays', null);
+    expect(mockBragiApi.searchMusic).toHaveBeenLastCalledWith('moshc0re');
+    expect(useAppStore.getState().activeCollection?.title).toBe('moshc0re');
+    expect(useAppStore.getState().lyricsOpen).toBe(false);
+
+    // 3. When no artist channel exists, gracefully falls back to SearchPage for that artist
+    mockBragiApi.searchMusic.mockResolvedValueOnce([[], []]);
+    await useAppStore.getState().openArtist('Obscure Indie Act', null);
+    expect(useAppStore.getState().activeTab).toBe('search');
+    expect(useAppStore.getState().searchQuery).toBe('Obscure Indie Act');
   });
 });

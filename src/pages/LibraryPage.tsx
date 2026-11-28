@@ -17,6 +17,7 @@ import {
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
+import { cleanArtistName } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { TrackItem } from '@/types/bragi';
 
@@ -31,7 +32,7 @@ export function LibraryPage() {
   const setAuthModalOpen = useAppStore((s) => s.setAuthModalOpen);
   const playTrack = useAppStore((s) => s.playTrack);
   const openCollection = useAppStore((s) => s.openCollection);
-  const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const openArtist = useAppStore((s) => s.openArtist);
 
   const [filter, setFilter] = useState<LibraryFilter>('all');
 
@@ -148,10 +149,7 @@ export function LibraryPage() {
                     title={pl.title}
                     subtitle={pl.subtitle}
                     thumbnailUrl={pl.thumbnail_url}
-                    onClick={() => {
-                      setActiveTab('home');
-                      void openCollection(pl.id, pl.kind);
-                    }}
+                    onClick={() => void openCollection(pl.id, pl.kind)}
                   />
                 ))}
               </div>
@@ -186,6 +184,7 @@ export function LibraryPage() {
                 currentVideoId={player.current_track?.video_id ?? null}
                 isPlaying={player.is_playing}
                 onSelect={(t, idx) => void playTrack(t, data.liked_tracks, idx)}
+                onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
               />
             </section>
           )}
@@ -218,6 +217,7 @@ export function LibraryPage() {
                 currentVideoId={player.current_track?.video_id ?? null}
                 isPlaying={player.is_playing}
                 onSelect={(t, idx) => void playTrack(t, data.history, idx)}
+                onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
               />
             </section>
           )}
@@ -237,6 +237,7 @@ export function LibraryPage() {
                   currentVideoId={player.current_track?.video_id ?? null}
                   isPlaying={player.is_playing}
                   onSelect={(t, idx) => void playTrack(t, data.local_recent, idx)}
+                  onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
                 />
               )}
             </section>
@@ -252,11 +253,13 @@ function TrackTableCard({
   currentVideoId,
   isPlaying,
   onSelect,
+  onArtistClick,
 }: {
   tracks: TrackItem[];
   currentVideoId: string | null;
   isPlaying: boolean;
   onSelect: (track: TrackItem, index: number) => void;
+  onArtistClick: (track: TrackItem) => void;
 }) {
   const [visibleCount, setVisibleCount] = useState(60);
 
@@ -277,7 +280,7 @@ function TrackTableCard({
             key={`${t.video_id}-${idx}`}
             index={idx}
             title={t.title}
-            artist={t.artist}
+            artist={cleanArtistName(t.artist) || t.artist}
             album={t.album}
             durationSecs={t.duration_secs}
             thumbnailUrl={t.thumbnail_url}
@@ -285,6 +288,7 @@ function TrackTableCard({
             paused={!isPlaying}
             style={{ contentVisibility: 'auto', containIntrinsicSize: '56px' }}
             onClick={() => onSelect(t, idx)}
+            onArtistClick={() => onArtistClick(t)}
           />
         );
       })}

@@ -32,6 +32,7 @@ export function TitleBar() {
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const setAuthModalOpen = useAppStore((s) => s.setAuthModalOpen);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const navigateBack = useAppStore((s) => s.navigateBack);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
   const setSearchQuery = useAppStore((s) => s.setSearchQuery);
   const addRecentSearch = useAppStore((s) => s.addRecentSearch);
@@ -54,9 +55,11 @@ export function TitleBar() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setLyricsOpen(false);
-        setActiveTab('search');
         setHistoryOpen(true);
+        if (useAppStore.getState().searchQuery.trim()) {
+          setLyricsOpen(false);
+          setActiveTab('search');
+        }
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       }
@@ -161,7 +164,7 @@ export function TitleBar() {
             setLyricsOpen(false);
             setActiveTab('home');
           }}
-          className="bragi-pressable inline-flex items-center gap-2 rounded-sm px-1 py-0.5 cursor-pointer hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          className="bragi-pressable inline-flex items-center gap-2 h-8 px-1.5 rounded-md cursor-pointer hover:bg-bg-raised focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           <BragiMark size={18} />
           <Wordmark>Bragi</Wordmark>
@@ -182,23 +185,39 @@ export function TitleBar() {
           placeholder="Search songs, albums, artists..."
           value={searchQuery}
           onFocus={() => {
-            setLyricsOpen(false);
             setHistoryOpen(true);
             setHighlightedIdx(-1);
-            if (activeTab !== 'search') setActiveTab('search');
+            if (searchQuery.trim()) {
+              setLyricsOpen(false);
+              if (activeTab !== 'search') setActiveTab('search');
+            }
           }}
           onChange={(e) => {
-            setSearchQuery(e.target.value);
-            setLyricsOpen(false);
+            const val = e.target.value;
+            setSearchQuery(val);
             setHistoryOpen(true);
             setHighlightedIdx(-1);
-            if (activeTab !== 'search') setActiveTab('search');
+            if (val.trim()) {
+              setLyricsOpen(false);
+              if (activeTab !== 'search') setActiveTab('search');
+            } else if (activeTab === 'search') {
+              navigateBack();
+              if (useAppStore.getState().activeTab === 'search') {
+                setActiveTab('home');
+              }
+            }
           }}
           onKeyDown={handleSearchKeyDown}
           onClear={() => {
             setSearchQuery('');
             setHistoryOpen(true);
             setHighlightedIdx(-1);
+            if (activeTab === 'search') {
+              navigateBack();
+              if (useAppStore.getState().activeTab === 'search') {
+                setActiveTab('home');
+              }
+            }
             searchInputRef.current?.focus();
           }}
           containerClassName="w-full"
@@ -208,7 +227,7 @@ export function TitleBar() {
           <div
             role="listbox"
             aria-label="Recent searches"
-            className="bragi-menu-enter bragi-floating absolute inset-x-0 top-10 rounded-lg bg-bg-card p-1.5 z-50 space-y-0.5"
+            className="bragi-menu-enter bragi-floating absolute inset-x-0 top-10 rounded-lg bg-bg-card p-1 z-50 space-y-0.5"
           >
             <div className="flex items-center justify-between px-2.5 py-1">
               <Label>Recent searches</Label>

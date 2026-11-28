@@ -11,7 +11,7 @@ import {
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
-import { bragiApi } from '@/lib/tauri';
+import { bragiApi, cleanArtistName } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { ShelfItem, TrackItem } from '@/types/bragi';
 
@@ -21,7 +21,7 @@ export function SearchPage() {
   const player = useAppStore((s) => s.player);
   const playTrack = useAppStore((s) => s.playTrack);
   const openCollection = useAppStore((s) => s.openCollection);
-  const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const openArtist = useAppStore((s) => s.openArtist);
 
   const [loading, setLoading] = useState(false);
   const [tracks, setTracks] = useState<TrackItem[]>([]);
@@ -144,9 +144,13 @@ export function SearchPage() {
                         <Heading level={2} className="truncate">
                           {topTrack.title}
                         </Heading>
-                        <Text size="sm" tone="secondary" truncate>
-                          {topTrack.artist}
-                        </Text>
+                        <button
+                          type="button"
+                          onClick={() => void openArtist(topTrack.artist, topTrack.artist_id)}
+                          className="block max-w-full text-left text-[13px] leading-[18px] text-ink-secondary hover:text-ink-primary hover:underline truncate cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-sm"
+                        >
+                          {cleanArtistName(topTrack.artist) || topTrack.artist}
+                        </button>
                       </div>
                       <PlayButton
                         size="md"
@@ -166,7 +170,9 @@ export function SearchPage() {
                       alt={topCollection.title}
                       iconSize={32}
                       loading="eager"
-                      className="h-24 w-24 rounded-lg bragi-surface"
+                      className={`h-24 w-24 bragi-surface ${
+                        topCollection.kind === 'artist' ? 'rounded-full' : 'rounded-lg'
+                      }`}
                     />
                     <div className="flex items-end justify-between gap-4">
                       <div className="min-w-0 space-y-1">
@@ -181,10 +187,7 @@ export function SearchPage() {
                       <PlayButton
                         size="md"
                         label={`Open ${topCollection.title}`}
-                        onClick={() => {
-                          setActiveTab('home');
-                          void openCollection(topCollection.id, topCollection.kind);
-                        }}
+                        onClick={() => void openCollection(topCollection.id, topCollection.kind)}
                       />
                     </div>
                   </Card>
@@ -204,13 +207,14 @@ export function SearchPage() {
                         key={`${track.video_id}-${idx}`}
                         index={idx}
                         title={track.title}
-                        artist={track.artist}
+                        artist={cleanArtistName(track.artist) || track.artist}
                         album={track.album}
                         durationSecs={track.duration_secs}
                         thumbnailUrl={track.thumbnail_url}
                         playing={isCurrent}
                         paused={!player.is_playing}
                         onClick={() => void playTrack(track, tracks, idx)}
+                        onArtistClick={() => void openArtist(track.artist, track.artist_id)}
                       />
                     );
                   })}
@@ -227,12 +231,14 @@ export function SearchPage() {
                   <MediaCard
                     key={`${item.id}-${idx}`}
                     title={item.title}
-                    subtitle={item.subtitle}
+                    subtitle={cleanArtistName(item.subtitle) || item.subtitle}
                     thumbnailUrl={item.thumbnail_url}
-                    onClick={() => {
-                      setActiveTab('home');
-                      void openCollection(item.id, item.kind);
-                    }}
+                    onClick={() => void openCollection(item.id, item.kind)}
+                    onSubtitleClick={
+                      item.subtitle.trim()
+                        ? () => void openArtist(item.subtitle, item.artist_id)
+                        : undefined
+                    }
                   />
                 ))}
               </div>
@@ -250,10 +256,7 @@ export function SearchPage() {
                     subtitle={item.subtitle}
                     thumbnailUrl={item.thumbnail_url}
                     rounded="circle"
-                    onClick={() => {
-                      setActiveTab('home');
-                      void openCollection(item.id, item.kind);
-                    }}
+                    onClick={() => void openCollection(item.id, item.kind)}
                   />
                 ))}
               </div>
@@ -270,10 +273,7 @@ export function SearchPage() {
                     title={item.title}
                     subtitle={item.subtitle}
                     thumbnailUrl={item.thumbnail_url}
-                    onClick={() => {
-                      setActiveTab('home');
-                      void openCollection(item.id, item.kind);
-                    }}
+                    onClick={() => void openCollection(item.id, item.kind)}
                   />
                 ))}
               </div>
