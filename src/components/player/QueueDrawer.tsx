@@ -1,18 +1,44 @@
 import { useState } from 'react';
-import { X, Play, ListMusic, Radio } from 'lucide-react';
-import { Button, Heading, IconButton, MediaCover, Text } from '@/components/ui';
-import { formatTime } from '@/lib/tauri';
+import { X, ListMusic } from 'lucide-react';
+import {
+  Button,
+  Heading,
+  IconButton,
+  Label,
+  Mono,
+  QueueItem,
+  Text,
+  Toggle,
+} from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
 
+/**
+ * 360px Up Next drawer on bg-deep with --ease-drawer entrance (DESIGN.md §7 & §8).
+ */
 export function QueueDrawer() {
   const open = useAppStore((s) => s.queueOpen);
   const setOpen = useAppStore((s) => s.setQueueOpen);
   const player = useAppStore((s) => s.player);
+  const config = useAppStore((s) => s.config);
   const playTrack = useAppStore((s) => s.playTrack);
   const loadMoreRadio = useAppStore((s) => s.loadMoreRadio);
+  const updateConfig = useAppStore((s) => s.updateConfig);
   const [discovering, setDiscovering] = useState(false);
 
   if (!open) return null;
+
+  const autoDiscover = config?.general.auto_discover_radio ?? true;
+  const currentTrack = player.queue[player.queue_index] ?? player.current_track;
+  const upcoming = player.queue
+    .map((track, idx) => ({ track, idx }))
+    .filter(({ idx }) => idx > player.queue_index);
+
+  const handleToggleAutoDiscover = (next: boolean) => {
+    if (!config) return;
+    const draft = structuredClone(config);
+    draft.general.auto_discover_radio = next;
+    void updateConfig(draft);
+  };
 
   const handleDiscoverMore = async () => {
     setDiscovering(true);
@@ -25,101 +51,91 @@ export function QueueDrawer() {
 
   return (
     <aside
-      aria-label="Up Next Queue"
-      className="bragi-drawer-right w-[320px] shrink-0 bg-bg-deep border-l border-border-hairline flex flex-col"
+      aria-label="Up next queue"
+      className="bragi-drawer-right w-[360px] shrink-0 bg-bg-deep border-l border-hairline flex flex-col"
     >
-      <div className="h-12 px-4 border-b border-border-hairline flex items-center justify-between">
+      <div className="h-12 px-4 border-b border-hairline flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
-          <Heading level={3}>Up Next</Heading>
-          {player.queue.length > 0 && (
-            <Text as="span" size="xs" tone="muted" mono>
-              {player.queue.length}
-            </Text>
-          )}
+          <Heading level={3}>Up next</Heading>
+          {player.queue.length > 0 && <Mono tone="muted">{player.queue.length}</Mono>}
         </div>
-        <IconButton label="Close Queue" size="sm" onClick={() => setOpen(false)}>
-          <X size={14} strokeWidth={1.75} />
+        <IconButton label="Close queue" size="sm" onClick={() => setOpen(false)}>
+          <X size={16} strokeWidth={1.75} />
         </IconButton>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {player.queue.length === 0 ? (
-          <div className="p-8 flex flex-col items-center gap-2.5 text-center">
-            <ListMusic size={22} strokeWidth={1.75} className="text-ink-muted" />
-            <Text size="sm" tone="muted">
-              Queue is empty. Play any track to start an infinite YouTube Music radio queue.
-            </Text>
-          </div>
-        ) : (
-          <>
-            {player.queue.map((track, idx) => {
-              const current = idx === player.queue_index;
-              return (
-                <button
-                  key={`${track.video_id}-${idx}`}
-                  type="button"
-                  onClick={() => void playTrack(track, player.queue, idx)}
-                  className={`bragi-pressable w-full flex items-center gap-3 p-2 rounded-lg text-left cursor-pointer ${
-                    current
-                      ? 'bg-bg-raised border border-accent/35'
-                      : 'hover:bg-bg-card border border-transparent'
-                  }`}
-                >
-                  <div className="relative h-9 w-9 rounded-sm overflow-hidden bg-bg-raised shrink-0">
-                    <MediaCover
-                      src={track.thumbnail_url}
-                      alt={track.title}
-                      iconSize={14}
-                      className="h-full w-full"
-                    />
-                    {current && (
-                      <div className="absolute inset-0 bg-black/55 flex items-center justify-center text-accent">
-                        <Play size={13} strokeWidth={2} />
-                      </div>
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <Text
-                      as="div"
-                      size="xs"
-                      weight="medium"
-                      tone={current ? 'accent' : 'primary'}
-                      truncate
-                    >
-                      {track.title}
-                    </Text>
-                    <Text as="div" size="xs" tone="muted" truncate>
-                      {track.artist}
-                    </Text>
-                  </div>
-                  {track.duration_secs > 0 && (
-                    <Text as="span" size="xs" tone="muted" mono>
-                      {formatTime(track.duration_secs)}
-                    </Text>
-                  )}
-                </button>
-              );
-            })}
+      {player.queue.length === 0 ? (
+        <div className="flex-1 p-8 flex flex-col items-center justify-center gap-3 text-center">
+          <ListMusic size={22} strokeWidth={1.75} className="text-ink-muted" />
+          <Text size="sm" tone="secondary">
+            Queue is empty. Play a track to start listening.
+          </Text>
+        </div>
+      ) : (
+        <>
+          {/* Pinned Now playing */}
+          {currentTrack && (
+            <div className="px-3 pt-3 pb-2 border-b border-hairline shrink-0 space-y-2">
+              <Label className="px-2">Now playing</Label>
+              <QueueItem
+                title={currentTrack.title}
+                artist={currentTrack.artist}
+                durationSecs={currentTrack.duration_secs}
+                thumbnailUrl={currentTrack.thumbnail_url}
+                current
+                paused={!player.is_playing}
+                onClick={() => void playTrack(currentTrack, player.queue, player.queue_index)}
+              />
+            </div>
+          )}
 
-            <div className="pt-2 pb-3 px-2 flex flex-col items-center gap-2 border-t border-border-hairline mt-2">
-              <div className="flex items-center gap-1.5 text-ink-muted">
-                <Radio size={12} strokeWidth={1.75} className="text-accent" />
-                <Text as="span" size="xs" tone="muted">
-                  Auto-discover radio adds similar songs continuously
+          {/* Scrollable Next up list */}
+          <div className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+            <Label className="px-2 pb-1">Next up</Label>
+            {upcoming.length === 0 ? (
+              <div className="px-2 py-4">
+                <Text size="sm" tone="secondary">
+                  End of queue.
                 </Text>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={discovering}
-                onClick={() => void handleDiscoverMore()}
-              >
-                Discover More Tracks
-              </Button>
+            ) : (
+              upcoming.map(({ track, idx }) => (
+                <QueueItem
+                  key={`${track.video_id}-${idx}`}
+                  title={track.title}
+                  artist={track.artist}
+                  durationSecs={track.duration_secs}
+                  thumbnailUrl={track.thumbnail_url}
+                  onClick={() => void playTrack(track, player.queue, idx)}
+                />
+              ))
+            )}
+          </div>
+
+          {/* Footer: auto-discover toggle + manual secondary action */}
+          <div className="border-t border-hairline p-4 space-y-3 shrink-0">
+            <div className="flex items-center justify-between gap-4">
+              <Text size="sm" tone="secondary">
+                When the queue ends, keep playing similar songs.
+              </Text>
+              <Toggle
+                label="Keep playing similar songs"
+                checked={autoDiscover}
+                onChange={handleToggleAutoDiscover}
+              />
             </div>
-          </>
-        )}
-      </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={discovering}
+              onClick={() => void handleDiscoverMore()}
+              className="w-full"
+            >
+              Discover more tracks
+            </Button>
+          </div>
+        </>
+      )}
     </aside>
   );
 }

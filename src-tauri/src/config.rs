@@ -361,6 +361,7 @@ pub struct GeneralConfig {
     pub close_to_tray: bool,
     pub start_at_login: bool,
     pub resume_last_session: bool,
+    pub auto_discover_radio: bool,
 }
 
 impl Default for GeneralConfig {
@@ -370,6 +371,7 @@ impl Default for GeneralConfig {
             close_to_tray: true,
             start_at_login: false,
             resume_last_session: true,
+            auto_discover_radio: true,
         }
     }
 }
