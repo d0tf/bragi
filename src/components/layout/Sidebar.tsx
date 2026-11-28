@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import {
   Compass,
   Library,
@@ -6,14 +7,56 @@ import {
   Disc3,
 } from 'lucide-react';
 import { Badge, Mono, NavItem, Text } from '@/components/ui';
+import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { useAppStore, type NavTab } from '@/stores/appStore';
 
 export function Sidebar() {
   const activeTab = useAppStore((s) => s.activeTab);
+  const activeCollection = useAppStore((s) => s.activeCollection);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const config = useAppStore((s) => s.config);
   const player = useAppStore((s) => s.player);
+
+  const navRef = useRef<HTMLElement>(null);
+  const indicatorRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<Partial<Record<NavTab, HTMLDivElement | null>>>({});
+  const hasPositionedRef = useRef(false);
+
+  const highlightedTab: NavTab | null = activeCollection ? null : activeTab;
+
+  useGSAP(
+    () => {
+      if (sidebarCollapsed || !indicatorRef.current) return;
+      const target = highlightedTab ? itemRefs.current[highlightedTab] : null;
+      if (!target) {
+        gsap.to(indicatorRef.current, {
+          autoAlpha: 0,
+          duration: prefersReducedMotion() ? 0 : 0.16,
+          ease: 'power2.out',
+          overwrite: 'auto',
+        });
+        return;
+      }
+
+      const y = target.offsetTop;
+      const height = target.offsetHeight;
+      if (!hasPositionedRef.current || prefersReducedMotion()) {
+        gsap.set(indicatorRef.current, { y, height, autoAlpha: 1 });
+        hasPositionedRef.current = true;
+      } else {
+        gsap.to(indicatorRef.current, {
+          y,
+          height,
+          autoAlpha: 1,
+          duration: 0.26,
+          ease: 'power3.out',
+          overwrite: 'auto',
+        });
+      }
+    },
+    { dependencies: [highlightedTab, sidebarCollapsed], scope: navRef },
+  );
 
   if (sidebarCollapsed) return null;
 
@@ -38,18 +81,34 @@ export function Sidebar() {
 
   return (
     <aside className="w-[232px] shrink-0 bg-bg-deep flex flex-col justify-between p-3">
-      <nav aria-label="Main navigation" className="space-y-1">
-        {navItems.map((item) => (
-          <NavItem
-            key={item.id}
-            active={activeTab === item.id}
-            icon={item.icon}
-            badge={item.badge}
-            onClick={() => setActiveTab(item.id)}
-          >
-            {item.label}
-          </NavItem>
-        ))}
+      <nav ref={navRef} aria-label="Main navigation" className="relative space-y-1">
+        <div
+          ref={indicatorRef}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[38px] rounded-md bg-bg-raised opacity-0 will-change-transform"
+        />
+        {navItems.map((item) => {
+          const isActive = highlightedTab === item.id;
+          return (
+            <div
+              key={item.id}
+              ref={(el) => {
+                itemRefs.current[item.id] = el;
+              }}
+              className="relative z-10"
+            >
+              <NavItem
+                active={isActive}
+                icon={item.icon}
+                badge={item.badge}
+                onClick={() => setActiveTab(item.id)}
+                className={isActive ? '!bg-transparent' : undefined}
+              >
+                {item.label}
+              </NavItem>
+            </div>
+          );
+        })}
       </nav>
 
       {/* Compact Audio engine status card (DESIGN.md §8) */}

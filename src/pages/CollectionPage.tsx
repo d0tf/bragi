@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Play, Shuffle } from 'lucide-react';
 import {
   Button,
@@ -13,6 +13,7 @@ import {
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
+import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { cleanArtistName, formatCompactCount, upgradeArtworkUrl } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { ShelfItem, TrackItem } from '@/types/bragi';
@@ -31,11 +32,34 @@ export function CollectionPage() {
 
   const [showAllSongs, setShowAllSongs] = useState(false);
   const [bioExpanded, setBioExpanded] = useState(false);
+  const pageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setShowAllSongs(false);
     setBioExpanded(false);
   }, [activeCollection?.id, activeCollection?.kind]);
+
+  useGSAP(
+    () => {
+      if (!activeCollection || prefersReducedMotion()) return;
+      const sections = pageRef.current?.querySelectorAll('[data-animate-section]');
+      if (!sections || sections.length === 0) return;
+      gsap.fromTo(
+        sections,
+        { opacity: 0, y: 10 },
+        {
+          opacity: 1,
+          y: 0,
+          duration: 0.28,
+          stagger: 0.045,
+          ease: 'power2.out',
+          overwrite: 'auto',
+          clearProps: 'transform,opacity',
+        },
+      );
+    },
+    { dependencies: [activeCollection?.id], scope: pageRef },
+  );
 
   const playShuffled = (tracks: TrackItem[]) => {
     if (tracks.length === 0) return;
@@ -100,7 +124,7 @@ export function CollectionPage() {
   const longBio = description.length > 260;
 
   return (
-    <div className="p-8 max-w-[1280px] mx-auto space-y-8 pb-12">
+    <div ref={pageRef} className="p-8 max-w-[1280px] mx-auto space-y-8 pb-12">
       <div className="flex items-center justify-between gap-4">
         <Button variant="ghost" size="sm" onClick={navigateBack}>
           <ArrowLeft size={15} strokeWidth={1.75} />
@@ -117,7 +141,7 @@ export function CollectionPage() {
       </div>
 
       {/* Hero Header */}
-      <section className="relative rounded-lg overflow-hidden py-2">
+      <section data-animate-section className="relative rounded-lg overflow-hidden py-2">
         {isArtist && (
           <div className="absolute inset-y-0 right-0 w-[52%] pointer-events-none">
             <AsciiField mode="aurora" mask="hero" />
@@ -195,7 +219,7 @@ export function CollectionPage() {
 
       {/* Top Songs / Tracklist */}
       {activeCollection.tracks.length > 0 && (
-        <section className="space-y-3">
+        <section data-animate-section className="space-y-3">
           {isArtist && (
             <div className="flex items-end justify-between gap-4">
               <Heading level={2}>Top songs</Heading>
@@ -312,7 +336,7 @@ function DiscographyShelf({
   const canExpand = items.length > SHELF_INITIAL_ITEMS;
 
   return (
-    <section className="space-y-4">
+    <section data-animate-section className="space-y-4">
       <div className="flex items-end justify-between gap-4">
         <Heading level={2}>{title}</Heading>
         {canExpand && (

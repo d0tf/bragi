@@ -626,6 +626,7 @@ pub async fn play_track(
             }
 
             let snap = state.player_state.lock().clone();
+            state.persist_session();
             let _ = app.emit("player:state", snap.clone());
             Ok(snap)
         }
@@ -694,14 +695,115 @@ pub async fn set_track_like(
     Ok(liked)
 }
 
+/// Resolve and load a restored paused track from its saved timestamp on the first Play press.
+pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
+    let (track, start_secs) = {
+        let ps = state.player_state.lock();
+        let Some(track) = ps.current_track.clone() else {
+            return;
+        };
+        (track, ps.position_secs.max(0.0))
+    };
+
+    let generation = state.next_playback_generation();
+    let (q_cfg, sb_cfg, dnt_cfg) = {
+        let cfg = state.config.lock();
+        (
+            cfg.quality_changer.clone(),
+            cfg.sponsorblock.clone(),
+            cfg.do_not_track.clone(),
+        )
+    };
+    let is_logged_in = state.auth.get_state().await.is_logged_in;
+
+    let (stream_res, segments) = tokio::join!(
+        ytm::resolve_audio_streams(&state.http, &state.rustypipe, &track.video_id, &q_cfg, is_logged_in),
+        sponsorblock::fetch_segments(&state.http, &track.video_id, &sb_cfg, &dnt_cfg, &state.dnt)
+    );
+
+    if !state.is_playback_generation_current(generation) {
+        return;
+    }
+
+    match stream_res {
+        Ok((chosen, available)) => {
+            let final_dur = if chosen.duration_secs > 1.0 {
+                chosen.duration_secs
+            } else {
+                track.duration_secs as f64
+            };
+            let clamped_start = if final_dur > 3.0 && start_secs >= final_dur - 2.0 {
+                0.0
+            } else {
+                start_secs
+            };
+
+            let snap = {
+                let mut ps = state.player_state.lock();
+                if !state.is_playback_generation_current(generation) {
+                    return;
+                }
+                ps.is_buffering = false;
+                ps.is_playing = true;
+                ps.position_secs = clamped_start;
+                if final_dur > 1.0 {
+                    ps.duration_secs = final_dur;
+                }
+                ps.active_stream = Some(chosen.info.clone());
+                ps.available_streams = available;
+                ps.sponsor_segments = segments.clone();
+                ps.error_message = None;
+                ps.clone()
+            };
+
+            *state.current_streams.lock() = vec![chosen.clone()];
+            state.audio.send(AudioCommand::SetSponsorSegments(segments));
+            state.audio.send(AudioCommand::Load {
+                stream: chosen,
+                start_secs: clamped_start,
+                auto_play: true,
+            });
+            state.update_smtc_metadata(&track);
+            state.update_smtc_playback(true, clamped_start);
+            state
+                .discord
+                .update_track(track, true, clamped_start, snap.duration_secs);
+            state.persist_session();
+            let _ = app.emit("player:state", snap);
+        }
+        Err(err) => {
+            let snap = {
+                let mut ps = state.player_state.lock();
+                if !state.is_playback_generation_current(generation) {
+                    return;
+                }
+                ps.is_buffering = false;
+                ps.is_playing = false;
+                ps.error_message = Some(err);
+                ps.clone()
+            };
+            state.update_smtc_playback(false, snap.position_secs);
+            let _ = app.emit("player:state", snap);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn toggle_play_pause(
     app: AppHandle,
     state: State<'_, SharedAppState>,
 ) -> PlayerStateSnapshot {
+    let needs_cold_load = state.current_streams.lock().is_empty();
     let (next_playing, track_opt, pos, dur) = {
         let mut ps = state.player_state.lock();
+        if ps.current_track.is_none() {
+            return ps.clone();
+        }
         ps.is_playing = !ps.is_playing;
+        if ps.is_playing && needs_cold_load {
+            ps.is_buffering = true;
+            ps.error_message = None;
+        }
         (
             ps.is_playing,
             ps.current_track.clone(),
@@ -710,14 +812,25 @@ pub fn toggle_play_pause(
         )
     };
 
-    state.audio.send(if next_playing {
-        AudioCommand::Play
+    if next_playing && needs_cold_load {
+        let app_h = app.clone();
+        let st = state.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            resume_restored_track(app_h, st).await;
+        });
     } else {
-        AudioCommand::Pause
-    });
-    state.update_smtc_playback(next_playing, pos);
-    if let Some(track) = track_opt {
-        state.discord.update_track(track, next_playing, pos, dur);
+        state.audio.send(if next_playing {
+            AudioCommand::Play
+        } else {
+            AudioCommand::Pause
+        });
+        state.update_smtc_playback(next_playing, pos);
+        if let Some(track) = track_opt {
+            state.discord.update_track(track, next_playing, pos, dur);
+        }
+        if !next_playing {
+            state.persist_session();
+        }
     }
 
     let snap = state.player_state.lock().clone();
@@ -732,16 +845,20 @@ pub fn seek_to(
     seconds: f64,
 ) -> PlayerStateSnapshot {
     let clamped = seconds.max(0.0);
+    let has_loaded_stream = !state.current_streams.lock().is_empty();
     let (playing, track_opt, dur) = {
         let mut ps = state.player_state.lock();
         ps.position_secs = clamped;
         (ps.is_playing, ps.current_track.clone(), ps.duration_secs)
     };
-    state.audio.send(AudioCommand::Seek(clamped));
+    if has_loaded_stream {
+        state.audio.send(AudioCommand::Seek(clamped));
+    }
     state.update_smtc_playback(playing, clamped);
     if let Some(track) = track_opt {
         state.discord.update_track(track, playing, clamped, dur);
     }
+    state.persist_session();
     let snap = state.player_state.lock().clone();
     let _ = app.emit("player:state", snap.clone());
     snap
@@ -877,6 +994,7 @@ pub fn set_repeat_shuffle(
         }
     }
     let snap = state.player_state.lock().clone();
+    state.persist_session();
     let _ = app.emit("player:state", snap.clone());
     snap
 }
