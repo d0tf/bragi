@@ -302,7 +302,7 @@ fn run_audio_thread(
 
                     event_cb(AudioEvent::Position {
                         position_secs: start_secs,
-                        duration_secs: 0.0,
+                        duration_secs: stream.duration_secs.max(0.0),
                         is_playing: auto_play,
                         is_buffering: true,
                     });
@@ -310,6 +310,7 @@ fn run_audio_thread(
                     match HttpRangeMediaSource::open(
                         stream.url.clone(),
                         stream.content_length,
+                        stream.user_agent.clone(),
                         http.clone(),
                         runtime.clone(),
                     ) {
@@ -350,7 +351,12 @@ fn run_audio_thread(
                                     });
 
                                     match track_info {
-                                        Some((track_id, audio_params, duration_secs)) => {
+                                        Some((track_id, audio_params, probed_dur)) => {
+                                            let duration_secs = if probed_dur > 1.0 {
+                                                probed_dur
+                                            } else {
+                                                stream.duration_secs.max(0.0)
+                                            };
                                             let src_rate = audio_params
                                                 .sample_rate
                                                 .unwrap_or(stream.info.sample_rate.max(48_000));

@@ -12,8 +12,11 @@ import { useAppStore, type NavTab } from '@/stores/appStore';
 export function Sidebar() {
   const activeTab = useAppStore((s) => s.activeTab);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const config = useAppStore((s) => s.config);
   const player = useAppStore((s) => s.player);
+
+  if (sidebarCollapsed) return null;
 
   const eqActive = Boolean(config?.equalizer.enabled && !config?.equalizer.bypass);
 
@@ -27,7 +30,12 @@ export function Sidebar() {
       icon: <SlidersHorizontal size={16} strokeWidth={1.75} />,
       badge: eqActive ? config?.equalizer.active_preset : 'Off',
     },
-    { id: 'settings', label: 'Settings & Plugins', icon: <Settings size={16} strokeWidth={1.75} /> },
+    {
+      id: 'settings',
+      label: 'Settings & Plugins',
+      icon: <Settings size={16} strokeWidth={1.75} />,
+      badge: 'Ctrl ,',
+    },
   ];
 
   return (

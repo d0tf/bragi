@@ -25,6 +25,9 @@ interface AppStore {
   lyricsOpen: boolean;
   queueOpen: boolean;
   authModalOpen: boolean;
+  sidebarCollapsed: boolean;
+  uiZoom: number;
+  zoomHudValue: number | null;
 
   config: AppConfig | null;
   builtinPresets: EqPreset[];
@@ -48,12 +51,17 @@ interface AppStore {
   setLyricsOpen: (open: boolean) => void;
   setQueueOpen: (open: boolean) => void;
   setAuthModalOpen: (open: boolean) => void;
+  toggleSidebar: () => void;
+  setUiZoom: (zoom: number, showHud?: boolean) => void;
+  stepUiZoom: (delta: number) => void;
+  resetUiZoom: () => void;
 
   loadHome: (force?: boolean) => Promise<void>;
   openCollection: (id: string, kind: string) => Promise<void>;
   closeCollection: () => void;
 
   playTrack: (track: TrackItem, queue?: TrackItem[], queueIndex?: number) => Promise<void>;
+  loadMoreRadio: () => Promise<void>;
   playNext: () => Promise<void>;
   playPrev: () => Promise<void>;
   togglePlayPause: () => Promise<void>;
@@ -90,7 +98,42 @@ const DEFAULT_PLAYER: PlayerStateSnapshot = {
   error_message: null,
 };
 
+const MIN_UI_ZOOM = 0.8;
+const MAX_UI_ZOOM = 1.5;
+
+function clampZoom(z: number): number {
+  const clamped = Math.min(MAX_UI_ZOOM, Math.max(MIN_UI_ZOOM, z));
+  return Math.round(clamped * 100) / 100;
+}
+
+function getSafeStorage(): Storage | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredSidebarCollapsed(): boolean {
+  try {
+    return getSafeStorage()?.getItem('bragi-sidebar-collapsed') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function readStoredUiZoom(): number {
+  try {
+    const raw = Number(getSafeStorage()?.getItem('bragi-ui-zoom'));
+    return Number.isFinite(raw) && raw > 0 ? clampZoom(raw) : 1;
+  } catch {
+    return 1;
+  }
+}
+
 let hudTimer: ReturnType<typeof setTimeout> | null = null;
+let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useAppStore = create<AppStore>((set, get) => ({
@@ -99,6 +142,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   lyricsOpen: false,
   queueOpen: false,
   authModalOpen: false,
+  sidebarCollapsed: readStoredSidebarCollapsed(),
+  uiZoom: readStoredUiZoom(),
+  zoomHudValue: null,
 
   config: null,
   builtinPresets: [],
@@ -220,6 +266,34 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   setQueueOpen: (open) => set({ queueOpen: open }),
   setAuthModalOpen: (open) => set({ authModalOpen: open }),
+  toggleSidebar: () => {
+    const next = !get().sidebarCollapsed;
+    set({ sidebarCollapsed: next });
+    try {
+      getSafeStorage()?.setItem('bragi-sidebar-collapsed', next ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  },
+  setUiZoom: (zoom, showHud = true) => {
+    const next = clampZoom(zoom);
+    set({ uiZoom: next, ...(showHud ? { zoomHudValue: Math.round(next * 100) } : {}) });
+    try {
+      getSafeStorage()?.setItem('bragi-ui-zoom', String(next));
+    } catch {
+      // ignore storage errors
+    }
+    if (showHud) {
+      if (zoomHudTimer) clearTimeout(zoomHudTimer);
+      zoomHudTimer = setTimeout(() => set({ zoomHudValue: null }), 1200);
+    }
+  },
+  stepUiZoom: (delta) => {
+    get().setUiZoom(get().uiZoom + delta, true);
+  },
+  resetUiZoom: () => {
+    get().setUiZoom(1, true);
+  },
 
   loadHome: async (force = false) => {
     if (!force && get().homeShelves.length > 0) return;
@@ -255,8 +329,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  loadMoreRadio: async () => {
+    try {
+      const snap = await bragiApi.loadMoreRadio();
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to discover more radio tracks:', err);
+    }
+  },
+
   playNext: async () => {
-    const { player } = get();
+    let { player } = get();
     if (player.queue.length === 0) return;
     let nextIdx = player.queue_index + 1;
     if (player.shuffle && player.queue.length > 1) {
@@ -265,8 +348,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
         nextIdx = (nextIdx + 1) % player.queue.length;
       }
     } else if (nextIdx >= player.queue.length) {
-      if (player.repeat_mode === 'all') nextIdx = 0;
-      else return;
+      if (player.repeat_mode === 'all') {
+        nextIdx = 0;
+      } else {
+        // Infinite YouTube Music Auto-Discover Radio when reaching the end of Up Next
+        try {
+          const expanded = await bragiApi.loadMoreRadio();
+          set({ player: expanded });
+          player = expanded;
+          if (nextIdx >= player.queue.length) return;
+        } catch {
+          return;
+        }
+      }
     }
     const target = player.queue[nextIdx];
     if (target) {
@@ -348,8 +442,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   loadLyrics: async (forcedProvider = null) => {
-    const track = get().player.current_track;
+    const { player } = get();
+    const track = player.current_track;
     if (!track) return;
+    const durationSecs = Math.round(
+      Math.max(player.duration_secs || 0, track.duration_secs || 0),
+    );
     set({ lyricsLoading: true });
     try {
       const res = await bragiApi.getSyncedLyrics({
@@ -357,7 +455,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         title: track.title,
         artist: track.artist,
         album: track.album,
-        durationSecs: track.duration_secs,
+        durationSecs,
         forcedProvider,
       });
       // Guard against stale track responses

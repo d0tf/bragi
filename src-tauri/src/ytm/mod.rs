@@ -1,21 +1,69 @@
+use crate::auth::{build_web_remix_auth_headers, YTM_WEB_CLIENT_VERSION};
 use crate::config::{CodecPreference, DoNotTrackConfig, QualityChangerConfig, QualityPreference};
 use crate::models::{
     AudioStreamInfo, CollectionDetail, HomeShelf, LibraryData, ResolvedAudioStream, ShelfItem,
     TrackItem,
 };
 use crate::plugins::do_not_track::DoNotTrackGuard;
+use reqwest::header::{RANGE, USER_AGENT};
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
 use rustypipe::model::{AudioCodec, Thumbnail};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+use tokio::sync::RwLock;
 
 const YTM_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const YTM_NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
-const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YT_PLAYER_GAPIS_URL: &str =
+    "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false";
+const YT_VISITOR_ID_URL: &str =
+    "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const YT_DATA_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
 
-const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+static VISITOR_DATA_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+async fn get_or_fetch_visitor_data(http: &Client) -> Option<String> {
+    let lock = VISITOR_DATA_CACHE.get_or_init(|| RwLock::new(None));
+    if let Some(cached) = lock.read().await.clone() {
+        return Some(cached);
+    }
+
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250401.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+
+    let fetched = http
+        .post(YT_VISITOR_ID_URL)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success())?
+        .json::<Value>()
+        .await
+        .ok()?
+        .pointer("/responseContext/visitorData")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)?;
+
+    *lock.write().await = Some(fetched.clone());
+    Some(fetched)
+}
 
 pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
     if custom_path.chars().any(|c| c.is_control()) {
@@ -585,38 +633,473 @@ pub fn parse_data_api_playlist_items(val: &Value) -> Vec<TrackItem> {
     out
 }
 
+/// Execute a `music.youtube.com` (`WEB_REMIX`) `/browse` request, optionally authenticated with `SAPISIDHASH` cookies.
+async fn web_remix_browse(
+    http: &Client,
+    cookie: Option<&str>,
+    browse_id: Option<&str>,
+    continuation: Option<&str>,
+    dnt_cfg: Option<&DoNotTrackConfig>,
+    dnt_guard: Option<&DoNotTrackGuard>,
+) -> Result<Value, String> {
+    let mut body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": YTM_WEB_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+    if let Some(bid) = browse_id {
+        body["browseId"] = json!(bid);
+    }
+    if let Some(ctoken) = continuation {
+        body["continuation"] = json!(ctoken);
+    }
+
+    let url = if let Some(ctoken) = continuation {
+        format!(
+            "https://music.youtube.com/youtubei/v1/browse?ctoken={}&continuation={}&type=next&prettyPrint=false",
+            url::form_urlencoded::byte_serialize(ctoken.as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(ctoken.as_bytes()).collect::<String>(),
+        )
+    } else {
+        YTM_BROWSE_URL.to_string()
+    };
+
+    let mut req = http.post(&url);
+    if let (Some(cfg), Some(guard)) = (dnt_cfg, dnt_guard) {
+        req = req.headers(guard.privacy_headers(cfg));
+    }
+
+    if let Some(cookie_str) = cookie {
+        let auth_headers = build_web_remix_auth_headers(cookie_str)?;
+        req = req.headers(auth_headers);
+    } else {
+        req = req
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", YTM_WEB_CLIENT_VERSION)
+            .header("Cookie", "SOCS=CAI");
+    }
+
+    let resp = req
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("WEB_REMIX browse network error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("WEB_REMIX browse HTTP {}", resp.status()));
+    }
+
+    let mut val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("WEB_REMIX browse json error: {e}"))?;
+
+    if let (Some(cfg), Some(guard)) = (dnt_cfg, dnt_guard) {
+        guard.prune_ad_fields(&mut val, cfg);
+    }
+
+    Ok(val)
+}
+
+/// Recursively extract `musicResponsiveListItemRenderer` tracks from any `WEB_REMIX` browse / continuation JSON.
+pub fn extract_web_remix_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(row) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(track) = parse_music_responsive_track(row) {
+                    if !out.iter().any(|t| t.video_id == track.video_id) {
+                        out.push(track);
+                        return;
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                extract_web_remix_tracks(child, out, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                extract_web_remix_tracks(item, out, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
+    let video_id = row
+        .pointer("/playlistItemData/videoId")
+        .or_else(|| {
+            row.pointer(
+                "/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId",
+            )
+        })
+        .or_else(|| {
+            row.pointer(
+                "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId",
+            )
+        })
+        .and_then(|v| v.as_str())?;
+
+    if video_id.is_empty() {
+        return None;
+    }
+
+    let title = row
+        .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let mut artist_parts: Vec<String> = Vec::new();
+    let mut album: Option<String> = None;
+    let mut duration_secs = 0u32;
+
+    if let Some(runs) = row
+        .pointer("/flexColumns/1/musicResponsiveListItemFlexColumnRenderer/text/runs")
+        .and_then(|v| v.as_array())
+    {
+        for r in runs {
+            let text = r.get("text").and_then(|t| t.as_str()).unwrap_or("").trim();
+            if text.is_empty() || text == "•" || text == "·" || text == "," || text == "&" {
+                continue;
+            }
+            let parsed_dur = parse_duration_text(text);
+            if parsed_dur > 0 && text.contains(':') {
+                duration_secs = parsed_dur;
+                continue;
+            }
+            if text.ends_with(" plays") || text.ends_with(" views") {
+                continue;
+            }
+            let browse_id = r
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if browse_id.starts_with("MPREb") || browse_id.starts_with("OLAK") {
+                album = Some(text.to_string());
+            } else if artist_parts.len() < 3 {
+                artist_parts.push(text.to_string());
+            }
+        }
+    }
+
+    if album.is_none() {
+        album = row
+            .pointer("/flexColumns/2/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+
+    if duration_secs == 0 {
+        if let Some(fixed) = row.get("fixedColumns").and_then(|v| v.as_array()) {
+            for col in fixed {
+                let txt = extract_text(
+                    col.pointer("/musicResponsiveListItemFixedColumnRenderer/text"),
+                );
+                let parsed = parse_duration_text(&txt);
+                if parsed > 0 {
+                    duration_secs = parsed;
+                    break;
+                }
+            }
+        }
+    }
+
+    let thumb = best_json_thumbnail(
+        row.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+            .unwrap_or(&Value::Null),
+    );
+
+    Some(TrackItem {
+        video_id: video_id.to_string(),
+        title,
+        artist: if artist_parts.is_empty() {
+            "YouTube Music".into()
+        } else {
+            artist_parts.join(", ")
+        },
+        artist_id: None,
+        album,
+        album_id: None,
+        duration_secs,
+        thumbnail_url: if thumb.is_empty() {
+            format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")
+        } else {
+            thumb
+        },
+    })
+}
+
+/// Extract the first `nextContinuationData.continuation` or `continuationCommand.token` from a `WEB_REMIX` JSON response.
+pub fn extract_web_remix_continuation(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(tok) = val
+                .pointer("/nextContinuationData/continuation")
+                .or_else(|| val.pointer("/continuationCommand/token"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+            for child in map.values() {
+                if let Some(found) = extract_web_remix_continuation(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(found) = extract_web_remix_continuation(item) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Recursively extract saved playlists (`musicTwoRowItemRenderer`) from `FEmusic_liked_playlists`.
+pub fn extract_web_remix_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(card) = map.get("musicTwoRowItemRenderer") {
+                if let Some(browse_id) = card
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(|v| v.as_str())
+                {
+                    if browse_id.starts_with("VL") || browse_id.starts_with("PL") {
+                        let clean_id = browse_id.strip_prefix("VL").unwrap_or(browse_id);
+                        if clean_id != "LM" && clean_id != "SE" && clean_id != "WL" {
+                            let title = card
+                                .pointer("/title/runs/0/text")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let subtitle = card
+                                .pointer("/subtitle/runs")
+                                .and_then(|v| v.as_array())
+                                .map(|runs| {
+                                    runs.iter()
+                                        .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                                        .collect::<String>()
+                                })
+                                .unwrap_or_else(|| "Playlist".into());
+                            let thumb = best_json_thumbnail(
+                                card.pointer(
+                                    "/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+                                )
+                                .unwrap_or(&Value::Null),
+                            );
+                            if !title.is_empty() && !out.iter().any(|p| p.id == clean_id) {
+                                out.push(ShelfItem {
+                                    id: clean_id.to_string(),
+                                    title,
+                                    subtitle: if subtitle.is_empty() {
+                                        "Playlist".into()
+                                    } else {
+                                        subtitle
+                                    },
+                                    thumbnail_url: thumb,
+                                    kind: "playlist".into(),
+                                    video_id: None,
+                                    duration_secs: None,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                extract_web_remix_playlists(child, out, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                extract_web_remix_playlists(item, out, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn fetch_web_remix_paginated_tracks(
+    http: &Client,
+    cookie: &str,
+    browse_id: &str,
+    max_pages: usize,
+    max_tracks: usize,
+) -> Result<(Option<String>, Option<String>, Vec<TrackItem>), String> {
+    let first = web_remix_browse(http, Some(cookie), Some(browse_id), None, None, None).await?;
+    let header_title = first
+        .pointer("/header/musicDetailHeaderRenderer/title/runs/0/text")
+        .or_else(|| {
+            first.pointer(
+                "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer/title/runs/0/text",
+            )
+        })
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let header_thumb = first
+        .pointer("/header/musicDetailHeaderRenderer/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")
+        .or_else(|| {
+            first.pointer(
+                "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+            )
+        })
+        .map(best_json_thumbnail)
+        .filter(|s| !s.is_empty());
+
+    let mut tracks = Vec::new();
+    extract_web_remix_tracks(&first, &mut tracks, max_tracks);
+    let mut next_token = extract_web_remix_continuation(&first);
+
+    for _ in 1..max_pages {
+        if tracks.len() >= max_tracks {
+            break;
+        }
+        let Some(token) = next_token.take() else {
+            break;
+        };
+        let Ok(page) = web_remix_browse(http, Some(cookie), None, Some(&token), None, None).await
+        else {
+            break;
+        };
+        let before = tracks.len();
+        extract_web_remix_tracks(&page, &mut tracks, max_tracks);
+        if tracks.len() == before {
+            break;
+        }
+        next_token = extract_web_remix_continuation(&page);
+    }
+
+    Ok((header_title, header_thumb, tracks))
+}
+
+async fn fetch_web_remix_saved_playlists(
+    http: &Client,
+    cookie: &str,
+    max_pages: usize,
+    max_items: usize,
+) -> Result<Vec<ShelfItem>, String> {
+    let first = web_remix_browse(
+        http,
+        Some(cookie),
+        Some("FEmusic_liked_playlists"),
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let mut playlists = Vec::new();
+    extract_web_remix_playlists(&first, &mut playlists, max_items);
+    let mut next_token = extract_web_remix_continuation(&first);
+
+    for _ in 1..max_pages {
+        if playlists.len() >= max_items {
+            break;
+        }
+        let Some(token) = next_token.take() else {
+            break;
+        };
+        let Ok(page) = web_remix_browse(http, Some(cookie), None, Some(&token), None, None).await
+        else {
+            break;
+        };
+        let before = playlists.len();
+        extract_web_remix_playlists(&page, &mut playlists, max_items);
+        if playlists.len() == before {
+            break;
+        }
+        next_token = extract_web_remix_continuation(&page);
+    }
+
+    Ok(playlists)
+}
+
 /// Fetch YouTube Music Home feed:
-/// - When signed in via OAuth: prepends personalized shelves (**Listen Again**, **Your Playlists**,
-///   **Mixed For You** seeded from your liked/history tracks) via `TVHTML5` + Data API v3.
-/// - Always fetches live `FEmusic_home` (**Quick Picks**, **Today's Hits**) with proper `WEB_REMIX` headers,
-///   plus Charts & New Releases from `rustypipe`.
+/// - When signed in via `music.youtube.com` (`WEB_REMIX`) cookie: fetches the user's 100% authentic
+///   personalized `FEmusic_home` shelves directly from `music.youtube.com`.
+/// - When signed in via legacy OAuth: prepends `TVHTML5` + Data API v3 shelves.
+/// - Always appends Charts & New Releases from `rustypipe` if needed.
 pub async fn fetch_home_shelves(
     http: &Client,
     rp: &RustyPipe,
     is_logged_in: bool,
+    ytm_cookie: Option<&str>,
     local_recent: &[TrackItem],
     dnt_cfg: &DoNotTrackConfig,
     dnt_guard: &DoNotTrackGuard,
 ) -> Vec<HomeShelf> {
     let mut shelves: Vec<HomeShelf> = Vec::new();
 
-    // 1. Personalized OAuth shelves when signed in (strictly music-focused on Home;
-    // full YouTube watch history remains accessible in Library -> History)
-    if is_logged_in {
+    if let Some(cookie) = ytm_cookie {
+        // 1. Direct authenticated WEB_REMIX FEmusic_home (real personalized YouTube Music Home!)
+        if let Ok(mut ytm_shelves) =
+            fetch_web_remix_home(http, Some(cookie), dnt_cfg, dnt_guard).await
+        {
+            shelves.append(&mut ytm_shelves);
+        }
+
+        if !local_recent.is_empty()
+            && !shelves
+                .iter()
+                .any(|s| s.title.eq_ignore_ascii_case("Listen Again"))
+        {
+            shelves.push(HomeShelf {
+                title: "Listen Again".into(),
+                subtitle: Some("Recently played in Bragi".into()),
+                items: local_recent.iter().take(12).map(track_to_shelf_item).collect(),
+            });
+        }
+    } else if is_logged_in {
+        // Legacy TV OAuth fallback path
         if let Ok(token) = rp.user_auth_access_token().await {
             let (lib, tv_music) = tokio::join!(
                 fetch_oauth_library_parts(http, &token),
                 tv_browse(http, &token, "FEmusic")
             );
 
-            // Seeded "Quick Picks For You" from latest liked song or Bragi recent track
             let seed_track = lib
                 .liked_tracks
                 .first()
                 .or_else(|| local_recent.first())
                 .cloned();
             if let Some(seed) = seed_track {
-                let radio = fetch_radio_up_next(rp, &seed.video_id).await;
+                let radio = fetch_radio_up_next(http, rp, None, &seed.video_id).await;
                 if !radio.is_empty() {
                     shelves.push(HomeShelf {
                         title: "Quick Picks For You".into(),
@@ -675,14 +1158,16 @@ pub async fn fetch_home_shelves(
         });
     }
 
-    // 2. Live WEB_REMIX FEmusic_home shelves (Quick Picks, Today's Hits) with proper headers
-    if let Ok(mut ytm_shelves) = fetch_web_remix_home(http, dnt_cfg, dnt_guard).await {
-        for s in ytm_shelves.drain(..) {
-            if !shelves
-                .iter()
-                .any(|existing| existing.title.eq_ignore_ascii_case(&s.title))
-            {
-                shelves.push(s);
+    // 2. Public WEB_REMIX FEmusic_home fallback (when not signed in with cookie, or if auth home was empty)
+    if ytm_cookie.is_none() || shelves.is_empty() {
+        if let Ok(mut ytm_shelves) = fetch_web_remix_home(http, None, dnt_cfg, dnt_guard).await {
+            for s in ytm_shelves.drain(..) {
+                if !shelves
+                    .iter()
+                    .any(|existing| existing.title.eq_ignore_ascii_case(&s.title))
+                {
+                    shelves.push(s);
+                }
             }
         }
     }
@@ -747,40 +1232,19 @@ pub async fn fetch_home_shelves(
 
 async fn fetch_web_remix_home(
     http: &Client,
+    cookie: Option<&str>,
     dnt_cfg: &DoNotTrackConfig,
     dnt_guard: &DoNotTrackGuard,
 ) -> Result<Vec<HomeShelf>, String> {
-    let headers = dnt_guard.privacy_headers(dnt_cfg);
-
-    let body = json!({
-        "browseId": "FEmusic_home",
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20250401.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        }
-    });
-
-    let mut json: Value = http
-        .post(YTM_BROWSE_URL)
-        .headers(headers)
-        .header("Origin", "https://music.youtube.com")
-        .header("Referer", "https://music.youtube.com/")
-        .header("X-YouTube-Client-Name", "67")
-        .header("X-YouTube-Client-Version", "1.20250401.01.00")
-        .header("Cookie", "SOCS=CAI")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    dnt_guard.prune_ad_fields(&mut json, dnt_cfg);
+    let json = web_remix_browse(
+        http,
+        cookie,
+        Some("FEmusic_home"),
+        None,
+        Some(dnt_cfg),
+        Some(dnt_guard),
+    )
+    .await?;
 
     let sections = json
         .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
@@ -789,7 +1253,10 @@ async fn fetch_web_remix_home(
 
     let mut shelves = Vec::new();
     for section in sections {
-        let Some(carousel) = section.get("musicCarouselShelfRenderer") else {
+        let Some(carousel) = section
+            .get("musicCarouselShelfRenderer")
+            .or_else(|| section.get("musicImmersiveCarouselShelfRenderer"))
+        else {
             continue;
         };
 
@@ -837,10 +1304,11 @@ async fn fetch_web_remix_home(
                     .pointer("/navigationEndpoint/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
                 {
+                    let clean_sub = clean_ytm_track_subtitle(&item_sub);
                     items.push(ShelfItem {
                         id: vid.to_string(),
                         title: item_title,
-                        subtitle: item_sub,
+                        subtitle: clean_sub,
                         thumbnail_url: thumb,
                         kind: "track".into(),
                         video_id: Some(vid.to_string()),
@@ -1043,6 +1511,7 @@ pub async fn get_collection(
     http: &Client,
     rp: &RustyPipe,
     is_logged_in: bool,
+    ytm_cookie: Option<&str>,
     id: &str,
     kind: &str,
 ) -> Result<CollectionDetail, String> {
@@ -1086,7 +1555,35 @@ pub async fn get_collection(
         _ => {
             let clean_id = id.strip_prefix("VL").unwrap_or(id);
 
-            // 1. Public playlist via RustyPipe
+            // 1. Authenticated WEB_REMIX direct playlist fetch (handles private, unlisted, and large playlists!)
+            if let Some(cookie) = ytm_cookie {
+                let browse_id = format!("VL{clean_id}");
+                if let Ok((title_opt, thumb_opt, tracks)) =
+                    fetch_web_remix_paginated_tracks(http, cookie, &browse_id, 6, 500).await
+                {
+                    if !tracks.is_empty() {
+                        let thumb = thumb_opt
+                            .or_else(|| tracks.first().map(|t| t.thumbnail_url.clone()))
+                            .unwrap_or_default();
+                        return Ok(CollectionDetail {
+                            id: clean_id.to_string(),
+                            title: title_opt.unwrap_or_else(|| {
+                                if clean_id == "LM" {
+                                    "Liked Music".into()
+                                } else {
+                                    "Playlist".into()
+                                }
+                            }),
+                            subtitle: format!("{} tracks • YouTube Music", tracks.len()),
+                            thumbnail_url: thumb,
+                            kind: "playlist".into(),
+                            tracks,
+                        });
+                    }
+                }
+            }
+
+            // 2. Public playlist via RustyPipe
             if let Ok(pl) = rp.query().music_playlist(clean_id).await {
                 if !pl.tracks.items.is_empty() {
                     let subtitle = pl
@@ -1105,7 +1602,7 @@ pub async fn get_collection(
                 }
             }
 
-            // 2. Private / Authenticated user playlist via OAuth (Data API v3 + TVHTML5 fallback)
+            // 3. Legacy OAuth fallback (Data API v3 + TVHTML5)
             if is_logged_in {
                 if let Ok(token) = rp.user_auth_access_token().await {
                     let mut tracks = fetch_data_api_playlist_tracks(http, &token, clean_id)
@@ -1145,13 +1642,167 @@ pub async fn get_collection(
     }
 }
 
-pub async fn fetch_radio_up_next(rp: &RustyPipe, video_id: &str) -> Vec<TrackItem> {
+/// Strip YouTube Music card type prefixes ("Song • ", "Video • ") and trailing view/play counts.
+pub fn clean_ytm_track_subtitle(raw: &str) -> String {
+    let mut parts: Vec<&str> = raw
+        .split(['•', '·'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    while let Some(&first) = parts.first() {
+        let lower = first.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "song" | "video" | "single" | "episode" | "track"
+        ) {
+            parts.remove(0);
+        } else {
+            break;
+        }
+    }
+
+    parts.retain(|p| {
+        let lower = p.to_ascii_lowercase();
+        !lower.ends_with(" plays") && !lower.ends_with(" views")
+    });
+
+    if parts.is_empty() {
+        raw.trim().to_string()
+    } else {
+        parts.join(" • ")
+    }
+}
+
+/// Extract `playlistPanelVideoRenderer` tracks from a `music.youtube.com/youtubei/v1/next` Radio response.
+pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(item) = map.get("playlistPanelVideoRenderer") {
+                if let Some(vid) = item.get("videoId").and_then(|v| v.as_str()) {
+                    let title = extract_text(item.get("title"));
+                    let byline = extract_text(
+                        item.get("shortBylineText")
+                            .or_else(|| item.get("longBylineText")),
+                    );
+                    let artist = clean_ytm_track_subtitle(&byline);
+                    let dur_text = extract_text(item.get("lengthText"));
+                    let thumb = best_json_thumbnail(
+                        item.pointer("/thumbnail/thumbnails")
+                            .unwrap_or(&Value::Null),
+                    );
+                    if !vid.is_empty()
+                        && !title.is_empty()
+                        && !out.iter().any(|t| t.video_id == vid)
+                    {
+                        out.push(TrackItem {
+                            video_id: vid.to_string(),
+                            title,
+                            artist: if artist.is_empty() {
+                                "YouTube Music".into()
+                            } else {
+                                artist
+                            },
+                            artist_id: None,
+                            album: None,
+                            album_id: None,
+                            duration_secs: parse_duration_text(&dur_text),
+                            thumbnail_url: if thumb.is_empty() {
+                                format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+                            } else {
+                                thumb
+                            },
+                        });
+                        return;
+                    }
+                }
+            }
+            for child in map.values() {
+                if out.len() >= limit {
+                    break;
+                }
+                extract_next_radio_tracks(child, out, limit);
+            }
+        }
+        Value::Array(arr) => {
+            for entry in arr {
+                if out.len() >= limit {
+                    break;
+                }
+                extract_next_radio_tracks(entry, out, limit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fetch YouTube Music Up Next Autoplay Radio (`RDAMVM{video_id}`) using direct `WEB_REMIX /next`
+/// (personalized when signed in!) with RustyPipe fallback.
+pub async fn fetch_radio_up_next(
+    http: &Client,
+    rp: &RustyPipe,
+    ytm_cookie: Option<&str>,
+    video_id: &str,
+) -> Vec<TrackItem> {
+    if is_valid_youtube_id(video_id) {
+        let body = json!({
+            "videoId": video_id,
+            "playlistId": format!("RDAMVM{video_id}"),
+            "enablePersistentPlaylistPanel": true,
+            "isAudioOnly": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": YTM_WEB_CLIENT_VERSION,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+
+        let mut req = http.post(YTM_NEXT_URL);
+        if let Some(cookie) = ytm_cookie {
+            if let Ok(headers) = build_web_remix_auth_headers(cookie) {
+                req = req.headers(headers);
+            }
+        } else {
+            req = req
+                .header("Origin", "https://music.youtube.com")
+                .header("Referer", "https://music.youtube.com/")
+                .header("X-YouTube-Client-Name", "67")
+                .header("X-YouTube-Client-Version", YTM_WEB_CLIENT_VERSION)
+                .header("Cookie", "SOCS=CAI");
+        }
+
+        if let Ok(resp) = req
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let mut tracks = Vec::new();
+                    extract_next_radio_tracks(&val, &mut tracks, 28);
+                    tracks.retain(|t| t.video_id != video_id);
+                    if !tracks.is_empty() {
+                        return tracks;
+                    }
+                }
+            }
+        }
+    }
+
     match rp.query().music_radio_track(video_id).await {
         Ok(pl) => pl
             .items
             .iter()
             .filter(|t| t.id != video_id)
-            .take(15)
+            .take(25)
             .map(map_rp_track)
             .collect(),
         Err(_) => Vec::new(),
@@ -1162,9 +1813,10 @@ pub async fn fetch_library(
     http: &Client,
     rp: &RustyPipe,
     is_logged_in: bool,
+    ytm_cookie: Option<&str>,
     local_recent: Vec<TrackItem>,
 ) -> LibraryData {
-    if !is_logged_in {
+    if !is_logged_in && ytm_cookie.is_none() {
         return LibraryData {
             liked_tracks: Vec::new(),
             playlists: Vec::new(),
@@ -1174,6 +1826,68 @@ pub async fn fetch_library(
         };
     }
 
+    // Primary path: Direct music.youtube.com (WEB_REMIX) API with SAPISIDHASH cookie
+    if let Some(cookie) = ytm_cookie {
+        let (liked_res, playlists_res, history_res) = tokio::join!(
+            fetch_web_remix_paginated_tracks(http, cookie, "VLLM", 10, 1000),
+            fetch_web_remix_saved_playlists(http, cookie, 4, 200),
+            fetch_web_remix_paginated_tracks(http, cookie, "FEmusic_history", 3, 120),
+        );
+
+        let mut liked_tracks = liked_res.map(|(_, _, t)| t).unwrap_or_default();
+        if liked_tracks.is_empty() {
+            if let Ok(mut pl) = rp.query().music_liked_tracks().await {
+                let _ = pl.tracks.extend_pages(&rp.query(), 10).await;
+                liked_tracks = pl.tracks.items.iter().map(map_rp_track).collect();
+            }
+        }
+
+        let mut playlists = playlists_res.unwrap_or_default();
+        if playlists.is_empty() {
+            if let Ok(mut saved) = rp.query().music_saved_playlists().await {
+                let _ = saved.extend_pages(&rp.query(), 4).await;
+                playlists = saved
+                    .items
+                    .iter()
+                    .map(|p| ShelfItem {
+                        id: p.id.clone(),
+                        title: p.name.clone(),
+                        subtitle: p
+                            .track_count
+                            .map(|c| format!("{c} tracks"))
+                            .unwrap_or_else(|| "Playlist".into()),
+                        thumbnail_url: best_thumbnail(&p.thumbnail),
+                        kind: "playlist".into(),
+                        video_id: None,
+                        duration_secs: None,
+                    })
+                    .collect();
+            }
+        }
+
+        let mut history = history_res.map(|(_, _, t)| t).unwrap_or_default();
+        if history.is_empty() {
+            if let Ok(hist) = rp.query().music_history().await {
+                history = hist.items.iter().map(|h| map_rp_track(&h.item)).collect();
+            }
+        }
+
+        let sync_notice = if liked_tracks.is_empty() && playlists.is_empty() && history.is_empty() {
+            Some("No YouTube Music playlists, liked songs, or history items were returned. If your session expired, try signing out and signing in again.".into())
+        } else {
+            None
+        };
+
+        return LibraryData {
+            liked_tracks,
+            playlists,
+            history,
+            local_recent,
+            sync_notice,
+        };
+    }
+
+    // Legacy OAuth fallback path
     let token = match rp.user_auth_access_token().await {
         Ok(t) => t,
         Err(e) => {
@@ -1183,7 +1897,7 @@ pub async fn fetch_library(
                 history: Vec::new(),
                 local_recent,
                 sync_notice: Some(format!(
-                    "OAuth session could not be refreshed ({e}). Try signing out and signing in again via your browser."
+                    "Session could not be refreshed ({e}). Sign out and sign in with YouTube Music for full library sync."
                 )),
             };
         }
@@ -1199,13 +1913,13 @@ pub async fn fetch_library(
             "No playlists, liked songs, or history items were returned for this Google account.".into()
         } else {
             format!(
-                "Google restricted OAuth library sync for this account ({}).",
+                "Google restricted OAuth library sync for this account ({}). Sign out and sign in with YouTube Music for direct sync.",
                 parts.diagnostics.join(" · ")
             )
         };
         Some(detail)
     } else {
-        None
+        Some("Using legacy Google OAuth sync. Sign out and sign in with YouTube Music to sync your exact Liked Songs, real account name, and personalized Home.".into())
     };
 
     LibraryData {
@@ -1219,6 +1933,8 @@ pub async fn fetch_library(
 
 #[derive(Clone, Copy)]
 enum InnertubePlayerClient {
+    VisionOs,
+    VisionOsLegacy,
     AndroidVr,
     Ios,
 }
@@ -1227,57 +1943,88 @@ async fn resolve_via_innertube_client(
     http: &Client,
     video_id: &str,
     client_kind: InnertubePlayerClient,
+    visitor_data: Option<&str>,
 ) -> Result<Vec<ResolvedAudioStream>, String> {
-    let (body, ua, source_label) = match client_kind {
+    let (mut client_obj, ua, source_label) = match client_kind {
+        InnertubePlayerClient::VisionOs => (
+            json!({
+                "clientName": "VISIONOS",
+                "clientVersion": "1.02",
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice17,1",
+                "osName": "visionOS",
+                "osVersion": "26.5.23O471",
+                "hl": "en",
+                "gl": "US"
+            }),
+            VISIONOS_UA,
+            "innertube-visionos",
+        ),
+        InnertubePlayerClient::VisionOsLegacy => (
+            json!({
+                "clientName": "VISIONOS",
+                "clientVersion": "0.1",
+                "deviceMake": "Apple",
+                "deviceModel": "RealityDevice14,1",
+                "osName": "visionOS",
+                "osVersion": "1.3.21O771",
+                "hl": "en",
+                "gl": "US"
+            }),
+            VISIONOS_UA,
+            "innertube-visionos-legacy",
+        ),
         InnertubePlayerClient::AndroidVr => (
             json!({
-                "videoId": video_id,
-                "context": {
-                    "client": {
-                        "clientName": "ANDROID_VR",
-                        "clientVersion": "1.60.19",
-                        "deviceMake": "Oculus",
-                        "deviceModel": "Quest 3",
-                        "androidSdkVersion": 32,
-                        "osName": "Android",
-                        "osVersion": "12L",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "contentCheckOk": true,
-                "racyCheckOk": true
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.65.10",
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "androidSdkVersion": 32,
+                "osName": "Android",
+                "osVersion": "12L",
+                "hl": "en",
+                "gl": "US"
             }),
             ANDROID_VR_UA,
             "innertube-vr",
         ),
         InnertubePlayerClient::Ios => (
             json!({
-                "videoId": video_id,
-                "context": {
-                    "client": {
-                        "clientName": "IOS",
-                        "clientVersion": "20.10.4",
-                        "deviceMake": "Apple",
-                        "deviceModel": "iPhone16,2",
-                        "osName": "iPhone",
-                        "osVersion": "18.3.2.22D82",
-                        "hl": "en",
-                        "gl": "US"
-                    }
-                },
-                "contentCheckOk": true,
-                "racyCheckOk": true
+                "clientName": "IOS",
+                "clientVersion": "20.10.4",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "US"
             }),
             IOS_UA,
             "innertube-ios",
         ),
     };
 
-    let resp = http
-        .post(YT_PLAYER_URL)
-        .header("User-Agent", ua)
-        .json(&body)
+    if let Some(vd) = visitor_data {
+        client_obj["visitorData"] = json!(vd);
+    }
+
+    let body = json!({
+        "videoId": video_id,
+        "context": { "client": client_obj },
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    });
+
+    let mut req = http
+        .post(YT_PLAYER_GAPIS_URL)
+        .header(USER_AGENT, ua)
+        .json(&body);
+    if let Some(vd) = visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("{source_label} network error: {e}"))?;
@@ -1291,7 +2038,7 @@ async fn resolve_via_innertube_client(
         .await
         .map_err(|e| format!("{source_label} json error: {e}"))?;
 
-    let streams = parse_innertube_player_audio_streams(&val, source_label);
+    let streams = parse_innertube_player_audio_streams(&val, source_label, Some(ua));
     if streams.is_empty() {
         let reason = val
             .pointer("/playabilityStatus/reason")
@@ -1307,6 +2054,7 @@ async fn resolve_via_innertube_client(
 pub fn parse_innertube_player_audio_streams(
     val: &Value,
     source_label: &str,
+    user_agent: Option<&str>,
 ) -> Vec<ResolvedAudioStream> {
     let Some(formats) = val
         .pointer("/streamingData/adaptiveFormats")
@@ -1314,6 +2062,15 @@ pub fn parse_innertube_player_audio_streams(
     else {
         return Vec::new();
     };
+
+    let video_len_secs = val
+        .pointer("/videoDetails/lengthSeconds")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .or_else(|| v.as_f64())
+        })
+        .unwrap_or(0.0);
 
     let mut primary = Vec::new();
     let mut he_aac_fallback = Vec::new();
@@ -1349,6 +2106,16 @@ pub fn parse_innertube_player_audio_streams(
             .get("contentLength")
             .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
             .unwrap_or(0);
+        let format_dur_secs = f
+            .get("approxDurationMs")
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            })
+            .map(|ms| ms / 1000.0)
+            .filter(|&secs| secs > 1.0)
+            .unwrap_or(video_len_secs);
 
         let stream = ResolvedAudioStream {
             info: AudioStreamInfo {
@@ -1362,6 +2129,8 @@ pub fn parse_innertube_player_audio_streams(
             url: url.to_string(),
             content_length,
             mime_type: mime.to_string(),
+            user_agent: user_agent.map(str::to_string),
+            duration_secs: format_dur_secs,
         };
 
         if is_he_aac {
@@ -1378,11 +2147,88 @@ pub fn parse_innertube_player_audio_streams(
     }
 }
 
-/// Resolve all adaptive audio streams for `video_id` using a 4-tier pure-Rust cascade:
-/// 1. Direct InnerTube `ANDROID_VR` (direct unencrypted Opus + AAC-LC streams)
-/// 2. Direct InnerTube `IOS` (direct unencrypted audio streams)
-/// 3. `rustypipe` unauthenticated → authenticated fallback
-/// 4. Optional `yt-dlp` fallback (only if enabled and installed)
+/// Pre-flight check on the tail 4 KB of a stream URL to catch YouTube GVS PO-token 403 cutoffs
+/// (where byte 0..65535 returns 206 but middle/tail ranges return 403 Forbidden).
+async fn verify_stream_tail_playable(http: &Client, stream: &ResolvedAudioStream) -> bool {
+    let range_header = if stream.content_length > 4096 {
+        let start = stream.content_length - 4096;
+        let end = stream.content_length - 1;
+        format!("bytes={start}-{end}")
+    } else {
+        "bytes=0-4095".to_string()
+    };
+
+    let mut req = http
+        .get(&stream.url)
+        .header(RANGE, range_header)
+        .timeout(std::time::Duration::from_secs(6));
+    if let Some(ref ua) = stream.user_agent {
+        req = req.header(USER_AGENT, ua.as_str());
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let ok = resp.status().is_success() || resp.status().as_u16() == 206;
+            if !ok {
+                tracing::warn!(
+                    "Stream tail pre-flight rejected ({}) for source={} itag={}",
+                    resp.status(),
+                    stream.info.source,
+                    stream.info.itag
+                );
+            }
+            ok
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Stream tail pre-flight network error for source={} itag={}: {e}",
+                stream.info.source,
+                stream.info.itag
+            );
+            false
+        }
+    }
+}
+
+async fn select_verified_stream(
+    http: &Client,
+    mut tier_streams: Vec<ResolvedAudioStream>,
+    quality_cfg: &QualityChangerConfig,
+) -> Option<(ResolvedAudioStream, Vec<AudioStreamInfo>)> {
+    if tier_streams.is_empty() {
+        return None;
+    }
+    tier_streams.sort_by(|a, b| b.info.bitrate_kbps.cmp(&a.info.bitrate_kbps));
+    let available_infos: Vec<AudioStreamInfo> =
+        tier_streams.iter().map(|c| c.info.clone()).collect();
+
+    let primary = pick_preferred_stream(&tier_streams, quality_cfg)?;
+    if verify_stream_tail_playable(http, &primary).await {
+        return Some((primary, available_infos));
+    }
+
+    // If the preferred codec (e.g. Opus) was 403-gated, try the best alternate codec in the same tier
+    if let Some(alt) = tier_streams
+        .iter()
+        .find(|c| !c.info.codec.eq_ignore_ascii_case(&primary.info.codec))
+        .cloned()
+    {
+        if verify_stream_tail_playable(http, &alt).await {
+            return Some((alt, available_infos));
+        }
+    }
+
+    None
+}
+
+/// Resolve all adaptive audio streams for `video_id` using a verified multi-tier pure-Rust cascade:
+/// 1. Direct InnerTube `VISIONOS` 1.02 + cached `visitorData` (full 206 Opus 48kHz + AAC-LC)
+/// 2. Direct InnerTube `VISIONOS` 0.1 fallback
+/// 3. Direct InnerTube `ANDROID_VR` 1.65 + `visitorData`
+/// 4. Direct InnerTube `IOS` 20.10 + `visitorData`
+/// 5. `rustypipe` unauthenticated → authenticated fallback
+/// 6. Optional `yt-dlp` fallback (only if enabled and installed)
+/// Every tier runs a 4 KB tail-range pre-flight check so 403-gated streams automatically fall through.
 pub async fn resolve_audio_streams(
     http: &Client,
     rp: &RustyPipe,
@@ -1390,33 +2236,36 @@ pub async fn resolve_audio_streams(
     quality_cfg: &QualityChangerConfig,
     is_logged_in: bool,
 ) -> Result<(ResolvedAudioStream, Vec<AudioStreamInfo>), String> {
-    let mut candidates: Vec<ResolvedAudioStream> = Vec::new();
+    let visitor_data = get_or_fetch_visitor_data(http).await;
 
-    // Tier 1: Direct InnerTube ANDROID_VR
-    if let Ok(mut vr_streams) =
-        resolve_via_innertube_client(http, video_id, InnertubePlayerClient::AndroidVr).await
-    {
-        candidates.append(&mut vr_streams);
-    }
-
-    // Tier 2: Direct InnerTube IOS
-    if candidates.is_empty() {
-        if let Ok(mut ios_streams) =
-            resolve_via_innertube_client(http, video_id, InnertubePlayerClient::Ios).await
+    // Tiers 1–4: Direct InnerTube clients with tail-range verification
+    for client_kind in [
+        InnertubePlayerClient::VisionOs,
+        InnertubePlayerClient::VisionOsLegacy,
+        InnertubePlayerClient::AndroidVr,
+        InnertubePlayerClient::Ios,
+    ] {
+        if let Ok(tier_streams) =
+            resolve_via_innertube_client(http, video_id, client_kind, visitor_data.as_deref())
+                .await
         {
-            candidates.append(&mut ios_streams);
+            if let Some(verified) =
+                select_verified_stream(http, tier_streams, quality_cfg).await
+            {
+                return Ok(verified);
+            }
         }
     }
 
-    // Tier 3: RustyPipe unauthenticated first (unlocks Desktop/Ios even when signed in),
-    // then authenticated only if still empty (for private/age-gated tracks)
-    if candidates.is_empty() {
+    // Tier 5: RustyPipe unauthenticated first, then authenticated for private/age-gated tracks
+    {
         let mut player_res = rp.query().player(video_id).await;
         if player_res.is_err() && is_logged_in {
             player_res = rp.query().authenticated().player(video_id).await;
         }
 
         if let Ok(player) = player_res {
+            let mut rp_candidates = Vec::new();
             for s in player.audio_streams {
                 if s.url.is_empty() {
                     continue;
@@ -1430,7 +2279,13 @@ pub async fn resolve_audio_streams(
                 let sample_rate = if codec_str == "OPUS" { 48_000 } else { 44_100 };
                 let quality_label = format!("{codec_str} • {bitrate_kbps} kbps");
 
-                candidates.push(ResolvedAudioStream {
+                let rp_dur = s
+                    .duration_ms
+                    .map(|ms| ms as f64 / 1000.0)
+                    .filter(|&d| d > 1.0)
+                    .unwrap_or(player.details.duration as f64);
+
+                rp_candidates.push(ResolvedAudioStream {
                     info: AudioStreamInfo {
                         itag: s.itag,
                         codec: codec_str.into(),
@@ -1442,32 +2297,33 @@ pub async fn resolve_audio_streams(
                     url: s.url,
                     content_length: s.size,
                     mime_type: s.mime,
+                    user_agent: None,
+                    duration_secs: rp_dur,
                 });
+            }
+            if let Some(verified) =
+                select_verified_stream(http, rp_candidates, quality_cfg).await
+            {
+                return Ok(verified);
             }
         }
     }
 
-    // Tier 4: Optional yt-dlp fallback
-    if candidates.is_empty() && quality_cfg.yt_dlp_fallback {
+    // Tier 6: Optional yt-dlp fallback
+    if quality_cfg.yt_dlp_fallback {
         if let Ok(mut fallback_streams) =
             resolve_via_yt_dlp(video_id, &quality_cfg.yt_dlp_path).await
         {
-            candidates.append(&mut fallback_streams);
+            fallback_streams.sort_by(|a, b| b.info.bitrate_kbps.cmp(&a.info.bitrate_kbps));
+            let available_infos: Vec<AudioStreamInfo> =
+                fallback_streams.iter().map(|c| c.info.clone()).collect();
+            if let Some(chosen) = pick_preferred_stream(&fallback_streams, quality_cfg) {
+                return Ok((chosen, available_infos));
+            }
         }
     }
 
-    if candidates.is_empty() {
-        return Err("Unable to resolve audio stream from YouTube Music (enable yt-dlp fallback in Settings if YouTube changed stream protection)".into());
-    }
-
-    candidates.sort_by(|a, b| b.info.bitrate_kbps.cmp(&a.info.bitrate_kbps));
-
-    let available_infos: Vec<AudioStreamInfo> =
-        candidates.iter().map(|c| c.info.clone()).collect();
-    let chosen = pick_preferred_stream(&candidates, quality_cfg)
-        .ok_or_else(|| "Unable to select audio stream from available candidates".to_string())?;
-
-    Ok((chosen, available_infos))
+    Err("Unable to resolve a playable audio stream from YouTube Music (all clients returned 403 or unavailable; enable yt-dlp fallback in Settings if needed)".into())
 }
 
 pub fn pick_preferred_stream(
@@ -1540,6 +2396,10 @@ async fn resolve_via_yt_dlp(
         .and_then(|v| v.as_array())
         .ok_or_else(|| "no formats in yt-dlp output".to_string())?;
 
+    let yt_dlp_dur = json
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     let mut out = Vec::new();
     for f in formats {
         let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
@@ -1586,6 +2446,8 @@ async fn resolve_via_yt_dlp(
             url: stream_url.to_string(),
             content_length: filesize,
             mime_type: mime.into(),
+            user_agent: None,
+            duration_secs: yt_dlp_dur,
         });
     }
 
@@ -1716,6 +2578,8 @@ mod tests {
             } else {
                 "audio/mp4".into()
             },
+            user_agent: None,
+            duration_secs: 180.0,
         }
     }
 
@@ -1812,6 +2676,7 @@ mod tests {
     fn parses_innertube_player_audio_streams_and_deprioritizes_he_aac() {
         let sample = json!({
             "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "176" },
             "streamingData": {
                 "adaptiveFormats": [
                     {
@@ -1821,7 +2686,8 @@ mod tests {
                         "averageBitrate": 48800,
                         "bitrate": 50152,
                         "audioSampleRate": "22050",
-                        "contentLength": "1300631"
+                        "contentLength": "1300631",
+                        "approxDurationMs": "176420"
                     },
                     {
                         "itag": 140,
@@ -1839,7 +2705,8 @@ mod tests {
                         "averageBitrate": 128930,
                         "bitrate": 136544,
                         "audioSampleRate": "48000",
-                        "contentLength": "3433755"
+                        "contentLength": "3433755",
+                        "approxDurationMs": "176420"
                     },
                     {
                         "itag": 137,
@@ -1850,16 +2717,138 @@ mod tests {
             }
         });
 
-        let streams = parse_innertube_player_audio_streams(&sample, "innertube-vr");
+        let streams =
+            parse_innertube_player_audio_streams(&sample, "innertube-visionos", Some(VISIONOS_UA));
         assert_eq!(streams.len(), 2);
         assert!(streams.iter().all(|s| s.info.itag != 139));
         let opus = streams.iter().find(|s| s.info.itag == 251).expect("opus");
         assert_eq!(opus.info.codec, "OPUS");
         assert_eq!(opus.info.sample_rate, 48_000);
         assert_eq!(opus.content_length, 3_433_755);
+        assert_eq!(opus.user_agent.as_deref(), Some(VISIONOS_UA));
+        assert!((opus.duration_secs - 176.42).abs() < 0.01);
         let aac = streams.iter().find(|s| s.info.itag == 140).expect("aac");
         assert_eq!(aac.info.codec, "AAC");
         assert_eq!(aac.info.sample_rate, 44_100);
+        assert!((aac.duration_secs - 176.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cleans_ytm_subtitles_and_extracts_next_radio_tracks() {
+        assert_eq!(clean_ytm_track_subtitle("Song • Joji"), "Joji");
+        assert_eq!(
+            clean_ytm_track_subtitle("Song • Don Toliver, CHASE B & SoFaygo • 14M plays"),
+            "Don Toliver, CHASE B & SoFaygo"
+        );
+
+        let radio_sample = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [{
+                        "playlistPanelVideoRenderer": {
+                            "videoId": "rad12345678",
+                            "title": { "runs": [{ "text": "Satellite" }] },
+                            "shortBylineText": { "runs": [{ "text": "Don Toliver" }] },
+                            "lengthText": { "runs": [{ "text": "3:18" }] },
+                            "thumbnail": { "thumbnails": [{ "url": "https://img/sat.jpg" }] }
+                        }
+                    }]
+                }
+            }
+        });
+        let mut tracks = Vec::new();
+        extract_next_radio_tracks(&radio_sample, &mut tracks, 20);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "rad12345678");
+        assert_eq!(tracks[0].title, "Satellite");
+        assert_eq!(tracks[0].artist, "Don Toliver");
+        assert_eq!(tracks[0].duration_secs, 198);
+    }
+
+    #[test]
+    fn parses_web_remix_liked_tracks_continuation_and_playlists() {
+        let liked_sample = json!({
+            "contents": {
+                "musicPlaylistShelfRenderer": {
+                    "contents": [{
+                        "musicResponsiveListItemRenderer": {
+                            "playlistItemData": { "videoId": "dHq_AS62ioY" },
+                            "thumbnail": {
+                                "musicThumbnailRenderer": {
+                                    "thumbnail": { "thumbnails": [{ "url": "https://lh3.googleusercontent.com/art.jpg" }] }
+                                }
+                            },
+                            "flexColumns": [
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "NITROUS" }] } } },
+                                {
+                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                        "text": {
+                                            "runs": [
+                                                { "text": "Joji" },
+                                                { "text": " • " },
+                                                {
+                                                    "text": "Nectar",
+                                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_123" } }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            ],
+                            "fixedColumns": [
+                                { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "2:12" }] } } }
+                            ]
+                        }
+                    }],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "4qmFsgNextPageToken" }
+                    }]
+                }
+            }
+        });
+
+        let mut tracks = Vec::new();
+        extract_web_remix_tracks(&liked_sample, &mut tracks, 50);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "dHq_AS62ioY");
+        assert_eq!(tracks[0].title, "NITROUS");
+        assert_eq!(tracks[0].artist, "Joji");
+        assert_eq!(tracks[0].album.as_deref(), Some("Nectar"));
+        assert_eq!(tracks[0].duration_secs, 132);
+        assert_eq!(
+            extract_web_remix_continuation(&liked_sample).as_deref(),
+            Some("4qmFsgNextPageToken")
+        );
+
+        let playlists_sample = json!({
+            "items": [
+                {
+                    "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Liked Music" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLLM" } }
+                    }
+                },
+                {
+                    "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Late Night Drive" }] },
+                        "subtitle": { "runs": [{ "text": "Playlist • 42 songs" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLxyz987" } },
+                        "thumbnailRenderer": {
+                            "musicThumbnailRenderer": {
+                                "thumbnail": { "thumbnails": [{ "url": "https://img/pl.jpg" }] }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+
+        let mut playlists = Vec::new();
+        extract_web_remix_playlists(&playlists_sample, &mut playlists, 50);
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "PLxyz987");
+        assert_eq!(playlists[0].title, "Late Night Drive");
+        assert_eq!(playlists[0].subtitle, "Playlist • 42 songs");
     }
 
     #[test]

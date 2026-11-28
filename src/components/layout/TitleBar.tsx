@@ -9,6 +9,8 @@ import {
   LogIn,
   User,
   Search,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { Badge, Button, IconButton, Text } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
@@ -16,8 +18,11 @@ import { useAppStore } from '@/stores/appStore';
 export function TitleBar() {
   const auth = useAppStore((s) => s.auth);
   const config = useAppStore((s) => s.config);
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const setAuthModalOpen = useAppStore((s) => s.setAuthModalOpen);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -30,6 +35,7 @@ export function TitleBar() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setLyricsOpen(false);
         setActiveTab('search');
         requestAnimationFrame(() => {
           const input = document.getElementById('bragi-search-input');
@@ -42,7 +48,7 @@ export function TitleBar() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setActiveTab]);
+  }, [setActiveTab, setLyricsOpen]);
 
   const handleMinimize = () => void getCurrentWindow().minimize();
   const handleToggleMax = async () => {
@@ -59,8 +65,20 @@ export function TitleBar() {
       data-tauri-drag-region
       className="h-11 shrink-0 bg-bg-deep border-b border-border-hairline px-3 grid grid-cols-[1fr_auto_1fr] items-center select-none"
     >
-      {/* Left: Brand mark */}
-      <div data-tauri-drag-region className="flex items-center gap-2.5">
+      {/* Left: Sidebar Toggle + Brand mark */}
+      <div data-tauri-drag-region className="flex items-center gap-2">
+        <IconButton
+          label={sidebarCollapsed ? 'Show Navigation (Ctrl+B)' : 'Hide Navigation (Ctrl+B)'}
+          size="sm"
+          active={!sidebarCollapsed}
+          onClick={toggleSidebar}
+        >
+          {sidebarCollapsed ? (
+            <PanelLeftOpen size={15} strokeWidth={1.75} />
+          ) : (
+            <PanelLeftClose size={15} strokeWidth={1.75} />
+          )}
+        </IconButton>
         <span
           aria-hidden="true"
           className="h-5 w-5 rounded-md bg-bg-card border border-accent/40 flex items-center justify-center font-mono text-[11px] font-semibold text-accent shrink-0"
@@ -82,6 +100,7 @@ export function TitleBar() {
       <button
         type="button"
         onClick={() => {
+          setLyricsOpen(false);
           setActiveTab('search');
           requestAnimationFrame(() => {
             document.getElementById('bragi-search-input')?.focus();
@@ -128,7 +147,7 @@ export function TitleBar() {
             onClick={() => setAuthModalOpen(true)}
           >
             <LogIn size={13} strokeWidth={1.75} />
-            Sign in via Browser
+            Sign in
           </Button>
         )}
 

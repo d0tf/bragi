@@ -404,10 +404,13 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn load_from_file(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        let mut cfg = match std::fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
             Err(_) => Self::default(),
-        }
+        };
+        // Do Not Track privacy protections are always active by default and cannot be disabled.
+        cfg.do_not_track = DoNotTrackConfig::default();
+        cfg
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error> {

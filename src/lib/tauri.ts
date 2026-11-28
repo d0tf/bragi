@@ -33,6 +33,10 @@ export const bragiApi = {
     invoke<EqualizerConfig>('update_equalizer', { eq }),
 
   getAuthState: () => invoke<AuthState>('get_auth_state'),
+  startYtmWebviewLogin: () => invoke<void>('start_ytm_webview_login'),
+  cancelYtmLogin: () => invoke<void>('cancel_ytm_login'),
+  loginWithCookie: (cookieInput: string) =>
+    invoke<AuthState>('login_with_cookie', { cookieInput }),
   startBrowserLogin: () => invoke<DeviceLoginPrompt>('start_browser_login'),
   pollBrowserLogin: () => invoke<AuthState | null>('poll_browser_login'),
   cancelBrowserLogin: () => invoke<void>('cancel_browser_login'),
@@ -52,6 +56,7 @@ export const bragiApi = {
       queue: queue ?? null,
       queueIndex: queueIndex ?? null,
     }),
+  loadMoreRadio: () => invoke<PlayerStateSnapshot>('load_more_radio'),
   togglePlayPause: () => invoke<PlayerStateSnapshot>('toggle_play_pause'),
   seekTo: (seconds: number) => invoke<PlayerStateSnapshot>('seek_to', { seconds }),
   setVolume: (volumePercent: number, muted?: boolean) =>

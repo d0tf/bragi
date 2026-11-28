@@ -1,17 +1,49 @@
 use crate::models::{AuthState, DeviceLoginPrompt};
 use keyring::Entry;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::Client;
 use rustypipe::cache::CacheStorage;
 use rustypipe::client::{OauthDeviceCode, RustyPipe};
 use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 const KEYRING_SERVICE: &str = "bragi-desktop";
 const KEYRING_CACHE_USER: &str = "rustypipe-oauth-cache";
+const KEYRING_YTM_COOKIE_USER: &str = "ytm-web-cookie";
 const SENSITIVE_CACHE_KEYS: [&str; 2] = ["oauth_token", "auth_cookie"];
+const CHUNK_MANIFEST_PREFIX: &str = "__BRAGI_CHUNKS__:";
+/// Safely under Windows Credential Manager's 2560-byte UTF-16 credential blob limit (900 UTF-16 units = 1800 bytes).
+const MAX_CHUNK_UTF16_UNITS: usize = 900;
+const MAX_KEYRING_CHUNKS: usize = 32;
+const ESSENTIAL_YTM_COOKIES: [&str; 16] = [
+    "SAPISID",
+    "APISID",
+    "SID",
+    "HSID",
+    "SSID",
+    "LOGIN_INFO",
+    "SIDCC",
+    "SOCS",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+];
+const MIN_DEVICE_POLL_INTERVAL_SECS: u64 = 5;
+const MAX_DEVICE_POLL_INTERVAL_SECS: u64 = 30;
+const SLOW_DOWN_BACKOFF_STEP_SECS: u64 = 5;
+pub const YTM_WEB_ORIGIN: &str = "https://music.youtube.com";
+pub const YTM_WEB_CLIENT_VERSION: &str = "1.20250401.01.00";
+const YTM_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
 trait SecretStore: Send + Sync {
     fn get(&self) -> Option<String>;
@@ -19,26 +51,173 @@ trait SecretStore: Send + Sync {
     fn delete(&self);
 }
 
-struct OsKeyringStore;
+trait KeyedSecretBackend: Send + Sync {
+    fn get_key(&self, key: &str) -> Option<String>;
+    fn set_key(&self, key: &str, value: &str) -> Result<(), String>;
+    fn delete_key(&self, key: &str);
+}
 
-impl SecretStore for OsKeyringStore {
-    fn get(&self) -> Option<String> {
-        Entry::new(KEYRING_SERVICE, KEYRING_CACHE_USER)
+struct OsKeyringBackend;
+
+impl KeyedSecretBackend for OsKeyringBackend {
+    fn get_key(&self, key: &str) -> Option<String> {
+        Entry::new(KEYRING_SERVICE, key)
             .ok()
             .and_then(|entry| entry.get_password().ok())
             .filter(|secret| !secret.is_empty())
     }
 
-    fn set(&self, value: &str) -> Result<(), String> {
-        let entry =
-            Entry::new(KEYRING_SERVICE, KEYRING_CACHE_USER).map_err(|e| e.to_string())?;
+    fn set_key(&self, key: &str, value: &str) -> Result<(), String> {
+        let entry = Entry::new(KEYRING_SERVICE, key).map_err(|e| e.to_string())?;
         entry.set_password(value).map_err(|e| e.to_string())
     }
 
-    fn delete(&self) {
-        if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_CACHE_USER) {
+    fn delete_key(&self, key: &str) {
+        if let Ok(entry) = Entry::new(KEYRING_SERVICE, key) {
             let _ = entry.delete_credential();
         }
+    }
+}
+
+/// Transparently chunks large secrets (>900 UTF-16 code units) across numbered OS keyring entries
+/// so cookies and OAuth blobs never exceed Windows Credential Manager's 2560-byte limit.
+struct ChunkedSecretStore<B: KeyedSecretBackend> {
+    base_key: &'static str,
+    backend: B,
+}
+
+impl ChunkedSecretStore<OsKeyringBackend> {
+    const fn os(base_key: &'static str) -> Self {
+        Self {
+            base_key,
+            backend: OsKeyringBackend,
+        }
+    }
+}
+
+impl<B: KeyedSecretBackend> ChunkedSecretStore<B> {
+    fn chunk_key(&self, idx: usize) -> String {
+        format!("{}#{idx}", self.base_key)
+    }
+
+    fn parse_chunk_count(raw: &str) -> Option<usize> {
+        let count_str = raw.strip_prefix(CHUNK_MANIFEST_PREFIX)?;
+        let count = count_str.trim().parse::<usize>().ok()?;
+        (1..=MAX_KEYRING_CHUNKS).contains(&count).then_some(count)
+    }
+
+    fn split_by_utf16_limit(value: &str, max_utf16: usize) -> Vec<&str> {
+        let mut chunks = Vec::new();
+        let mut start = 0usize;
+        let mut utf16_len = 0usize;
+        for (byte_idx, ch) in value.char_indices() {
+            let ch_units = ch.len_utf16();
+            if utf16_len + ch_units > max_utf16 && byte_idx > start {
+                chunks.push(&value[start..byte_idx]);
+                start = byte_idx;
+                utf16_len = 0;
+            }
+            utf16_len += ch_units;
+        }
+        if start < value.len() {
+            chunks.push(&value[start..]);
+        }
+        chunks
+    }
+
+    fn clear_chunks_from(&self, start_idx: usize, end_exclusive: usize) {
+        for idx in start_idx..end_exclusive {
+            self.backend.delete_key(&self.chunk_key(idx));
+        }
+    }
+}
+
+impl<B: KeyedSecretBackend> SecretStore for ChunkedSecretStore<B> {
+    fn get(&self) -> Option<String> {
+        let raw = self.backend.get_key(self.base_key)?;
+        if let Some(count) = Self::parse_chunk_count(&raw) {
+            let mut assembled = String::new();
+            for idx in 0..count {
+                let part = self.backend.get_key(&self.chunk_key(idx))?;
+                assembled.push_str(&part);
+            }
+            (!assembled.is_empty()).then_some(assembled)
+        } else {
+            Some(raw)
+        }
+    }
+
+    fn set(&self, value: &str) -> Result<(), String> {
+        let prev_count = self
+            .backend
+            .get_key(self.base_key)
+            .and_then(|raw| Self::parse_chunk_count(&raw))
+            .unwrap_or(0);
+
+        let total_utf16: usize = value.encode_utf16().count();
+        if total_utf16 <= MAX_CHUNK_UTF16_UNITS {
+            self.backend.set_key(self.base_key, value)?;
+            if prev_count > 0 {
+                self.clear_chunks_from(0, prev_count);
+            }
+            return Ok(());
+        }
+
+        let chunks = Self::split_by_utf16_limit(value, MAX_CHUNK_UTF16_UNITS);
+        if chunks.len() > MAX_KEYRING_CHUNKS {
+            return Err("Session credential is too large to store safely in keyring".into());
+        }
+
+        for (idx, chunk) in chunks.iter().enumerate() {
+            self.backend.set_key(&self.chunk_key(idx), chunk)?;
+        }
+        let manifest = format!("{CHUNK_MANIFEST_PREFIX}{}", chunks.len());
+        self.backend.set_key(self.base_key, &manifest)?;
+
+        if prev_count > chunks.len() {
+            self.clear_chunks_from(chunks.len(), prev_count);
+        }
+        Ok(())
+    }
+
+    fn delete(&self) {
+        let prev_count = self
+            .backend
+            .get_key(self.base_key)
+            .and_then(|raw| Self::parse_chunk_count(&raw))
+            .unwrap_or(0);
+        self.clear_chunks_from(0, prev_count.max(8));
+        self.backend.delete_key(self.base_key);
+    }
+}
+
+/// Secure Windows Credential Manager store for YouTube Music (`music.youtube.com`) web cookies.
+struct YtmCookieStore {
+    secrets: Box<dyn SecretStore>,
+}
+
+impl YtmCookieStore {
+    fn new() -> Self {
+        Self {
+            secrets: Box::new(ChunkedSecretStore::os(KEYRING_YTM_COOKIE_USER)),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_secret_store(secrets: Box<dyn SecretStore>) -> Self {
+        Self { secrets }
+    }
+
+    fn load(&self) -> Option<String> {
+        self.secrets.get()
+    }
+
+    fn save(&self, cookie: &str) -> Result<(), String> {
+        self.secrets.set(cookie)
+    }
+
+    fn clear(&self) {
+        self.secrets.delete();
     }
 }
 
@@ -53,7 +232,7 @@ impl SecureCacheStorage {
     pub fn new(fallback_file: PathBuf) -> Self {
         Self {
             fallback_file,
-            secrets: Box::new(OsKeyringStore),
+            secrets: Box::new(ChunkedSecretStore::os(KEYRING_CACHE_USER)),
         }
     }
 
@@ -212,19 +391,367 @@ impl CacheStorage for SecureCacheStorage {
     }
 }
 
+struct PendingDeviceLogin {
+    code: OauthDeviceCode,
+    poll_interval_secs: u64,
+    next_poll_at: Instant,
+}
+
+fn is_oauth_slow_down_error(err_msg: &str) -> bool {
+    err_msg.to_ascii_lowercase().contains("slow_down")
+}
+
+fn compute_next_poll_interval_secs(current_secs: u64, slowed_down: bool) -> u64 {
+    let base = current_secs.max(MIN_DEVICE_POLL_INTERVAL_SECS);
+    if slowed_down {
+        base.saturating_add(SLOW_DOWN_BACKOFF_STEP_SECS)
+            .min(MAX_DEVICE_POLL_INTERVAL_SECS)
+    } else {
+        base.min(MAX_DEVICE_POLL_INTERVAL_SECS)
+    }
+}
+
+pub fn extract_sapisid(cookie: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for part in cookie.split(';') {
+        let trimmed = part.trim();
+        if let Some((name, value)) = trimmed.split_once('=') {
+            let n = name.trim();
+            let v = value.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if n == "SAPISID" {
+                return Some(v.to_string());
+            }
+            if n == "__Secure-3PAPISID" || n == "__Secure-1PAPISID" {
+                fallback = Some(v.to_string());
+            }
+        }
+    }
+    fallback
+}
+
+pub fn build_sapisidhash_header(cookie: &str, origin: &str, unix_secs: i64) -> Option<String> {
+    let sapisid = extract_sapisid(cookie)?;
+    let mut hasher = Sha1::new();
+    hasher.update(format!("{unix_secs} {sapisid} {origin}").as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    Some(format!("SAPISIDHASH {unix_secs}_{digest}"))
+}
+
+pub fn build_web_remix_auth_headers(cookie: &str) -> Result<HeaderMap, String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let auth_val = build_sapisidhash_header(cookie, YTM_WEB_ORIGIN, now_secs)
+        .ok_or_else(|| "YouTube Music cookie is missing SAPISID / __Secure-3PAPISID".to_string())?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        COOKIE,
+        HeaderValue::from_str(cookie).map_err(|_| "Cookie contains invalid header characters")?,
+    );
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&auth_val).map_err(|_| "Failed to format SAPISIDHASH header")?,
+    );
+    headers.insert(ORIGIN, HeaderValue::from_static(YTM_WEB_ORIGIN));
+    headers.insert(REFERER, HeaderValue::from_static("https://music.youtube.com/"));
+    headers.insert("X-Origin", HeaderValue::from_static(YTM_WEB_ORIGIN));
+    headers.insert("X-Goog-AuthUser", HeaderValue::from_static("0"));
+    headers.insert("X-YouTube-Client-Name", HeaderValue::from_static("67"));
+    headers.insert(
+        "X-YouTube-Client-Version",
+        HeaderValue::from_static(YTM_WEB_CLIENT_VERSION),
+    );
+    headers.insert(USER_AGENT, HeaderValue::from_static(YTM_WEB_UA));
+    Ok(headers)
+}
+
+/// Normalize user-pasted cookie input from:
+/// 1. Copy as cURL (cmd on Windows with `^"` escaping) & Copy as cURL (bash)
+/// 2. Copy as PowerShell (`System.Net.Cookie("NAME", "VALUE")`)
+/// 3. Copy as fetch (`"cookie": "..."`)
+/// 4. Netscape `cookies.txt` export (`.youtube.com` / `music.youtube.com` rows)
+/// 5. Raw `Cookie:` header (`SAPISID=...; SID=...`)
+pub fn parse_cookie_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Please paste a YouTube Music cookie, cURL command, or import a cookies.txt file.".into());
+    }
+
+    // 1. Copy as PowerShell (`New-Object System.Net.Cookie("NAME", "VALUE", ...)`)
+    if trimmed.contains("System.Net.Cookie") {
+        if let Some(cookie) = extract_powershell_cookies(trimmed) {
+            return validate_normalized_cookie(&cookie);
+        }
+    }
+
+    // 2. Copy as cURL (Windows cmd `^"` or bash `'...'` / `"..."`)
+    let lower_raw = trimmed.to_ascii_lowercase();
+    if lower_raw.starts_with("curl ")
+        || lower_raw.contains(" -h ")
+        || lower_raw.contains(" -b ")
+        || lower_raw.contains("--cookie")
+    {
+        if let Some(cookie) = extract_curl_cookie(trimmed, &lower_raw) {
+            return validate_normalized_cookie(&cookie);
+        }
+    }
+
+    // 3. Copy as fetch (`"cookie": "..."`)
+    if trimmed.contains("fetch(") || lower_raw.contains("\"cookie\"") {
+        if let Some(cookie) = extract_fetch_cookie(trimmed, &lower_raw) {
+            return validate_normalized_cookie(&cookie);
+        }
+    }
+
+    // 4. Netscape cookies.txt format (tab-separated 7-column rows)
+    let mut netscape_pairs: Vec<String> = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = l.split('\t').collect();
+        if cols.len() >= 7 {
+            let domain = cols[0].trim().to_ascii_lowercase();
+            if domain.ends_with("youtube.com") || domain == ".youtube.com" {
+                let name = cols[5].trim();
+                let value = cols[6].trim();
+                if !name.is_empty() {
+                    netscape_pairs.push(format!("{name}={value}"));
+                }
+            }
+        }
+    }
+    if !netscape_pairs.is_empty() {
+        return validate_normalized_cookie(&netscape_pairs.join("; "));
+    }
+
+    // 5. Raw Cookie header (optionally prefixed with "Cookie:" or "cookie:")
+    let stripped = trimmed
+        .strip_prefix("Cookie:")
+        .or_else(|| trimmed.strip_prefix("cookie:"))
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace(['\r', '\n'], "");
+
+    validate_normalized_cookie(&stripped)
+}
+
+fn unescape_windows_cmd_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '^' {
+            if let Some(&next) = chars.peek() {
+                if next == '\r' || next == '\n' {
+                    chars.next();
+                    if next == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    continue;
+                }
+                out.push(chars.next().unwrap());
+                continue;
+            }
+        }
+        if c != '\r' && c != '\n' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn extract_curl_cookie(raw: &str, lower: &str) -> Option<String> {
+    // First check Windows Chrome/Edge "Copy as cURL (cmd)" which wraps flags with `^"...^"`
+    for needle in ["-h ^\"cookie:", "-b ^\"", "--cookie ^\""] {
+        if let Some(pos) = lower.find(needle) {
+            let start = pos + needle.len();
+            if let Some(end_rel) = raw[start..].find("^\"") {
+                let value = unescape_windows_cmd_value(raw[start..start + end_rel].trim());
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+
+    // Standard bash / zsh / POSIX cURL flags
+    for (needle, quote) in [
+        ("-h 'cookie:", '\''),
+        ("-h \"cookie:", '"'),
+        ("-b '", '\''),
+        ("-b \"", '"'),
+        ("--cookie '", '\''),
+        ("--cookie \"", '"'),
+    ] {
+        if let Some(pos) = lower.find(needle) {
+            let start = pos + needle.len();
+            if let Some(end_rel) = raw[start..].find(quote) {
+                let value = raw[start..start + end_rel]
+                    .trim()
+                    .replace(['\r', '\n'], "");
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_powershell_cookies(raw: &str) -> Option<String> {
+    let mut pairs = Vec::new();
+    let mut cursor = 0;
+    let marker = "System.Net.Cookie(";
+    while let Some(rel) = raw[cursor..].find(marker) {
+        let args_start = cursor + rel + marker.len();
+        let Some(args_end_rel) = raw[args_start..].find(')') else {
+            break;
+        };
+        let args = &raw[args_start..args_start + args_end_rel];
+        let quoted: Vec<String> = parse_quoted_tokens(args);
+        if quoted.len() >= 2 && !quoted[0].is_empty() {
+            pairs.push(format!("{}={}", quoted[0], quoted[1]));
+        }
+        cursor = args_start + args_end_rel + 1;
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+fn parse_quoted_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' {
+            let quote = c;
+            let mut val = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '`' || ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        val.push(escaped);
+                        continue;
+                    }
+                }
+                if ch == quote {
+                    break;
+                }
+                val.push(ch);
+            }
+            tokens.push(val);
+        }
+    }
+    tokens
+}
+
+fn extract_fetch_cookie(raw: &str, lower: &str) -> Option<String> {
+    let pos = lower.find("\"cookie\"")?;
+    let after_key = &raw[pos + "\"cookie\"".len()..];
+    let colon = after_key.find(':')?;
+    let after_colon = after_key[colon + 1..].trim_start();
+    let quote = after_colon.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &after_colon[1..];
+    let mut val = String::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                val.push(esc);
+                continue;
+            }
+        }
+        if ch == quote {
+            break;
+        }
+        val.push(ch);
+    }
+    let cleaned = val.trim().replace(['\r', '\n'], "");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Deduplicate and keep only essential YouTube Music auth cookies, dropping bulky tracking/UI cookies.
+pub fn compact_ytm_cookie(cookie: &str) -> String {
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    for part in cookie.split(';') {
+        let trimmed = part.trim();
+        let Some((raw_name, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let val = raw_val.trim();
+        if name.is_empty() || val.is_empty() {
+            continue;
+        }
+        if !ESSENTIAL_YTM_COOKIES.contains(&name) {
+            continue;
+        }
+        if let Some(existing) = ordered.iter_mut().find(|(k, _)| k == name) {
+            existing.1 = val.to_string();
+        } else {
+            ordered.push((name.to_string(), val.to_string()));
+        }
+    }
+    ordered
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn validate_normalized_cookie(cookie: &str) -> Result<String, String> {
+    let cleaned = cookie.trim();
+    if cleaned.chars().any(|c| c.is_control()) {
+        return Err("Cookie contains invalid control characters.".into());
+    }
+    if extract_sapisid(cleaned).is_none() {
+        return Err(
+            "Missing SAPISID / __Secure-3PAPISID cookie. Make sure you are signed in to music.youtube.com before copying cookies."
+                .into(),
+        );
+    }
+    let compacted = compact_ytm_cookie(cleaned);
+    if extract_sapisid(&compacted).is_none() {
+        return Ok(cleaned.to_string());
+    }
+    Ok(compacted)
+}
+
 pub struct AuthManager {
-    pending_code: Arc<Mutex<Option<OauthDeviceCode>>>,
+    pending_code: Arc<Mutex<Option<PendingDeviceLogin>>>,
     state: Arc<Mutex<AuthState>>,
+    ytm_cookie: Arc<Mutex<Option<String>>>,
+    cookie_store: YtmCookieStore,
     fallback_file: PathBuf,
+    webview_profile_dir: PathBuf,
     login_generation: Arc<AtomicU64>,
 }
 
 impl AuthManager {
-    pub fn new(fallback_file: PathBuf) -> Self {
+    pub fn new(fallback_file: PathBuf, webview_profile_dir: PathBuf) -> Self {
         Self {
             pending_code: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(AuthState::default())),
+            ytm_cookie: Arc::new(Mutex::new(None)),
+            cookie_store: YtmCookieStore::new(),
             fallback_file,
+            webview_profile_dir,
             login_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -233,8 +760,33 @@ impl AuthManager {
         self.state.lock().await.clone()
     }
 
-    /// Check if an existing Google OAuth session is valid on startup and resolve real profile metadata.
+    pub async fn get_ytm_cookie(&self) -> Option<String> {
+        self.ytm_cookie.lock().await.clone()
+    }
+
+    pub fn next_login_generation(&self) -> u64 {
+        self.login_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_login_generation_current(&self, generation: u64) -> bool {
+        self.login_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// Check if an existing YouTube Music web session cookie (or legacy OAuth token) is valid on startup.
     pub async fn check_existing_session(&self, http: &Client, rp: &RustyPipe) -> AuthState {
+        if let Some(cookie) = self.cookie_store.load() {
+            if let Some(profile) = fetch_web_remix_profile(http, &cookie).await {
+                *self.ytm_cookie.lock().await = Some(cookie.clone());
+                let _ = rp.user_auth_set_cookie(&cookie).await;
+                *self.state.lock().await = profile.clone();
+                return profile;
+            }
+            tracing::warn!("Cached YouTube Music web cookie expired or invalid; clearing");
+            self.cookie_store.clear();
+            let _ = rp.user_auth_remove_cookie().await;
+        }
+
+        // Legacy fallback: check existing RustyPipe OAuth token
         let logged_in = rp.user_auth_check_login().await.is_ok();
         let next = if logged_in {
             build_authenticated_state(http, rp).await
@@ -243,6 +795,43 @@ impl AuthManager {
         };
         *self.state.lock().await = next.clone();
         next
+    }
+
+    /// Validate a YouTube Music session cookie live against `music.youtube.com/youtubei/v1/account/account_menu`,
+    /// persist it exclusively in Windows Credential Manager, and update active auth state.
+    pub async fn complete_cookie_login(
+        &self,
+        http: &Client,
+        rp: &RustyPipe,
+        raw_input: &str,
+        expected_generation: Option<u64>,
+    ) -> Result<AuthState, String> {
+        let cookie = parse_cookie_input(raw_input)?;
+        let profile = fetch_web_remix_profile(http, &cookie)
+            .await
+            .ok_or_else(|| {
+                "Could not verify YouTube Music session. Make sure you are signed in on music.youtube.com and try again."
+                    .to_string()
+            })?;
+
+        if let Some(generation) = expected_generation {
+            if !self.is_login_generation_current(generation) {
+                return Err("Sign-in was cancelled".into());
+            }
+        }
+
+        self.cookie_store
+            .save(&cookie)
+            .map_err(|e| format!("Failed to store session securely in Windows Credential Manager: {e}"))?;
+
+        // Best-effort sync to RustyPipe cookie store so music_* helpers also work when available
+        if let Err(e) = rp.user_auth_set_cookie(&cookie).await {
+            tracing::warn!("RustyPipe cookie sync skipped (direct WEB_REMIX remains active): {e}");
+        }
+
+        *self.ytm_cookie.lock().await = Some(cookie);
+        *self.state.lock().await = profile.clone();
+        Ok(profile)
     }
 
     /// Step 1: Request a Google OAuth Device Code and return the pre-filled URL
@@ -263,17 +852,23 @@ impl AuthManager {
             format!("{}?user_code={}", code.verification_url, code.user_code)
         };
 
+        let poll_interval_secs = compute_next_poll_interval_secs(code.interval as u64, false);
         let prompt = DeviceLoginPrompt {
             user_code: code.user_code.clone(),
             verification_url: prefilled_url,
             expires_in_secs: code.expires_in,
+            poll_interval_secs: poll_interval_secs as u32,
         };
 
         let mut pending = self.pending_code.lock().await;
         if self.login_generation.load(Ordering::SeqCst) != generation {
             return Err("Browser login was cancelled".into());
         }
-        *pending = Some(code);
+        *pending = Some(PendingDeviceLogin {
+            code,
+            poll_interval_secs,
+            next_poll_at: Instant::now() + Duration::from_secs(poll_interval_secs),
+        });
         Ok(prompt)
     }
 
@@ -284,12 +879,18 @@ impl AuthManager {
         rp: &RustyPipe,
     ) -> Result<Option<AuthState>, String> {
         let generation = self.login_generation.load(Ordering::SeqCst);
-        let code_opt = self.pending_code.lock().await.take();
-        let Some(code) = code_opt else {
-            return Ok(None);
+        let mut pending_login = {
+            let mut guard = self.pending_code.lock().await;
+            let Some(existing) = guard.as_ref() else {
+                return Ok(None);
+            };
+            if Instant::now() < existing.next_poll_at {
+                return Ok(None);
+            }
+            guard.take().expect("checked Some above")
         };
 
-        match rp.user_auth_login(&code).await {
+        match rp.user_auth_login(&pending_login.code).await {
             Ok(true) => {
                 if self.login_generation.load(Ordering::SeqCst) != generation {
                     let _ = rp.user_auth_logout().await;
@@ -304,9 +905,11 @@ impl AuthManager {
                 Ok(Some(state))
             }
             Ok(false) => {
+                pending_login.next_poll_at =
+                    Instant::now() + Duration::from_secs(pending_login.poll_interval_secs);
                 let mut pending = self.pending_code.lock().await;
                 if self.login_generation.load(Ordering::SeqCst) == generation {
-                    *pending = Some(code);
+                    *pending = Some(pending_login);
                 }
                 Ok(None)
             }
@@ -314,7 +917,23 @@ impl AuthManager {
                 if self.login_generation.load(Ordering::SeqCst) != generation {
                     return Ok(None);
                 }
-                Err(format!("Browser login failed or expired: {e}"))
+                let err_msg = e.to_string();
+                if is_oauth_slow_down_error(&err_msg) {
+                    pending_login.poll_interval_secs =
+                        compute_next_poll_interval_secs(pending_login.poll_interval_secs, true);
+                    pending_login.next_poll_at =
+                        Instant::now() + Duration::from_secs(pending_login.poll_interval_secs);
+                    tracing::warn!(
+                        "Google OAuth device polling returned slow_down; backing off to {}s",
+                        pending_login.poll_interval_secs
+                    );
+                    let mut pending = self.pending_code.lock().await;
+                    if self.login_generation.load(Ordering::SeqCst) == generation {
+                        *pending = Some(pending_login);
+                    }
+                    return Ok(None);
+                }
+                Err(format!("Browser login failed or expired: {err_msg}"))
             }
         }
     }
@@ -331,15 +950,51 @@ impl AuthManager {
             self.login_generation.fetch_add(1, Ordering::SeqCst);
             *pending = None;
         }
+        *self.ytm_cookie.lock().await = None;
+        self.cookie_store.clear();
+        let _ = rp.user_auth_remove_cookie().await;
         let _ = rp.user_auth_logout().await;
-        if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_CACHE_USER) {
-            let _ = entry.delete_credential();
-        }
+        ChunkedSecretStore::os(KEYRING_CACHE_USER).delete();
         let _ = std::fs::remove_file(&self.fallback_file);
+        if self.webview_profile_dir.exists() {
+            let _ = std::fs::remove_dir_all(&self.webview_profile_dir);
+        }
         let cleared = AuthState::default();
         *self.state.lock().await = cleared.clone();
         cleared
     }
+}
+
+/// Resolve the user's real Google / YouTube Music profile directly via `music.youtube.com/youtubei/v1/account/account_menu`
+/// using `WEB_REMIX` + `SAPISIDHASH` cookie authentication.
+pub async fn fetch_web_remix_profile(http: &Client, cookie: &str) -> Option<AuthState> {
+    let headers = build_web_remix_auth_headers(cookie).ok()?;
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": YTM_WEB_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+
+    let resp = http
+        .post("https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false")
+        .headers(headers)
+        .json(&body)
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        tracing::warn!("WEB_REMIX account_menu returned HTTP {}", resp.status());
+        return None;
+    }
+
+    let val: Value = resp.json().await.ok()?;
+    parse_account_menu_profile(&val)
 }
 
 async fn build_authenticated_state(http: &Client, rp: &RustyPipe) -> AuthState {
@@ -891,7 +1546,7 @@ mod tests {
     async fn cancel_pending_login_advances_generation_and_clears_code() {
         let temp = TempCacheFile::unique("cancel-gen");
         let (store, _slot) = MockSecretStore::new();
-        let mgr = AuthManager::new(temp.path());
+        let mgr = AuthManager::new(temp.path(), std::env::temp_dir().join("bragi-test-webview"));
 
         let initial_generation = mgr.login_generation.load(Ordering::SeqCst);
         mgr.cancel_pending_login().await;
@@ -914,5 +1569,220 @@ mod tests {
             .await
             .expect("poll_login_once without pending code should not error");
         assert!(poll_res.is_none());
+    }
+
+    #[test]
+    fn detects_oauth_slow_down_error_and_backs_off_interval() {
+        assert!(is_oauth_slow_down_error(
+            "auth error: unhandled OAuth error: slow_down: Forbidden"
+        ));
+        assert!(is_oauth_slow_down_error("SLOW_DOWN"));
+        assert!(!is_oauth_slow_down_error("expired_token"));
+        assert!(!is_oauth_slow_down_error("access_denied"));
+
+        // Enforces minimum 5s interval
+        assert_eq!(compute_next_poll_interval_secs(0, false), 5);
+        assert_eq!(compute_next_poll_interval_secs(3, false), 5);
+        assert_eq!(compute_next_poll_interval_secs(7, false), 7);
+
+        // RFC 8628 §3.5: add 5s on slow_down, capped at 30s
+        assert_eq!(compute_next_poll_interval_secs(5, true), 10);
+        assert_eq!(compute_next_poll_interval_secs(10, true), 15);
+        assert_eq!(compute_next_poll_interval_secs(28, true), 30);
+        assert_eq!(compute_next_poll_interval_secs(30, true), 30);
+    }
+
+    #[test]
+    fn parses_raw_cookie_curl_and_netscape_cookies_txt() {
+        // Raw Cookie header
+        let raw = "Cookie: SID=abc; SAPISID=sapi_123/xyz; HSID=def";
+        let parsed = parse_cookie_input(raw).expect("raw cookie");
+        assert_eq!(extract_sapisid(&parsed).as_deref(), Some("sapi_123/xyz"));
+
+        // Pasted Copy as cURL
+        let curl = "curl 'https://music.youtube.com/youtubei/v1/browse' -H 'cookie: SID=1; __Secure-3PAPISID=sec_sapi_999' -H 'origin: https://music.youtube.com'";
+        let parsed_curl = parse_cookie_input(curl).expect("curl cookie");
+        assert_eq!(
+            extract_sapisid(&parsed_curl).as_deref(),
+            Some("sec_sapi_999")
+        );
+
+        // Netscape cookies.txt
+        let netscape = "\
+# Netscape HTTP Cookie File
+.example.com\tTRUE\t/\tTRUE\t1999999999\tOTHER\tignore
+.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tnetscape_sapi_42
+music.youtube.com\tFALSE\t/\tTRUE\t1999999999\tSID\tnetscape_sid
+";
+        let parsed_ns = parse_cookie_input(netscape).expect("netscape cookies.txt");
+        assert!(parsed_ns.contains("SAPISID=netscape_sapi_42"));
+        assert!(parsed_ns.contains("SID=netscape_sid"));
+        assert!(!parsed_ns.contains("OTHER=ignore"));
+
+        // Rejects missing SAPISID
+        assert!(parse_cookie_input("VISITOR_INFO1_LIVE=only_visitor").is_err());
+        assert!(parse_cookie_input("   ").is_err());
+    }
+
+    #[test]
+    fn parses_windows_curl_cmd_powershell_and_fetch_cookies() {
+        // Windows Chrome/Edge "Copy as cURL (cmd)" with caret escaping and line continuations
+        let curl_cmd = "curl ^\"https://music.youtube.com/youtubei/v1/browse^\" ^\r\n  -H ^\"cookie: SID=win_sid; SAPISID=win^_sapi/123^&x^\" ^\r\n  -H ^\"origin: https://music.youtube.com^\"";
+        let parsed_cmd = parse_cookie_input(curl_cmd).expect("curl cmd");
+        assert_eq!(extract_sapisid(&parsed_cmd).as_deref(), Some("win_sapi/123&x"));
+        assert!(parsed_cmd.contains("SID=win_sid"));
+
+        // Windows Chrome/Edge "Copy as PowerShell"
+        let ps = r#"
+$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+$session.Cookies.Add((New-Object System.Net.Cookie("SID", "ps_sid_val", "/", ".youtube.com")))
+$session.Cookies.Add((New-Object System.Net.Cookie("SAPISID", "ps_sapi_777/abc", "/", ".youtube.com")))
+Invoke-WebRequest -UseBasicParsing -Uri "https://music.youtube.com/youtubei/v1/browse" -WebSession $session
+"#;
+        let parsed_ps = parse_cookie_input(ps).expect("powershell");
+        assert_eq!(extract_sapisid(&parsed_ps).as_deref(), Some("ps_sapi_777/abc"));
+        assert!(parsed_ps.contains("SID=ps_sid_val"));
+
+        // Browser "Copy as fetch"
+        let fetch_js = r#"
+fetch("https://music.youtube.com/youtubei/v1/browse", {
+  "headers": {
+    "accept": "*/*",
+    "cookie": "SID=fetch_sid; __Secure-3PAPISID=fetch_sapi_888"
+  },
+  "method": "POST"
+});
+"#;
+        let parsed_fetch = parse_cookie_input(fetch_js).expect("fetch");
+        assert_eq!(extract_sapisid(&parsed_fetch).as_deref(), Some("fetch_sapi_888"));
+        assert!(parsed_fetch.contains("SID=fetch_sid"));
+    }
+
+    #[test]
+    fn computes_rfc_sapisidhash_header() {
+        let cookie = "SID=foo; SAPISID=test_sapisid_value";
+        let header =
+            build_sapisidhash_header(cookie, "https://music.youtube.com", 1_700_000_000)
+                .expect("sapisidhash");
+        assert!(header.starts_with("SAPISIDHASH 1700000000_"));
+        let hex_part = header.split('_').nth(1).unwrap();
+        assert_eq!(hex_part.len(), 40);
+        assert!(hex_part.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn ytm_cookie_store_uses_secret_store_only() {
+        let (mock, slot) = MockSecretStore::new();
+        let store = YtmCookieStore::with_secret_store(Box::new(mock));
+        assert!(store.load().is_none());
+
+        store
+            .save("SAPISID=mock_secret; SID=mock_sid")
+            .expect("save cookie");
+        assert_eq!(
+            store.load().as_deref(),
+            Some("SAPISID=mock_secret; SID=mock_sid")
+        );
+        assert_eq!(
+            slot.lock().unwrap().as_deref(),
+            Some("SAPISID=mock_secret; SID=mock_sid")
+        );
+
+        store.clear();
+        assert!(store.load().is_none());
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    struct MockKeyedStore {
+        map: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    }
+
+    impl MockKeyedStore {
+        fn new() -> (
+            Self,
+            Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+        ) {
+            let map = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            (Self { map: map.clone() }, map)
+        }
+    }
+
+    impl KeyedSecretBackend for MockKeyedStore {
+        fn get_key(&self, key: &str) -> Option<String> {
+            self.map.lock().unwrap().get(key).cloned()
+        }
+
+        fn set_key(&self, key: &str, value: &str) -> Result<(), String> {
+            // Enforce Windows Credential Manager's 2560-byte UTF-16 ceiling inside the test!
+            let utf16_bytes = value.encode_utf16().count() * 2;
+            if utf16_bytes > 2560 {
+                return Err(format!(
+                    "Attribute 'password encoded as UTF-16' is longer than platform limit of 2560 bytes ({utf16_bytes})"
+                ));
+            }
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn delete_key(&self, key: &str) {
+            self.map.lock().unwrap().remove(key);
+        }
+    }
+
+    #[test]
+    fn chunked_secret_store_handles_6kb_cookie_within_windows_limit() {
+        let (backend, map) = MockKeyedStore::new();
+        let store = ChunkedSecretStore {
+            base_key: "ytm-web-cookie",
+            backend,
+        };
+
+        let large_cookie = format!("SAPISID=abc/123; SID={}", "X".repeat(6000));
+        assert!(large_cookie.len() > 6000);
+
+        store
+            .set(&large_cookie)
+            .expect("6KB secret should store cleanly across chunks");
+
+        {
+            let entries = map.lock().unwrap();
+            assert!(entries.len() >= 7);
+            for (k, v) in entries.iter() {
+                assert!(
+                    v.encode_utf16().count() <= MAX_CHUNK_UTF16_UNITS,
+                    "entry {k} exceeded max chunk size"
+                );
+            }
+        }
+
+        assert_eq!(store.get().as_deref(), Some(large_cookie.as_str()));
+
+        // Overwrite with small secret -> cleans up old chunk entries
+        store.set("SAPISID=small; SID=1").expect("shrink overwrite");
+        assert_eq!(store.get().as_deref(), Some("SAPISID=small; SID=1"));
+        assert_eq!(map.lock().unwrap().len(), 1);
+
+        // Delete removes everything
+        store.set(&large_cookie).expect("re-store large");
+        store.delete();
+        assert!(store.get().is_none());
+        assert!(map.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn compacts_and_deduplicates_ytm_auth_cookies() {
+        let bloated = "PREF=tz=Asia.Jakarta; YSC=bloat123; VISITOR_PRIVACY_METADATA=huge_junk; SID=old_sid; SAPISID=keep_sapi; SID=new_sid; __Secure-3PSID=keep_3psid; EXTRA_TRACKER=999";
+        let compact = compact_ytm_cookie(bloated);
+        assert!(!compact.contains("PREF="));
+        assert!(!compact.contains("YSC="));
+        assert!(!compact.contains("VISITOR_PRIVACY_METADATA="));
+        assert!(!compact.contains("EXTRA_TRACKER="));
+        assert!(!compact.contains("SID=old_sid"));
+        assert!(compact.contains("SID=new_sid"));
+        assert!(compact.contains("SAPISID=keep_sapi"));
+        assert!(compact.contains("__Secure-3PSID=keep_3psid"));
     }
 }

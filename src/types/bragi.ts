@@ -208,6 +208,7 @@ export interface DeviceLoginPrompt {
   user_code: string;
   verification_url: string;
   expires_in_secs: number;
+  poll_interval_secs: number;
 }
 
 export interface PrivacyStats {

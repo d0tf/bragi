@@ -1,16 +1,17 @@
-use reqwest::header::RANGE;
+use reqwest::header::{RANGE, USER_AGENT};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use symphonia::core::io::MediaSource;
 
 const CHUNK_SIZE: u64 = 512 * 1024; // 512 KB range chunks for fast startup & instant seeking
-const MAX_CACHED_CHUNKS: usize = 48; // ~24 MB max per active track
+const MAX_CACHED_CHUNKS: usize = 16; // ~8 MB max per active track for lean memory footprint
 
 /// Seekable HTTP Range-buffered MediaSource for Symphonia.
 /// Streams audio chunks on demand using a Tokio runtime handle so playback starts
 /// in <500ms and seeking jumps straight to the target byte range.
 pub struct HttpRangeMediaSource {
     url: String,
+    user_agent: Option<String>,
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
     total_len: u64,
@@ -23,6 +24,7 @@ impl HttpRangeMediaSource {
     pub fn open(
         url: String,
         content_length_hint: u64,
+        user_agent: Option<String>,
         http: reqwest::Client,
         runtime: tokio::runtime::Handle,
     ) -> io::Result<Self> {
@@ -36,7 +38,7 @@ impl HttpRangeMediaSource {
         };
 
         let (first_bytes, discovered_len) =
-            fetch_range(&http, &runtime, &url, 0, first_end)?;
+            fetch_range(&http, &runtime, &url, user_agent.as_deref(), 0, first_end)?;
 
         if let Some(len) = discovered_len {
             total_len = len;
@@ -49,6 +51,7 @@ impl HttpRangeMediaSource {
 
         Ok(Self {
             url,
+            user_agent,
             http,
             runtime,
             total_len,
@@ -65,7 +68,14 @@ impl HttpRangeMediaSource {
                 return Ok(&[]);
             }
             let end = (start + CHUNK_SIZE - 1).min(self.total_len.saturating_sub(1));
-            let (bytes, _) = fetch_range(&self.http, &self.runtime, &self.url, start, end)?;
+            let (bytes, _) = fetch_range(
+                &self.http,
+                &self.runtime,
+                &self.url,
+                self.user_agent.as_deref(),
+                start,
+                end,
+            )?;
 
             if self.chunk_order.len() >= MAX_CACHED_CHUNKS {
                 // Keep chunk 0 (container headers / moov atom) and evict oldest non-zero chunk
@@ -86,18 +96,24 @@ fn fetch_range(
     http: &reqwest::Client,
     runtime: &tokio::runtime::Handle,
     url: &str,
+    user_agent: Option<&str>,
     start: u64,
     end: u64,
 ) -> io::Result<(Vec<u8>, Option<u64>)> {
     let range_header = format!("bytes={start}-{end}");
     let url = url.to_string();
+    let ua = user_agent.map(str::to_string);
     let client = http.clone();
 
     runtime.block_on(async move {
-        let resp = client
+        let mut req = client
             .get(&url)
             .header(RANGE, range_header)
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(12));
+        if let Some(ua_val) = ua {
+            req = req.header(USER_AGENT, ua_val);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("HTTP range error: {e}")))?;
@@ -318,9 +334,14 @@ mod tests {
         let addr = spawn_range_server(&rt, Arc::clone(&expected));
         let url = format!("http://{addr}/audio.webm");
 
-        let mut source =
-            HttpRangeMediaSource::open(url, 0, loopback_client(), rt.handle().clone())
-                .expect("open range source");
+        let mut source = HttpRangeMediaSource::open(
+            url,
+            0,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        )
+        .expect("open range source");
 
         assert!(source.is_seekable());
         assert_eq!(source.byte_len(), Some(total as u64));
@@ -367,9 +388,14 @@ mod tests {
         let addr = spawn_range_server(&rt, expected);
         let url = format!("http://{addr}/audio.webm");
 
-        let mut source =
-            HttpRangeMediaSource::open(url, 4096, loopback_client(), rt.handle().clone())
-                .expect("open range source");
+        let mut source = HttpRangeMediaSource::open(
+            url,
+            4096,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        )
+        .expect("open range source");
 
         let err = source.seek(SeekFrom::Current(-1)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -381,7 +407,61 @@ mod tests {
         let addr = spawn_status_server(&rt, "403 Forbidden");
         let url = format!("http://{addr}/forbidden.webm");
 
-        let res = HttpRangeMediaSource::open(url, 0, loopback_client(), rt.handle().clone());
+        let res = HttpRangeMediaSource::open(
+            url,
+            0,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn forwards_custom_user_agent_on_range_requests() {
+        let rt = test_runtime();
+        let seen_ua = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_ua_srv = Arc::clone(&seen_ua);
+
+        let addr = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    for line in req.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("user-agent") {
+                                *seen_ua_srv.lock().unwrap() = v.trim().to_string();
+                            }
+                        }
+                    }
+                    let body = b"OggS1234";
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-7/8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            addr
+        });
+
+        let custom_ua = "BragiVisionTestUA/1.02";
+        let url = format!("http://{addr}/audio.webm");
+        let _source = HttpRangeMediaSource::open(
+            url,
+            8,
+            Some(custom_ua.to_string()),
+            loopback_client(),
+            rt.handle().clone(),
+        )
+        .expect("open with custom UA");
+
+        assert_eq!(seen_ua.lock().unwrap().as_str(), custom_ua);
     }
 }

@@ -6,7 +6,7 @@
 
 ### Explicit Non-Goals (V1)
 - No music video playback (audio-only architecture).
-- No embedded WebView Google sign-in or cookie scraping.
+- No full `music.youtube.com` Electron/Playwright web wrapper (native UI + direct `WEB_REMIX` API only).
 - No third-party lyrics scrapers beyond **LRClib** and **YouTube Music**.
 - No user-editable Discord Application ID or arbitrary presence spoofing.
 
@@ -17,10 +17,10 @@
 ```mermaid
 flowchart LR
     UI["React 19 + Zustand UI\n(Tauri WebView + Strict CSP)"] -->|Typed Tauri IPC| CMD["commands.rs\n(Validation + Generation Guards)"]
-    CMD --> YTM["ytm/mod.rs\n4-Tier Audio Resolver\n(ANDROID_VR → IOS → RustyPipe → yt-dlp)"]
-    CMD --> AUTH["auth/mod.rs\nGoogle Device OAuth\n+ Windows Credential Manager"]
+    CMD --> YTM["ytm/mod.rs\nDirect WEB_REMIX API &\nVISIONOS-First Audio Resolver"]
+    CMD --> AUTH["auth/mod.rs\nEphemeral WebView2 Sign-In + Cookie Fallback\n(Windows Credential Manager)"]
     CMD --> PLUG["7 Curated Plugins\n(Lyrics, SponsorBlock, Discord,\nPrecise Vol, Quality, EQ, DNT)"]
-    YTM --> RANGE["HttpRangeMediaSource\n(512 KB Chunk Cache, 12s Timeout)"]
+    YTM --> RANGE["HttpRangeMediaSource\n(Matching UA + 512 KB Cache)"]
     RANGE --> ENG["AudioEngine Thread\nSymphonia 0.6 + Opus →\n64-bit 10-Band Biquad EQ + Limiter →\nCPAL WASAPI"]
     ENG -->|12 Hz Ticks & Events| UI
     CMD --> WIN["platform/windows.rs\nWindows SMTC + System Tray"]
@@ -32,20 +32,22 @@ flowchart LR
 
 ### 3.1 Pure-Rust Audio & DSP Pipeline
 - **Stream Resolution** (`src-tauri/src/ytm/mod.rs`):
-  1. Direct InnerTube `ANDROID_VR` (`1.60.19`) — unencrypted Opus (`251/250/249` @ 48 kHz) and AAC-LC (`140/141` @ 44.1 kHz).
-  2. Direct InnerTube `IOS` (`20.10.4`) — direct audio fallback.
-  3. `rustypipe` unauthenticated (`Desktop`/`Ios`/`Tv`) → authenticated fallback for private/age-gated tracks.
-  4. Optional `yt-dlp` fallback (path-validated).
-- **Buffered Streaming** (`src-tauri/src/audio/stream_source.rs`): Seekable `MediaSource` fetching 512 KB HTTP Range chunks (`MAX_CACHED_CHUNKS = 48`, preserving chunk 0 container headers on eviction, 12s per-chunk timeout).
+  1. Direct InnerTube `VISIONOS` (`1.02` + cached `visitorData`) — full-range unencrypted Opus (`251` @ 48 kHz) and AAC-LC (`140` @ 44.1 kHz).
+  2. Direct InnerTube `VISIONOS` (`0.1`) fallback.
+  3. Direct InnerTube `ANDROID_VR` (`1.65.10`) & `IOS` (`20.10.4`) fallbacks.
+  4. `rustypipe` unauthenticated → authenticated fallback.
+  5. Optional `yt-dlp` fallback (path-validated).
+  Every direct tier runs a **4 KB tail-range pre-flight probe** to bypass GVS PO-token 403 cutoffs automatically, and passes each client's matching `User-Agent` to `HttpRangeMediaSource`.
+- **Buffered Streaming** (`src-tauri/src/audio/stream_source.rs`): Seekable `MediaSource` fetching 512 KB HTTP Range chunks (`MAX_CACHED_CHUNKS = 48`, preserving chunk 0 container headers on eviction, 12s per-chunk timeout, matching client `User-Agent`).
 - **Playback & Resampling** (`src-tauri/src/audio/engine.rs`): Decodes via `symphonia 0.6` + `symphonia-opus`, normalizes channels & resamples to WASAPI output sample rate, keeps `ActiveDecoder` parked at EOF for zero-latency Repeat-One & replay, and aborts cleanly after bounded consecutive I/O (3) or decode (16) errors.
 - **DSP Chain** (`src-tauri/src/audio/dsp/`): 64-bit Direct Form II Transposed 10-band cascaded Biquad IIR EQ (`32 Hz–16 kHz`) with ~15 ms coefficient smoothing, Preamp, Auto-Headroom, Soft-Knee Anti-Clipping Limiter, and bit-identical A/B Bypass.
 
 ### 3.2 Authentication & Credential Security
-- **Default-Browser OAuth** (`src-tauri/src/auth/mod.rs`): Initiates Google Device Flow (`https://www.google.com/device?user_code=...`) in the user's system browser via `tauri-plugin-opener`. Guest Mode works without signing in.
-- **Credential Storage**: `SecureCacheStorage` extracts `"oauth_token"` and `"auth_cookie"` exclusively into **Windows Credential Manager** (`keyring`), writing only non-sensitive RustyPipe cache metadata to `%APPDATA%\com.bragi.desktop\rustypipe-cache.json`.
-- **Profile & Library Sync**:
-  - Real name/handle/avatar resolved via `TVHTML5` `account/accounts_list` (`isSelected: true`) → recursive `account/account_menu` → Data API v3 `channels?mine=true`.
-  - Liked Songs, Saved Playlists (including private), and History synced via dual-path `TVHTML5` + YouTube Data API v3; Home **`Listen Again`** stays music-only (Bragi playback history), while full YouTube watch history lives in **Library → History**.
+- **Ephemeral YouTube Music Sign-In + Paste Cookie Fallback** (`src-tauri/src/auth/mod.rs`, `src-tauri/src/commands.rs`): Opens an isolated Tauri WebView2 popup (`ytm-login`, dedicated `data_directory`, zero IPC capabilities) that captures `music.youtube.com` session cookies upon login and is **immediately destroyed**. Includes a built-in fallback accepting raw `Cookie` headers, `Copy as cURL`, or Netscape `cookies.txt` from Chrome/Edge/Firefox. Guest Mode works without signing in.
+- **Credential Storage**: `YtmCookieStore` and `SecureCacheStorage` store session cookies (`ytm-web-cookie`, `oauth_token`, `auth_cookie`) exclusively in **Windows Credential Manager** (`keyring`), writing only non-sensitive RustyPipe cache metadata to `%APPDATA%\com.bragi.desktop\rustypipe-cache.json`.
+- **Direct `WEB_REMIX` Profile, Home & Library Sync**:
+  - Real display name, `@handle`, and avatar resolved via `music.youtube.com/youtubei/v1/account/account_menu` (`SAPISIDHASH`).
+  - Personalized Home (`FEmusic_home`), paginated Liked Songs (`VLLM`, 100% music only), Saved Playlists (`FEmusic_liked_playlists`), Private Playlists (`VL...`), and YouTube Music History (`FEmusic_history`) fetched directly via authenticated `music.youtube.com/youtubei/v1/browse`.
 
 ---
 

@@ -199,6 +199,9 @@ describe('useAppStore', () => {
       lyricsOpen: false,
       queueOpen: false,
       authModalOpen: false,
+      sidebarCollapsed: false,
+      uiZoom: 1,
+      zoomHudValue: null,
       config: null,
       builtinPresets: [],
       auth: DEFAULT_AUTH,
@@ -516,5 +519,27 @@ describe('useAppStore', () => {
     expect(mockBragiApi.togglePlayPause).not.toHaveBeenCalled();
     expect(useAppStore.getState().player.current_track).toEqual(TRACK_B);
     expect(useAppStore.getState().player.queue_index).toBe(1);
+  });
+
+  it('toggles sidebar visibility and clamps UI zoom levels cleanly', () => {
+    expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+    useAppStore.getState().toggleSidebar();
+    expect(useAppStore.getState().sidebarCollapsed).toBe(true);
+    useAppStore.getState().toggleSidebar();
+    expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+
+    useAppStore.getState().stepUiZoom(0.1);
+    expect(useAppStore.getState().uiZoom).toBe(1.1);
+    expect(useAppStore.getState().zoomHudValue).toBe(110);
+
+    useAppStore.getState().setUiZoom(2.5);
+    expect(useAppStore.getState().uiZoom).toBe(1.5);
+
+    useAppStore.getState().setUiZoom(0.2);
+    expect(useAppStore.getState().uiZoom).toBe(0.8);
+
+    useAppStore.getState().resetUiZoom();
+    expect(useAppStore.getState().uiZoom).toBe(1);
+    expect(useAppStore.getState().zoomHudValue).toBe(100);
   });
 });
