@@ -2758,7 +2758,7 @@ pub fn parse_innertube_player_video_streams(
         })
         .unwrap_or(0.0);
 
-    let mut scored: Vec<(u32, ResolvedVideoStream)> = Vec::new();
+    let mut scored: Vec<((u32, u64), ResolvedVideoStream)> = Vec::new();
     for f in formats {
         let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) else {
             continue;
@@ -2773,6 +2773,11 @@ pub fn parse_innertube_player_video_streams(
         if height == 0 || height > 1080 {
             continue;
         }
+        let fps = f.get("fps").and_then(|v| v.as_u64()).unwrap_or(30) as u32;
+        let bitrate = f
+            .get("bitrate")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(u64::MAX);
         let content_length = f
             .get("contentLength")
             .and_then(|v| {
@@ -2792,16 +2797,19 @@ pub fn parse_innertube_player_video_streams(
             .filter(|&s| s > 1.0)
             .unwrap_or(video_len_secs);
 
-        // Prefer 720p, then 480p, then 360p, then 1080p for crisp low-CPU ambient decoding
-        let rank = match height {
-            680..=760 => 0,
-            450..=679 => 1,
-            340..=449 => 2,
-            761..=1080 => 3,
-            _ => 4,
+        // Prefer low-latency <=30fps 720p/480p streams for smooth blurred ambient decoding;
+        // deprioritize 60fps high-bitrate streams and break ties by lowest bitrate.
+        let rank = match (height, fps <= 30) {
+            (680..=760, true) => 0,
+            (450..=679, true) => 1,
+            (340..=449, _) => 2,
+            (680..=760, false) => 3,
+            (450..=679, false) => 4,
+            (761..=1080, _) => 5,
+            _ => 6,
         };
         scored.push((
-            rank,
+            (rank, bitrate),
             ResolvedVideoStream {
                 url: url.to_string(),
                 content_length,
@@ -2813,7 +2821,7 @@ pub fn parse_innertube_player_video_streams(
         ));
     }
 
-    scored.sort_by_key(|(rank, _)| *rank);
+    scored.sort_by_key(|(key, _)| *key);
     scored.into_iter().map(|(_, s)| s).collect()
 }
 
@@ -4019,9 +4027,19 @@ mod tests {
                         "contentLength": "18000000"
                     },
                     {
+                        "url": "https://rr1.googlevideo.com/avc720_60",
+                        "mimeType": "video/mp4; codecs=\"avc1.640020\"",
+                        "height": 720,
+                        "fps": 60,
+                        "bitrate": 3200000,
+                        "contentLength": "14000000"
+                    },
+                    {
                         "url": "https://rr1.googlevideo.com/avc720",
                         "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
                         "height": 720,
+                        "fps": 30,
+                        "bitrate": 1100000,
                         "contentLength": "8500000",
                         "approxDurationMs": "214500"
                     },
@@ -4029,16 +4047,19 @@ mod tests {
                         "url": "https://rr1.googlevideo.com/avc480",
                         "mimeType": "video/mp4; codecs=\"avc1.4d401e\"",
                         "height": 480,
+                        "fps": 30,
+                        "bitrate": 620000,
                         "contentLength": "4200000"
                     }
                 ]
             }
         });
         let streams = parse_innertube_player_video_streams(&sample, Some(VISIONOS_UA), true);
-        assert_eq!(streams.len(), 3);
+        assert_eq!(streams.len(), 4);
         assert_eq!(streams[0].url, "https://rr1.googlevideo.com/avc720");
         assert_eq!(streams[1].url, "https://rr1.googlevideo.com/avc480");
-        assert_eq!(streams[2].url, "https://rr1.googlevideo.com/avc1080");
+        assert_eq!(streams[2].url, "https://rr1.googlevideo.com/avc720_60");
+        assert_eq!(streams[3].url, "https://rr1.googlevideo.com/avc1080");
         assert!(streams[0].is_music_video);
         assert!((streams[0].duration_secs - 214.5).abs() < 0.01);
     }
