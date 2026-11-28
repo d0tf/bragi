@@ -98,7 +98,7 @@ impl LyricsService {
             };
 
             if let Some(mut res) = fetched {
-                romanize::romanize_lyrics_result(http, &mut res, dnt_cfg, dnt_guard).await;
+                romanize::romanize_lyrics_result(&mut res);
                 self.cache.lock().insert(cache_key, Some(res.clone()));
                 return Some(res);
             }

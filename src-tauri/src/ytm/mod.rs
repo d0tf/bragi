@@ -2841,8 +2841,165 @@ async fn verify_video_tail_playable(http: &Client, stream: &ResolvedVideoStream)
     }
 }
 
-/// Resolve a muted ambient music-video stream (preferring the song's Official Music Video when found,
-/// falling back to the track's own video ID) using our verified InnerTube player cascade.
+/// Extract the official paired Music Video `counterpart` ID from a `WEB_REMIX /next` response
+/// (`playlistPanelVideoWrapperRenderer.counterpart[0].counterpartRenderer.playlistPanelVideoRenderer.videoId`)
+/// and report whether `video_id` itself is already a real video (`OMV`/`UGC`) vs a static `ATV` art track.
+pub fn extract_next_counterpart_video_id(val: &Value, video_id: &str) -> (Option<String>, bool) {
+    fn walk(
+        v: &Value,
+        target_id: &str,
+        found_counterpart: &mut Option<String>,
+        self_is_video: &mut bool,
+    ) {
+        match v {
+            Value::Object(map) => {
+                if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
+                    let primary = wrapper
+                        .pointer("/primaryRenderer/playlistPanelVideoRenderer");
+                    let primary_id = primary
+                        .and_then(|p| p.get("videoId"))
+                        .and_then(|s| s.as_str());
+                    if primary_id == Some(target_id) {
+                        let mtype = primary
+                            .and_then(|p| {
+                                p.pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                            })
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("");
+                        if mtype.contains("OMV") || mtype.contains("UGC") {
+                            *self_is_video = true;
+                        }
+                        if let Some(cp_id) = wrapper
+                            .pointer("/counterpart/0/counterpartRenderer/playlistPanelVideoRenderer/videoId")
+                            .and_then(|s| s.as_str())
+                            .filter(|id| *id != target_id && is_valid_youtube_id(id))
+                        {
+                            *found_counterpart = Some(cp_id.to_string());
+                        }
+                        return;
+                    }
+                }
+                if let Some(item) = map.get("playlistPanelVideoRenderer") {
+                    if item.get("videoId").and_then(|s| s.as_str()) == Some(target_id) {
+                        let mtype = item
+                            .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("");
+                        if mtype.contains("OMV") || mtype.contains("UGC") {
+                            *self_is_video = true;
+                        }
+                    }
+                }
+                for child in map.values() {
+                    if found_counterpart.is_some() {
+                        break;
+                    }
+                    walk(child, target_id, found_counterpart, self_is_video);
+                }
+            }
+            Value::Array(arr) => {
+                for entry in arr {
+                    if found_counterpart.is_some() {
+                        break;
+                    }
+                    walk(entry, target_id, found_counterpart, self_is_video);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut counterpart = None;
+    let mut self_is_video = false;
+    walk(val, video_id, &mut counterpart, &mut self_is_video);
+    (counterpart, self_is_video)
+}
+
+/// Clean a song title for MV search: strip `(feat. ...)`, `[Official ...]`, and bilingual dash aliases
+/// like `"砂の惑星 - DUNE (feat. Hatsune Miku)"` -> `"砂の惑星"`.
+pub fn clean_mv_search_title(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    // Strip parenthesized / bracketed metadata tags
+    for (open, close) in [('(', ')'), ('[', ']'), ('（', '）')] {
+        while let Some(start) = s.find(open) {
+            if let Some(end_rel) = s[start..].find(close) {
+                let end = start + end_rel + close.len_utf8();
+                s.replace_range(start..end, " ");
+            } else {
+                break;
+            }
+        }
+    }
+    // If title has a bilingual alias separated by " - " (e.g. "砂の惑星 - DUNE"), keep the primary side
+    if let Some((left, _)) = s.split_once(" - ") {
+        if left.trim().chars().count() >= 2 {
+            s = left.trim().to_string();
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+async fn lookup_ytm_counterpart_mv(http: &Client, video_id: &str) -> (Option<String>, bool) {
+    let body = json!({
+        "videoId": video_id,
+        "enablePersistentPlaylistPanel": true,
+        "isAudioOnly": false,
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": YTM_WEB_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        }
+    });
+
+    let Ok(resp) = http
+        .post(YTM_NEXT_URL)
+        .header("Origin", "https://music.youtube.com")
+        .header("Referer", "https://music.youtube.com/")
+        .header("X-YouTube-Client-Name", "67")
+        .header("X-YouTube-Client-Version", YTM_WEB_CLIENT_VERSION)
+        .header("Cookie", "SOCS=CAI")
+        .json(&body)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return (None, false);
+    };
+    if !resp.status().is_success() {
+        return (None, false);
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return (None, false);
+    };
+    extract_next_counterpart_video_id(&val, video_id)
+}
+
+fn title_matches_mv(candidate_title: &str, core_title: &str, raw_title: &str) -> bool {
+    let cand = normalize_track_key(candidate_title);
+    let core = normalize_track_key(core_title);
+    let full = normalize_track_key(raw_title);
+    if cand.is_empty() || core.is_empty() {
+        return false;
+    }
+    if cand.contains(&core) || core.contains(&cand) || cand.contains(&full) {
+        return true;
+    }
+    if strsim::jaro_winkler(&cand, &core) >= 0.72 {
+        return true;
+    }
+    // Check significant words (len >= 3) overlap for bilingual / decorated MV titles
+    let core_words: Vec<&str> = core.split_whitespace().filter(|w| w.chars().count() >= 3).collect();
+    !core_words.is_empty() && core_words.iter().all(|w| cand.contains(w))
+}
+
+/// Resolve a muted ambient music-video stream using a 3-tier Official MV cascade:
+/// 1. Native YouTube Music Song->Video `counterpart` link (`/youtubei/v1/next`)
+/// 2. Cleaned-title YouTube Music Video search (`music_search_videos`)
+/// 3. General YouTube Official MV search (`rp.query().search`)
+/// Never streams static album-cover `ATV` MP4s when no real MV exists.
 pub async fn resolve_ambient_video_stream(
     http: &Client,
     rp: &RustyPipe,
@@ -2854,42 +3011,72 @@ pub async fn resolve_ambient_video_stream(
         return None;
     }
 
-    let mut target_id = video_id.to_string();
-    let mut is_music_video = false;
-
     let clean_artist = clean_ytm_track_subtitle(artist);
-    let clean_title = title.trim();
-    if !clean_title.is_empty() && !clean_artist.is_empty() {
-        let search_q = format!("{clean_title} {clean_artist}");
-        let q = rp.query();
-        if let Ok(Ok(res)) = timeout(Duration::from_secs(4), q.music_search_videos(&search_q)).await
-        {
-            let target_title_norm = normalize_track_key(clean_title);
-            let target_artist_norm = normalize_track_key(&clean_artist);
-            let matched = res.items.items.iter().take(5).find(|v| {
-                let v_title = normalize_track_key(&v.name);
-                let title_ok = v_title.contains(&target_title_norm)
-                    || target_title_norm.contains(&v_title)
-                    || strsim::jaro_winkler(&v_title, &target_title_norm) >= 0.72;
-                let v_artists = v
-                    .artists
-                    .iter()
-                    .map(|a| normalize_track_key(&a.name))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let artist_ok = target_artist_norm.is_empty()
-                    || v_artists.contains(&target_artist_norm)
-                    || target_artist_norm.contains(&v_artists)
-                    || v_title.contains(&target_artist_norm);
-                title_ok && artist_ok && is_valid_youtube_id(&v.id)
-            });
+    let core_title = clean_mv_search_title(title);
 
-            if let Some(mv) = matched {
-                target_id = mv.id.clone();
+    // Tier 1: Native YouTube Music Song <-> Video counterpart (fastest & most authoritative!)
+    let (counterpart_id, self_is_video) = lookup_ytm_counterpart_mv(http, video_id).await;
+    let mut target_id: Option<String> = counterpart_id;
+    let mut is_music_video = target_id.is_some() || self_is_video;
+    if target_id.is_none() && self_is_video {
+        target_id = Some(video_id.to_string());
+    }
+
+    // Tier 2: YouTube Music Videos search with cleaned title (handles channel aliases like HACHI -> Kenshi Yonezu)
+    if target_id.is_none() && !core_title.is_empty() {
+        let search_q = if clean_artist.is_empty() {
+            core_title.clone()
+        } else {
+            format!("{core_title} {clean_artist}")
+        };
+        let q = rp.query();
+        if let Ok(Ok(res)) = timeout(Duration::from_secs(5), q.music_search_videos(&search_q)).await
+        {
+            if let Some(mv) = res.items.items.iter().take(6).find(|v| {
+                v.id != video_id
+                    && is_valid_youtube_id(&v.id)
+                    && title_matches_mv(&v.name, &core_title, title)
+            }) {
+                target_id = Some(mv.id.clone());
                 is_music_video = true;
             }
         }
     }
+
+    // Tier 3: General YouTube MV search fallback (excluding static Topic/Audio/Lyrics videos)
+    if target_id.is_none() && !core_title.is_empty() {
+        let search_q = format!("{core_title} {clean_artist} MV");
+        let q = rp.query();
+        if let Ok(Ok(res)) = timeout(
+            Duration::from_secs(5),
+            q.search::<rustypipe::model::VideoItem, _>(&search_q),
+        )
+        .await
+        {
+            if let Some(mv) = res.items.items.iter().take(6).find(|v| {
+                let lower_name = v.name.to_lowercase();
+                let ch_name = v
+                    .channel
+                    .as_ref()
+                    .map(|c| c.name.to_lowercase())
+                    .unwrap_or_default();
+                let is_static = ch_name.ends_with("- topic")
+                    || lower_name.contains("official audio")
+                    || lower_name.contains("lyric video")
+                    || lower_name.contains("lyrics");
+                !is_static
+                    && v.id != video_id
+                    && is_valid_youtube_id(&v.id)
+                    && title_matches_mv(&v.name, &core_title, title)
+            }) {
+                target_id = Some(mv.id.clone());
+                is_music_video = true;
+            }
+        }
+    }
+
+    // If track is a static album-art ATV and no real MV was found, let Cover Stage show soft blurred artwork glow
+    let target_id = target_id?;
 
     let visitor_data = get_or_fetch_visitor_data(http).await;
     let tiers = [
@@ -3854,5 +4041,52 @@ mod tests {
         assert_eq!(streams[2].url, "https://rr1.googlevideo.com/avc1080");
         assert!(streams[0].is_music_video);
         assert!((streams[0].duration_secs - 214.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn extracts_ytm_counterpart_music_video_and_cleans_mv_titles() {
+        assert_eq!(
+            clean_mv_search_title("砂の惑星 - DUNE (feat. Hatsune Miku)"),
+            "砂の惑星"
+        );
+        assert_eq!(
+            clean_mv_search_title("SLOW DANCING IN THE DARK [Official Audio]"),
+            "SLOW DANCING IN THE DARK"
+        );
+
+        let next_sample = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [{
+                        "playlistPanelVideoWrapperRenderer": {
+                            "primaryRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "atv_track_123",
+                                    "navigationEndpoint": {
+                                        "watchEndpoint": {
+                                            "watchEndpointMusicSupportedConfigs": {
+                                                "watchEndpointMusicConfig": {
+                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            "counterpart": [{
+                                "counterpartRenderer": {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "AS4q9yaWJkI"
+                                    }
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let (cp, self_is_vid) = extract_next_counterpart_video_id(&next_sample, "atv_track_123");
+        assert_eq!(cp.as_deref(), Some("AS4q9yaWJkI"));
+        assert!(!self_is_vid);
     }
 }
