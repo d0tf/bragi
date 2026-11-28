@@ -535,6 +535,23 @@ export function SettingsPage() {
                   />
                 }
               />
+
+              <SettingRow
+                title="Show romanized lyrics (Romaji)"
+                description="Display Latin pronunciation beneath Japanese, Korean, Chinese, and other non-Latin lyrics."
+                control={
+                  <Toggle
+                    label="Show romanized lyrics"
+                    checked={config.synced_lyrics.show_romanization}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.synced_lyrics.show_romanization = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
             </Card>
 
             {/* SponsorBlock */}

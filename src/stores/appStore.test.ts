@@ -151,7 +151,8 @@ function makeConfig(theme: 'skald-dark' | 'vellum-light' = 'skald-dark'): AppCon
       preferred_provider: 'lrclib',
       show_time_codes: false,
       show_inexact: true,
-      ambient_backdrop: true,
+      ambient_backdrop: false,
+      show_romanization: true,
     },
     discord: {
       enabled: false,
@@ -227,6 +228,7 @@ describe('useAppStore', () => {
       libraryLoading: false,
       searchQuery: '',
       recentSearches: [],
+      searchCache: {},
       lyrics: null,
       lyricsLoading: false,
       volumeHudValue: null,
@@ -639,13 +641,13 @@ describe('useAppStore', () => {
       tracks: [TRACK_A],
     };
 
-    // 1. Direct artist_id navigation closes LyricsStage and opens the Artist collection immediately
+    // 1. Direct artist_id navigation closes LyricsStage and opens the Artist collection while preserving activeTab
     mockBragiApi.getCollectionDetail.mockResolvedValueOnce(artistDetail);
     useAppStore.setState({ lyricsOpen: true, stageMode: 'lyrics', activeTab: 'library' });
     await useAppStore.getState().openArtist('moshc0re • 58K plays', 'UC_moshc0re_01');
     expect(mockBragiApi.getCollectionDetail).toHaveBeenLastCalledWith('UC_moshc0re_01', 'artist');
     expect(useAppStore.getState().lyricsOpen).toBe(false);
-    expect(useAppStore.getState().activeTab).toBe('home');
+    expect(useAppStore.getState().activeTab).toBe('library');
     expect(useAppStore.getState().activeCollection?.id).toBe('UC_moshc0re_01');
 
     // 2. Without artist_id, searches cleaned artist name and opens matching artist channel
@@ -673,5 +675,26 @@ describe('useAppStore', () => {
     await useAppStore.getState().openArtist('Obscure Indie Act', null);
     expect(useAppStore.getState().activeTab).toBe('search');
     expect(useAppStore.getState().searchQuery).toBe('Obscure Indie Act');
+
+    // 4. Failing album fetch keeps user on current tab (never dumps to Home) and navigateBack cancels in-flight loading
+    useAppStore.setState({ activeTab: 'search', activeCollection: null, searchQuery: 'slayr' });
+    mockBragiApi.getCollectionDetail.mockRejectedValueOnce(new Error('timeout'));
+    await useAppStore.getState().openCollection('MPREb_bad', 'album');
+    expect(useAppStore.getState().activeTab).toBe('search');
+    expect(useAppStore.getState().collectionLoading).toBe(false);
+    expect(useAppStore.getState().activeCollection).toBeNull();
+
+    let resolveSlow!: (v: typeof artistDetail) => void;
+    mockBragiApi.getCollectionDetail.mockImplementationOnce(
+      () => new Promise((r) => { resolveSlow = r; }),
+    );
+    const pending = useAppStore.getState().openCollection('MPREb_slow', 'album');
+    expect(useAppStore.getState().collectionLoading).toBe(true);
+    useAppStore.getState().navigateBack();
+    expect(useAppStore.getState().collectionLoading).toBe(false);
+    expect(useAppStore.getState().activeTab).toBe('search');
+    resolveSlow(artistDetail);
+    await pending;
+    expect(useAppStore.getState().activeCollection).toBeNull();
   });
 });

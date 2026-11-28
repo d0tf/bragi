@@ -40,6 +40,7 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
                 duration_ms: 0,
                 text: clean_text.clone(),
                 words: words.clone(),
+                romanized: None,
             });
         }
     }

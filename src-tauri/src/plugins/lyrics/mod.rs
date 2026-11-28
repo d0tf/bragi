@@ -1,5 +1,6 @@
 pub mod lrc;
 pub mod lrclib;
+pub mod romanize;
 pub mod ytmusic;
 
 use crate::config::{DoNotTrackConfig, LyricsProviderId, SyncedLyricsConfig};
@@ -96,9 +97,10 @@ impl LyricsService {
                 }
             };
 
-            if fetched.is_some() {
-                self.cache.lock().insert(cache_key, fetched.clone());
-                return fetched;
+            if let Some(mut res) = fetched {
+                romanize::romanize_lyrics_result(http, &mut res, dnt_cfg, dnt_guard).await;
+                self.cache.lock().insert(cache_key, Some(res.clone()));
+                return Some(res);
             }
         }
 

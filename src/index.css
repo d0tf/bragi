@@ -121,6 +121,15 @@
   --bragi-floating-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 18px 40px -12px rgba(0, 0, 0, 0.7);
   --bragi-inset-strong: inset 0 0 0 1px var(--bragi-hairline-strong);
   --bragi-focus-halo: 0 0 0 1px var(--bragi-accent), 0 0 0 4px var(--bragi-accent-soft);
+
+  --bragi-backdrop-video-opacity: 0.28;
+  --bragi-backdrop-art-opacity: 0.16;
+  --bragi-stage-veil: radial-gradient(
+    ellipse 76% 72% at 50% 44%,
+    rgba(10, 10, 12, 0.34) 0%,
+    rgba(10, 10, 12, 0.78) 64%,
+    rgba(10, 10, 12, 0.96) 100%
+  );
 }
 
 /* Pure Light (DESIGN.md §1) */
@@ -159,6 +168,15 @@
   --bragi-floating-shadow: 0 0 0 1px rgba(9, 9, 11, 0.08), 0 18px 40px -12px rgba(9, 9, 11, 0.18);
   --bragi-inset-strong: inset 0 0 0 1px var(--bragi-hairline-strong);
   --bragi-focus-halo: 0 0 0 1px var(--bragi-accent), 0 0 0 4px var(--bragi-accent-soft);
+
+  --bragi-backdrop-video-opacity: 0.17;
+  --bragi-backdrop-art-opacity: 0.12;
+  --bragi-stage-veil: radial-gradient(
+    ellipse 76% 72% at 50% 44%,
+    rgba(255, 255, 255, 0.42) 0%,
+    rgba(255, 255, 255, 0.82) 64%,
+    rgba(255, 255, 255, 0.97) 100%
+  );
 }
 
 * {
@@ -232,6 +250,19 @@ input[type="range"].bragi-range:focus-visible {
 
 .bragi-search-field:focus-within {
   box-shadow: var(--bragi-focus-halo);
+}
+
+/* Apple Music-style translucent Cover Stage backdrop (strictly theme-matched) */
+.bragi-stage-video {
+  opacity: var(--bragi-backdrop-video-opacity);
+}
+
+.bragi-stage-art-glow {
+  opacity: var(--bragi-backdrop-art-opacity);
+}
+
+.bragi-stage-veil {
+  background: var(--bragi-stage-veil);
 }
 
 /* Origin-aware @starting-style transitions (DESIGN.md §6) */

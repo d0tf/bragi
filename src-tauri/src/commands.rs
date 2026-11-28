@@ -3,8 +3,8 @@ use crate::config::{
     builtin_eq_presets, AppConfig, EqualizerConfig, EqPreset, LyricsProviderId, QualityPreference,
 };
 use crate::models::{
-    AuthState, CollectionDetail, DeviceLoginPrompt, HomeShelf, LibraryData, LyricsResult,
-    PlayerStateSnapshot, PrivacyStats, ShelfItem, TrackItem,
+    AmbientVideoInfo, AuthState, CollectionDetail, DeviceLoginPrompt, HomeShelf, LibraryData,
+    LyricsResult, PlayerStateSnapshot, PrivacyStats, ShelfItem, TrackItem,
 };
 use crate::plugins::precise_volume::step_volume;
 use crate::plugins::sponsorblock;
@@ -313,6 +313,7 @@ pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<
     if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
         let _ = win.destroy();
     }
+    state.fetch_cache.lock().clear();
     let cleared = state.auth.logout(&state.rustypipe).await;
     let _ = app.emit("auth:state-changed", cleared.clone());
     Ok(cleared)
@@ -347,11 +348,18 @@ pub async fn search_music(
     if q.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
+    if let Some(cached) = state.fetch_cache.lock().get_search(q) {
+        return Ok(cached);
+    }
     let (tracks_res, colls_res) = tokio::join!(
         ytm::search_tracks(&state.rustypipe, q),
         ytm::search_collections(&state.rustypipe, q)
     );
-    Ok((tracks_res.unwrap_or_default(), colls_res.unwrap_or_default()))
+    let result = (tracks_res.unwrap_or_default(), colls_res.unwrap_or_default());
+    if !result.0.is_empty() || !result.1.is_empty() {
+        state.fetch_cache.lock().put_search(q, result.clone());
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -363,9 +371,12 @@ pub async fn get_collection_detail(
     if !ytm::is_valid_youtube_id(&id) {
         return Err("Invalid collection ID".into());
     }
+    if let Some(cached) = state.fetch_cache.lock().get_collection(&kind, &id) {
+        return Ok(cached);
+    }
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let ytm_cookie = state.auth.get_ytm_cookie().await;
-    ytm::get_collection(
+    let detail = ytm::get_collection(
         &state.http,
         &state.rustypipe,
         is_logged_in,
@@ -373,7 +384,46 @@ pub async fn get_collection_detail(
         &id,
         &kind,
     )
-    .await
+    .await?;
+    state.fetch_cache.lock().put_collection(&kind, &id, detail.clone());
+    Ok(detail)
+}
+
+#[tauri::command]
+pub async fn resolve_ambient_video(
+    state: State<'_, SharedAppState>,
+    video_id: String,
+    title: String,
+    artist: String,
+) -> Result<Option<AmbientVideoInfo>, String> {
+    if !ytm::is_valid_youtube_id(&video_id) {
+        return Err("Invalid video ID".into());
+    }
+
+    if let Some(existing) = state.get_ambient_video(&video_id) {
+        return Ok(Some(AmbientVideoInfo {
+            key: video_id,
+            mime_type: existing.mime_type,
+            duration_secs: existing.duration_secs,
+            is_music_video: existing.is_music_video,
+        }));
+    }
+
+    let Some(resolved) =
+        ytm::resolve_ambient_video_stream(&state.http, &state.rustypipe, &video_id, &title, &artist)
+            .await
+    else {
+        return Ok(None);
+    };
+
+    let info = AmbientVideoInfo {
+        key: video_id.clone(),
+        mime_type: resolved.mime_type.clone(),
+        duration_secs: resolved.duration_secs,
+        is_music_video: resolved.is_music_video,
+    };
+    state.put_ambient_video(video_id, resolved);
+    Ok(Some(info))
 }
 
 #[tauri::command]

@@ -41,6 +41,39 @@ pub struct CollectionDetail {
     pub thumbnail_url: String,
     pub kind: String,
     pub tracks: Vec<TrackItem>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub subscriber_count: Option<u64>,
+    #[serde(default)]
+    pub albums: Vec<ShelfItem>,
+    #[serde(default)]
+    pub singles: Vec<ShelfItem>,
+    #[serde(default)]
+    pub playlists: Vec<ShelfItem>,
+    #[serde(default)]
+    pub similar_artists: Vec<ShelfItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedVideoStream {
+    pub url: String,
+    pub content_length: u64,
+    pub mime_type: String,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub is_music_video: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmbientVideoInfo {
+    pub key: String,
+    pub mime_type: String,
+    pub duration_secs: f64,
+    pub is_music_video: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +160,8 @@ pub struct LyricLine {
     pub duration_ms: u64,
     pub text: String,
     pub words: Vec<LyricWord>,
+    #[serde(default)]
+    pub romanized: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +174,8 @@ pub struct LyricsResult {
     pub instrumental: bool,
     pub lines: Vec<LyricLine>,
     pub plain_text: Option<String>,
+    #[serde(default)]
+    pub romanized_plain_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, MoreHorizontal, Play, RefreshCw } from 'lucide-react';
+import { MoreHorizontal, RefreshCw } from 'lucide-react';
 import {
   Button,
-  Card,
   Display,
   Heading,
   IconButton,
@@ -12,7 +11,6 @@ import {
   Mono,
   PlayButton,
   Text,
-  TrackListHeader,
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
@@ -52,8 +50,6 @@ export function HomePage() {
   const homeShelves = useAppStore((s) => s.homeShelves);
   const homeLoading = useAppStore((s) => s.homeLoading);
   const libraryData = useAppStore((s) => s.libraryData);
-  const activeCollection = useAppStore((s) => s.activeCollection);
-  const collectionLoading = useAppStore((s) => s.collectionLoading);
   const auth = useAppStore((s) => s.auth);
   const player = useAppStore((s) => s.player);
 
@@ -61,7 +57,6 @@ export function HomePage() {
   const loadLibrary = useAppStore((s) => s.loadLibrary);
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
-  const closeCollection = useAppStore((s) => s.closeCollection);
   const playTrack = useAppStore((s) => s.playTrack);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
 
@@ -94,91 +89,6 @@ export function HomePage() {
       void openCollection(item.id, item.kind);
     }
   };
-
-  // Collection detail drill-down view
-  if (activeCollection || collectionLoading) {
-    return (
-      <div className="p-8 max-w-[1280px] mx-auto space-y-6 pb-12">
-        <Button variant="ghost" size="sm" onClick={closeCollection}>
-          <ArrowLeft size={15} strokeWidth={1.75} />
-          Back to home
-        </Button>
-
-        {collectionLoading || !activeCollection ? (
-          <div className="py-24 flex flex-col items-center gap-3">
-            <span className="h-6 w-6 rounded-full border-2 border-accent border-t-transparent animate-spin" />
-            <Text size="sm" tone="secondary">
-              Loading tracks...
-            </Text>
-          </div>
-        ) : (
-          <>
-            <div className="flex flex-col sm:flex-row items-start sm:items-end gap-6">
-              <MediaCover
-                src={activeCollection.thumbnail_url}
-                alt={activeCollection.title}
-                iconSize={36}
-                loading="eager"
-                className={`h-44 w-44 bragi-floating shrink-0 ${
-                  activeCollection.kind === 'artist' ? 'rounded-full' : 'rounded-xl'
-                }`}
-              />
-              <div className="space-y-3 min-w-0">
-                <Label>{activeCollection.kind}</Label>
-                <Heading level={1}>{activeCollection.title}</Heading>
-                <div className="flex items-center gap-2">
-                  <Text as="span" size="sm" tone="secondary">
-                    {activeCollection.subtitle}
-                  </Text>
-                  <Text as="span" size="sm" tone="muted">
-                    ·
-                  </Text>
-                  <Mono tone="muted">{activeCollection.tracks.length} tracks</Mono>
-                </div>
-                {activeCollection.tracks.length > 0 && (
-                  <Button
-                    variant="primary"
-                    onClick={() =>
-                      void playTrack(
-                        activeCollection.tracks[0],
-                        activeCollection.tracks,
-                        0,
-                      )
-                    }
-                  >
-                    <Play size={14} fill="currentColor" strokeWidth={0} />
-                    Play all
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            <Card padding="sm" className="space-y-1">
-              <TrackListHeader />
-              {activeCollection.tracks.map((track, idx) => {
-                const isCurrent = player.current_track?.video_id === track.video_id;
-                return (
-                  <TrackRow
-                    key={`${track.video_id}-${idx}`}
-                    index={idx}
-                    title={track.title}
-                    artist={cleanArtistName(track.artist) || track.artist}
-                    album={track.album}
-                    durationSecs={track.duration_secs}
-                    thumbnailUrl={track.thumbnail_url}
-                    playing={isCurrent}
-                    paused={!player.is_playing}
-                    onClick={() => void playTrack(track, activeCollection.tracks, idx)}
-                    onArtistClick={() => void openArtist(track.artist, track.artist_id)}
-                  />
-                );
-              })}
-            </Card>
-          </>
-        )}
-      </div>
-    );
-  }
 
   const showEmpty = !homeLoading && homeShelves.length === 0;
   const likedCount = libraryData?.liked_tracks.length ?? 0;

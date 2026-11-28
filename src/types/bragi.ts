@@ -61,6 +61,7 @@ export interface SyncedLyricsConfig {
   show_time_codes: boolean;
   show_inexact: boolean;
   ambient_backdrop: boolean;
+  show_romanization: boolean;
 }
 
 export interface DiscordConfig {
@@ -139,6 +140,19 @@ export interface CollectionDetail {
   thumbnail_url: string;
   kind: 'album' | 'playlist' | 'artist';
   tracks: TrackItem[];
+  description?: string | null;
+  subscriber_count?: number | null;
+  albums?: ShelfItem[];
+  singles?: ShelfItem[];
+  playlists?: ShelfItem[];
+  similar_artists?: ShelfItem[];
+}
+
+export interface AmbientVideoInfo {
+  key: string;
+  mime_type: string;
+  duration_secs: number;
+  is_music_video: boolean;
 }
 
 export interface AudioStreamInfo {
@@ -186,6 +200,7 @@ export interface LyricLine {
   duration_ms: number;
   text: string;
   words: LyricWord[];
+  romanized?: string | null;
 }
 
 export interface LyricsResult {
@@ -197,6 +212,7 @@ export interface LyricsResult {
   instrumental: boolean;
   lines: LyricLine[];
   plain_text: string | null;
+  romanized_plain_text?: string | null;
 }
 
 export interface AuthState {

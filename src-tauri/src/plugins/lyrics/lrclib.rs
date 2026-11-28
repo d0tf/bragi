@@ -301,6 +301,7 @@ fn convert_item(item: LrcLibItem, duration_secs: u32, inexact: bool) -> Option<L
             instrumental: true,
             lines: Vec::new(),
             plain_text: None,
+            romanized_plain_text: None,
         });
     }
 
@@ -334,6 +335,7 @@ fn convert_item(item: LrcLibItem, duration_secs: u32, inexact: bool) -> Option<L
         instrumental: false,
         lines,
         plain_text: plain_raw,
+        romanized_plain_text: None,
     })
 }
 

@@ -17,19 +17,24 @@ import type { ShelfItem, TrackItem } from '@/types/bragi';
 
 export function SearchPage() {
   const searchQuery = useAppStore((s) => s.searchQuery);
+  const searchCache = useAppStore((s) => s.searchCache);
+  const cacheSearchResults = useAppStore((s) => s.cacheSearchResults);
   const addRecentSearch = useAppStore((s) => s.addRecentSearch);
   const player = useAppStore((s) => s.player);
   const playTrack = useAppStore((s) => s.playTrack);
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
 
+  const initialCached = searchCache[searchQuery.trim().toLowerCase()];
   const [loading, setLoading] = useState(false);
-  const [tracks, setTracks] = useState<TrackItem[]>([]);
-  const [collections, setCollections] = useState<ShelfItem[]>([]);
-  const [completedQuery, setCompletedQuery] = useState('');
+  const [tracks, setTracks] = useState<TrackItem[]>(initialCached?.tracks ?? []);
+  const [collections, setCollections] = useState<ShelfItem[]>(initialCached?.collections ?? []);
+  const [completedQuery, setCompletedQuery] = useState(
+    initialCached ? searchQuery.trim() : '',
+  );
   const requestSeq = useRef(0);
 
-  // Title-bar SearchField drives live results with 200ms debounce (DESIGN.md §7 & §8)
+  // Title-bar SearchField drives live results with 200ms debounce & instant cache restoration
   useEffect(() => {
     const trimmed = searchQuery.trim();
     if (!trimmed) {
@@ -38,6 +43,16 @@ export function SearchPage() {
       setTracks([]);
       setCollections([]);
       setCompletedQuery('');
+      return;
+    }
+
+    const cached = useAppStore.getState().searchCache[trimmed.toLowerCase()];
+    if (cached) {
+      requestSeq.current += 1;
+      setTracks(cached.tracks);
+      setCollections(cached.collections);
+      setCompletedQuery(trimmed);
+      setLoading(false);
       return;
     }
 
@@ -51,6 +66,9 @@ export function SearchPage() {
           setTracks(foundTracks);
           setCollections(foundCollections);
           setCompletedQuery(trimmed);
+          if (foundTracks.length > 0 || foundCollections.length > 0) {
+            cacheSearchResults(trimmed, foundTracks, foundCollections);
+          }
           if (trimmed.length >= 2 && (foundTracks.length > 0 || foundCollections.length > 0)) {
             addRecentSearch(trimmed);
           }
@@ -67,7 +85,7 @@ export function SearchPage() {
     }, 200);
 
     return () => clearTimeout(timer);
-  }, [searchQuery, addRecentSearch]);
+  }, [searchQuery, addRecentSearch, cacheSearchResults]);
 
   const albums = useMemo(
     () => collections.filter((c) => c.kind === 'album'),
