@@ -121,7 +121,13 @@ pub fn run() {
                             }
                         }
                         AudioEvent::TrackEnded => {
-                            st.player_state.lock().is_playing = false;
+                            let snap = {
+                                let mut ps = st.player_state.lock();
+                                ps.is_playing = false;
+                                ps.is_buffering = false;
+                                ps.clone()
+                            };
+                            let _ = app_handle_audio.emit("player:state", snap);
                             let _ = app_handle_audio.emit("player:ended", ());
                         }
                         AudioEvent::SponsorSkipped(skip_evt) => {

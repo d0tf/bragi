@@ -237,6 +237,12 @@ describe('useAppStore', () => {
         position_secs: seconds,
       }),
     );
+    mockBragiApi.togglePlayPause.mockImplementation(async () =>
+      makePlayer({
+        ...useAppStore.getState().player,
+        is_playing: !useAppStore.getState().player.is_playing,
+      }),
+    );
     mockBragiApi.setRepeatShuffle.mockImplementation(
       async (repeatMode?: 'off' | 'all' | 'one', shuffle?: boolean) =>
         makePlayer({
@@ -419,5 +425,96 @@ describe('useAppStore', () => {
     await pending;
     expect(useAppStore.getState().lyrics).toBeNull();
     expect(useAppStore.getState().lyricsLoading).toBe(false);
+  });
+
+  it('repeat_one_seeks_to_zero_and_resumes_when_paused_at_eof', async () => {
+    await useAppStore.getState().init();
+    const queue = [TRACK_A, TRACK_B];
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_A,
+        queue,
+        queue_index: 0,
+        repeat_mode: 'one',
+        is_playing: false,
+        position_secs: TRACK_A.duration_secs,
+      }),
+    });
+
+    eventHandlers.get('player:ended')?.({ payload: undefined });
+
+    await vi.waitFor(() => {
+      expect(mockBragiApi.togglePlayPause).toHaveBeenCalledTimes(1);
+    });
+
+    expect(mockBragiApi.seekTo).toHaveBeenCalledTimes(1);
+    expect(mockBragiApi.seekTo).toHaveBeenCalledWith(0);
+    expect(mockBragiApi.seekTo.mock.invocationCallOrder[0]).toBeLessThan(
+      mockBragiApi.togglePlayPause.mock.invocationCallOrder[0],
+    );
+    expect(useAppStore.getState().player.position_secs).toBe(0);
+    expect(useAppStore.getState().player.is_playing).toBe(true);
+  });
+
+  it('repeat_one_does_not_double_toggle_if_already_playing', async () => {
+    await useAppStore.getState().init();
+    const queue = [TRACK_A];
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_A,
+        queue,
+        queue_index: 0,
+        repeat_mode: 'one',
+        is_playing: false,
+        position_secs: TRACK_A.duration_secs,
+      }),
+    });
+
+    mockBragiApi.seekTo.mockResolvedValueOnce(
+      makePlayer({
+        current_track: TRACK_A,
+        queue,
+        queue_index: 0,
+        repeat_mode: 'one',
+        is_playing: true,
+        position_secs: 0,
+      }),
+    );
+
+    eventHandlers.get('player:ended')?.({ payload: undefined });
+
+    await vi.waitFor(() => {
+      expect(mockBragiApi.seekTo).toHaveBeenCalledWith(0);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mockBragiApi.togglePlayPause).not.toHaveBeenCalled();
+    expect(useAppStore.getState().player.is_playing).toBe(true);
+  });
+
+  it('repeat_off_advances_to_next_track_on_player_ended', async () => {
+    await useAppStore.getState().init();
+    const queue = [TRACK_A, TRACK_B];
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_A,
+        queue,
+        queue_index: 0,
+        repeat_mode: 'off',
+        is_playing: false,
+        position_secs: TRACK_A.duration_secs,
+      }),
+    });
+
+    eventHandlers.get('player:ended')?.({ payload: undefined });
+
+    await vi.waitFor(() => {
+      expect(mockBragiApi.playTrack).toHaveBeenCalledWith(TRACK_B, queue, 1);
+    });
+
+    expect(mockBragiApi.seekTo).not.toHaveBeenCalled();
+    expect(mockBragiApi.togglePlayPause).not.toHaveBeenCalled();
+    expect(useAppStore.getState().player.current_track).toEqual(TRACK_B);
+    expect(useAppStore.getState().player.queue_index).toBe(1);
   });
 });

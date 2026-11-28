@@ -189,7 +189,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
     await listen<void>('player:ended', () => {
       const { player } = get();
       if (player.repeat_mode === 'one' && player.current_track) {
-        void get().seekTo(0).then(() => get().togglePlayPause());
+        const { current_track, queue, queue_index } = player;
+        void get()
+          .seekTo(0)
+          .then(async () => {
+            if (!get().player.is_playing) {
+              await get().togglePlayPause();
+            }
+          })
+          .catch(() => get().playTrack(current_track, queue, queue_index));
       } else {
         void get().playNext();
       }
