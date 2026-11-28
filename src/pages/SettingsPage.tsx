@@ -180,7 +180,7 @@ export function SettingsPage() {
 
               <SettingRow
                 title="Interface zoom"
-                description="Resize the entire window with Ctrl +, Ctrl -, or Ctrl 0."
+                description="Scale the entire interface up or down."
                 control={
                   <div className="inline-flex items-center h-9 p-1 gap-1 rounded-md bg-bg-raised bragi-inset-strong">
                     <button

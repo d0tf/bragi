@@ -1009,16 +1009,10 @@ export function LyricsStage() {
                     }}
                     style={{
                       opacity,
-                      transform: isActive
-                        ? 'translateX(6px) scale(1.02)'
-                        : 'translateX(0) scale(1)',
+                      transform: isActive ? 'scale(1.02)' : 'scale(1)',
                       transformOrigin: 'left center',
                     }}
-                    className={`relative block w-full text-left transition-[transform,opacity] duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-md py-1.5 pl-4 ${
-                      isActive
-                        ? 'before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-full before:bg-accent'
-                        : ''
-                    }`}
+                    className="relative block w-full text-left transition-[transform,opacity] duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-md py-1.5"
                   >
                     <div className="flex items-baseline gap-4">
                       {showTimeCodes && (
@@ -1140,7 +1134,7 @@ function KaraokeLineText({
 
 function InstrumentalDots({ progress }: { progress: number }) {
   return (
-    <div className="flex items-center gap-2.5 py-2 pl-4" aria-label="Instrumental interlude">
+    <div className="flex items-center gap-2.5 py-2" aria-label="Instrumental interlude">
       {[0, 1, 2].map((i) => {
         const active = progress >= i / 3;
         return (
