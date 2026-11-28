@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Installers
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run verification tests before bundling
+        run: |
+          pnpm test
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri Windows installers & publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRAGI_DISCORD_CLIENT_ID: ${{ vars.BRAGI_DISCORD_CLIENT_ID }}
+        with:
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: 'Bragi ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}'
+          releaseBody: |
+            ## Bragi Desktop YouTube Music Client (Windows)
+
+            Download either the **NSIS `.exe`** installer or **`.msi`** package below.
+
+            ### Highlights
+            - Pure-Rust adaptive Opus & AAC-LC audio engine with 64-bit 10-band parametric Biquad EQ
+            - Default-browser Google Sign-In stored securely in Windows Credential Manager (zero in-app browser)
+            - Synced Karaoke Lyrics (LRClib & YouTube Music), SponsorBlock, Precise Volume, Quality Changer, Discord Rich Presence, and Do Not Track
+          releaseDraft: false
+          prerelease: false

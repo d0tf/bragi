@@ -2,10 +2,18 @@
 node_modules/
 .pnpm-store/
 
-# Build outputs
+# Build outputs & generated schemas
 dist/
 dist-ssr/
 src-tauri/target/
+src-tauri/gen/schemas/
+rustypipe_reports/
+src-tauri/rustypipe_reports/
+
+# Local AI/agent tooling & scratch plans
+.agents/
+plans/
+skills-lock.json
 
 # Local env & secrets
 .env

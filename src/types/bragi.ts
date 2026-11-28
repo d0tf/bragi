@@ -65,9 +65,9 @@ export interface SyncedLyricsConfig {
 
 export interface DiscordConfig {
   enabled: boolean;
-  client_id: string;
   auto_reconnect: boolean;
   hide_duration_left: boolean;
+  activity_timeout_enabled: boolean;
   clear_on_pause_timeout_secs: number;
   status_display_type: DiscordStatusDisplay;
   show_listen_button: boolean;

@@ -312,9 +312,9 @@ impl Default for SyncedLyricsConfig {
 #[serde(default)]
 pub struct DiscordConfig {
     pub enabled: bool,
-    pub client_id: String,
     pub auto_reconnect: bool,
     pub hide_duration_left: bool,
+    pub activity_timeout_enabled: bool,
     pub clear_on_pause_timeout_secs: u64,
     pub status_display_type: DiscordStatusDisplay,
     pub show_listen_button: bool,
@@ -324,9 +324,9 @@ impl Default for DiscordConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            client_id: "1177081335727267940".into(),
             auto_reconnect: true,
             hide_duration_left: false,
+            activity_timeout_enabled: true,
             clear_on_pause_timeout_secs: 600,
             status_display_type: DiscordStatusDisplay::Title,
             show_listen_button: true,

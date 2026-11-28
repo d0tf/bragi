@@ -11,7 +11,11 @@ use serde_json::{json, Value};
 
 const YTM_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YT_DATA_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
+
+const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
 pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
     if custom_path.chars().any(|c| c.is_control()) {
@@ -39,11 +43,22 @@ pub fn is_valid_youtube_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+pub fn normalize_thumbnail_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn best_thumbnail(thumbs: &[Thumbnail]) -> String {
     thumbs
         .iter()
         .max_by_key(|t| t.width)
-        .map(|t| t.url.clone())
+        .map(|t| normalize_thumbnail_url(&t.url))
         .unwrap_or_default()
 }
 
@@ -52,8 +67,8 @@ fn best_json_thumbnail(val: &Value) -> String {
         .and_then(|arr| arr.last())
         .and_then(|t| t.get("url"))
         .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string()
+        .map(normalize_thumbnail_url)
+        .unwrap_or_default()
 }
 
 fn extract_text(val: Option<&Value>) -> String {
@@ -119,6 +134,7 @@ fn map_rp_track(t: &rustypipe::model::TrackItem) -> TrackItem {
         "Unknown Artist".into()
     };
 
+    let thumb = best_thumbnail(&t.cover);
     TrackItem {
         video_id: t.id.clone(),
         title: t.name.clone(),
@@ -127,7 +143,11 @@ fn map_rp_track(t: &rustypipe::model::TrackItem) -> TrackItem {
         album: t.album.as_ref().map(|a| a.name.clone()),
         album_id: t.album.as_ref().map(|a| a.id.clone()),
         duration_secs: t.duration.unwrap_or(0),
-        thumbnail_url: best_thumbnail(&t.cover),
+        thumbnail_url: if thumb.is_empty() && !t.id.is_empty() {
+            format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", t.id)
+        } else {
+            thumb
+        },
     }
 }
 
@@ -574,12 +594,14 @@ pub async fn fetch_home_shelves(
     http: &Client,
     rp: &RustyPipe,
     is_logged_in: bool,
+    local_recent: &[TrackItem],
     dnt_cfg: &DoNotTrackConfig,
     dnt_guard: &DoNotTrackGuard,
 ) -> Vec<HomeShelf> {
     let mut shelves: Vec<HomeShelf> = Vec::new();
 
-    // 1. Personalized OAuth shelves when signed in
+    // 1. Personalized OAuth shelves when signed in (strictly music-focused on Home;
+    // full YouTube watch history remains accessible in Library -> History)
     if is_logged_in {
         if let Ok(token) = rp.user_auth_access_token().await {
             let (lib, tv_music) = tokio::join!(
@@ -587,11 +609,11 @@ pub async fn fetch_home_shelves(
                 tv_browse(http, &token, "FEmusic")
             );
 
-            // Seeded "Quick Picks For You" from latest liked or history track radio
+            // Seeded "Quick Picks For You" from latest liked song or Bragi recent track
             let seed_track = lib
                 .liked_tracks
                 .first()
-                .or_else(|| lib.history.first())
+                .or_else(|| local_recent.first())
                 .cloned();
             if let Some(seed) = seed_track {
                 let radio = fetch_radio_up_next(rp, &seed.video_id).await;
@@ -604,11 +626,11 @@ pub async fn fetch_home_shelves(
                 }
             }
 
-            if !lib.history.is_empty() {
+            if !local_recent.is_empty() {
                 shelves.push(HomeShelf {
                     title: "Listen Again".into(),
-                    subtitle: Some("From your listening history".into()),
-                    items: lib.history.iter().take(12).map(track_to_shelf_item).collect(),
+                    subtitle: Some("Recently played in Bragi".into()),
+                    items: local_recent.iter().take(12).map(track_to_shelf_item).collect(),
                 });
             }
 
@@ -645,6 +667,12 @@ pub async fn fetch_home_shelves(
                 }
             }
         }
+    } else if !local_recent.is_empty() {
+        shelves.push(HomeShelf {
+            title: "Listen Again".into(),
+            subtitle: Some("Recently played in Bragi".into()),
+            items: local_recent.iter().take(12).map(track_to_shelf_item).collect(),
+        });
     }
 
     // 2. Live WEB_REMIX FEmusic_home shelves (Quick Picks, Today's Hits) with proper headers
@@ -1189,9 +1217,174 @@ pub async fn fetch_library(
     }
 }
 
-/// Resolve all adaptive audio streams for `video_id` via pure-Rust `rustypipe`,
-/// with optional automatic `yt-dlp` fallback if YouTube changes stream protection.
+#[derive(Clone, Copy)]
+enum InnertubePlayerClient {
+    AndroidVr,
+    Ios,
+}
+
+async fn resolve_via_innertube_client(
+    http: &Client,
+    video_id: &str,
+    client_kind: InnertubePlayerClient,
+) -> Result<Vec<ResolvedAudioStream>, String> {
+    let (body, ua, source_label) = match client_kind {
+        InnertubePlayerClient::AndroidVr => (
+            json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.60.19",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "androidSdkVersion": 32,
+                        "osName": "Android",
+                        "osVersion": "12L",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+            ANDROID_VR_UA,
+            "innertube-vr",
+        ),
+        InnertubePlayerClient::Ios => (
+            json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "20.10.4",
+                        "deviceMake": "Apple",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.3.2.22D82",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                },
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            }),
+            IOS_UA,
+            "innertube-ios",
+        ),
+    };
+
+    let resp = http
+        .post(YT_PLAYER_URL)
+        .header("User-Agent", ua)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("{source_label} network error: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("{source_label} HTTP {}", resp.status()));
+    }
+
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("{source_label} json error: {e}"))?;
+
+    let streams = parse_innertube_player_audio_streams(&val, source_label);
+    if streams.is_empty() {
+        let reason = val
+            .pointer("/playabilityStatus/reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("no direct audio streams");
+        return Err(format!("{source_label}: {reason}"));
+    }
+
+    Ok(streams)
+}
+
+/// Extract playable Opus and AAC-LC adaptive audio streams from an InnerTube `/player` JSON payload.
+pub fn parse_innertube_player_audio_streams(
+    val: &Value,
+    source_label: &str,
+) -> Vec<ResolvedAudioStream> {
+    let Some(formats) = val
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut primary = Vec::new();
+    let mut he_aac_fallback = Vec::new();
+
+    for f in formats {
+        let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let Some(mime) = f.get("mimeType").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !mime.starts_with("audio/") {
+            continue;
+        }
+
+        let is_opus = mime.contains("opus");
+        let is_aac = mime.contains("mp4a");
+        if !is_opus && !is_aac {
+            continue;
+        }
+        let is_he_aac = mime.contains("mp4a.40.5");
+
+        let codec_str = if is_opus { "OPUS" } else { "AAC" };
+        let avg_br = f.get("averageBitrate").and_then(|v| v.as_u64()).unwrap_or(0);
+        let max_br = f.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(0);
+        let bitrate_kbps = ((avg_br.max(max_br) / 1000) as u32).max(32);
+        let sample_rate = f
+            .get("audioSampleRate")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)))
+            .unwrap_or(if is_opus { 48_000 } else { 44_100 });
+        let itag = f.get("itag").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let content_length = f
+            .get("contentLength")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .unwrap_or(0);
+
+        let stream = ResolvedAudioStream {
+            info: AudioStreamInfo {
+                itag,
+                codec: codec_str.into(),
+                bitrate_kbps,
+                sample_rate,
+                quality_label: format!("{codec_str} • {bitrate_kbps} kbps"),
+                source: source_label.into(),
+            },
+            url: url.to_string(),
+            content_length,
+            mime_type: mime.to_string(),
+        };
+
+        if is_he_aac {
+            he_aac_fallback.push(stream);
+        } else {
+            primary.push(stream);
+        }
+    }
+
+    if !primary.is_empty() {
+        primary
+    } else {
+        he_aac_fallback
+    }
+}
+
+/// Resolve all adaptive audio streams for `video_id` using a 4-tier pure-Rust cascade:
+/// 1. Direct InnerTube `ANDROID_VR` (direct unencrypted Opus + AAC-LC streams)
+/// 2. Direct InnerTube `IOS` (direct unencrypted audio streams)
+/// 3. `rustypipe` unauthenticated → authenticated fallback
+/// 4. Optional `yt-dlp` fallback (only if enabled and installed)
 pub async fn resolve_audio_streams(
+    http: &Client,
     rp: &RustyPipe,
     video_id: &str,
     quality_cfg: &QualityChangerConfig,
@@ -1199,42 +1392,62 @@ pub async fn resolve_audio_streams(
 ) -> Result<(ResolvedAudioStream, Vec<AudioStreamInfo>), String> {
     let mut candidates: Vec<ResolvedAudioStream> = Vec::new();
 
-    let player_res = if is_logged_in {
-        rp.query().authenticated().player(video_id).await
-    } else {
-        rp.query().player(video_id).await
-    };
+    // Tier 1: Direct InnerTube ANDROID_VR
+    if let Ok(mut vr_streams) =
+        resolve_via_innertube_client(http, video_id, InnertubePlayerClient::AndroidVr).await
+    {
+        candidates.append(&mut vr_streams);
+    }
 
-    if let Ok(player) = player_res {
-        for s in player.audio_streams {
-            if s.url.is_empty() {
-                continue;
-            }
-            let codec_str = match s.codec {
-                AudioCodec::Opus => "OPUS",
-                AudioCodec::Mp4a => "AAC",
-                _ => continue,
-            };
-            let bitrate_kbps = (s.average_bitrate.max(s.bitrate) / 1000).max(32);
-            let sample_rate = if codec_str == "OPUS" { 48_000 } else { 44_100 };
-            let quality_label = format!("{codec_str} • {bitrate_kbps} kbps");
-
-            candidates.push(ResolvedAudioStream {
-                info: AudioStreamInfo {
-                    itag: s.itag,
-                    codec: codec_str.into(),
-                    bitrate_kbps,
-                    sample_rate,
-                    quality_label,
-                    source: "rustypipe".into(),
-                },
-                url: s.url,
-                content_length: s.size,
-                mime_type: s.mime,
-            });
+    // Tier 2: Direct InnerTube IOS
+    if candidates.is_empty() {
+        if let Ok(mut ios_streams) =
+            resolve_via_innertube_client(http, video_id, InnertubePlayerClient::Ios).await
+        {
+            candidates.append(&mut ios_streams);
         }
     }
 
+    // Tier 3: RustyPipe unauthenticated first (unlocks Desktop/Ios even when signed in),
+    // then authenticated only if still empty (for private/age-gated tracks)
+    if candidates.is_empty() {
+        let mut player_res = rp.query().player(video_id).await;
+        if player_res.is_err() && is_logged_in {
+            player_res = rp.query().authenticated().player(video_id).await;
+        }
+
+        if let Ok(player) = player_res {
+            for s in player.audio_streams {
+                if s.url.is_empty() {
+                    continue;
+                }
+                let codec_str = match s.codec {
+                    AudioCodec::Opus => "OPUS",
+                    AudioCodec::Mp4a => "AAC",
+                    _ => continue,
+                };
+                let bitrate_kbps = (s.average_bitrate.max(s.bitrate) / 1000).max(32);
+                let sample_rate = if codec_str == "OPUS" { 48_000 } else { 44_100 };
+                let quality_label = format!("{codec_str} • {bitrate_kbps} kbps");
+
+                candidates.push(ResolvedAudioStream {
+                    info: AudioStreamInfo {
+                        itag: s.itag,
+                        codec: codec_str.into(),
+                        bitrate_kbps,
+                        sample_rate,
+                        quality_label,
+                        source: "rustypipe".into(),
+                    },
+                    url: s.url,
+                    content_length: s.size,
+                    mime_type: s.mime,
+                });
+            }
+        }
+    }
+
+    // Tier 4: Optional yt-dlp fallback
     if candidates.is_empty() && quality_cfg.yt_dlp_fallback {
         if let Ok(mut fallback_streams) =
             resolve_via_yt_dlp(video_id, &quality_cfg.yt_dlp_path).await
@@ -1593,5 +1806,72 @@ mod tests {
             &cfg(QualityPreference::Best, CodecPreference::Auto)
         )
         .is_none());
+    }
+
+    #[test]
+    fn parses_innertube_player_audio_streams_and_deprioritizes_he_aac() {
+        let sample = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 139,
+                        "url": "https://cdn.example/139",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"",
+                        "averageBitrate": 48800,
+                        "bitrate": 50152,
+                        "audioSampleRate": "22050",
+                        "contentLength": "1300631"
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://cdn.example/140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 129502,
+                        "bitrate": 130677,
+                        "audioSampleRate": "44100",
+                        "contentLength": "3449447"
+                    },
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/251",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 128930,
+                        "bitrate": 136544,
+                        "audioSampleRate": "48000",
+                        "contentLength": "3433755"
+                    },
+                    {
+                        "itag": 137,
+                        "url": "https://cdn.example/video",
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\""
+                    }
+                ]
+            }
+        });
+
+        let streams = parse_innertube_player_audio_streams(&sample, "innertube-vr");
+        assert_eq!(streams.len(), 2);
+        assert!(streams.iter().all(|s| s.info.itag != 139));
+        let opus = streams.iter().find(|s| s.info.itag == 251).expect("opus");
+        assert_eq!(opus.info.codec, "OPUS");
+        assert_eq!(opus.info.sample_rate, 48_000);
+        assert_eq!(opus.content_length, 3_433_755);
+        let aac = streams.iter().find(|s| s.info.itag == 140).expect("aac");
+        assert_eq!(aac.info.codec, "AAC");
+        assert_eq!(aac.info.sample_rate, 44_100);
+    }
+
+    #[test]
+    fn normalizes_protocol_relative_thumbnail_urls() {
+        assert_eq!(
+            normalize_thumbnail_url("//lh3.googleusercontent.com/cover.jpg"),
+            "https://lh3.googleusercontent.com/cover.jpg"
+        );
+        assert_eq!(
+            normalize_thumbnail_url("https://i.ytimg.com/vi/abc/hqdefault.jpg"),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+        );
+        assert_eq!(normalize_thumbnail_url("   "), "");
     }
 }

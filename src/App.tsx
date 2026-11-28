@@ -1,16 +1,16 @@
 import { useEffect } from 'react';
-import { TitleBar } from '@/components/TitleBar';
-import { Sidebar } from '@/components/Sidebar';
-import { PlayerBar } from '@/components/PlayerBar';
-import { LyricsStage } from '@/components/LyricsStage';
-import { QueueDrawer } from '@/components/QueueDrawer';
-import { VolumeHud } from '@/components/VolumeHud';
-import { SponsorBlockToast } from '@/components/SponsorBlockToast';
-import { AuthModal } from '@/components/AuthModal';
-import { EqualizerView } from '@/components/EqualizerView';
+import { TitleBar } from '@/components/layout/TitleBar';
+import { Sidebar } from '@/components/layout/Sidebar';
+import { PlayerBar } from '@/components/player/PlayerBar';
+import { QueueDrawer } from '@/components/player/QueueDrawer';
+import { VolumeHud } from '@/components/player/VolumeHud';
+import { SponsorBlockToast } from '@/components/player/SponsorBlockToast';
+import { LyricsStage } from '@/components/overlays/LyricsStage';
+import { AuthModal } from '@/components/overlays/AuthModal';
 import { HomePage } from '@/pages/HomePage';
 import { SearchPage } from '@/pages/SearchPage';
 import { LibraryPage } from '@/pages/LibraryPage';
+import { EqualizerPage } from '@/pages/EqualizerPage';
 import { SettingsPage } from '@/pages/SettingsPage';
 import { useAppStore } from '@/stores/appStore';
 
@@ -40,7 +40,7 @@ export default function App() {
           {activeTab === 'home' && <HomePage />}
           {activeTab === 'search' && <SearchPage />}
           {activeTab === 'library' && <LibraryPage />}
-          {activeTab === 'equalizer' && <EqualizerView />}
+          {activeTab === 'equalizer' && <EqualizerPage />}
           {activeTab === 'settings' && <SettingsPage />}
         </main>
 

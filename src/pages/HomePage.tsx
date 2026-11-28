@@ -1,5 +1,5 @@
 import { ArrowLeft, Play, RefreshCw, Compass } from 'lucide-react';
-import { Button, Card, Heading, Text } from '@/components/ui';
+import { Button, Card, Heading, MediaCover, Text } from '@/components/ui';
 import { formatTime } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { HomeShelf, ShelfItem, TrackItem } from '@/types/bragi';
@@ -64,10 +64,12 @@ export function HomePage() {
         ) : (
           <>
             <div className="flex flex-col sm:flex-row items-start sm:items-end gap-6">
-              <img
+              <MediaCover
                 src={activeCollection.thumbnail_url}
                 alt={activeCollection.title}
-                className="h-44 w-44 rounded-xl object-cover bg-bg-raised bragi-floating shrink-0"
+                iconSize={36}
+                loading="eager"
+                className="h-44 w-44 rounded-xl bragi-floating shrink-0"
               />
               <div className="space-y-3 min-w-0">
                 <Text as="span" size="xs" tone="accent" weight="medium">
@@ -112,10 +114,11 @@ export function HomePage() {
                     <Text as="span" size="xs" tone="muted" align="right" mono className="w-6">
                       {idx + 1}
                     </Text>
-                    <img
+                    <MediaCover
                       src={track.thumbnail_url}
                       alt={track.title}
-                      className="h-8 w-8 rounded-sm object-cover bg-bg-raised shrink-0"
+                      iconSize={14}
+                      className="h-8 w-8 rounded-sm shrink-0"
                     />
                     <div className="min-w-0 flex-1">
                       <Text
@@ -150,7 +153,9 @@ export function HomePage() {
       <div className="flex items-center justify-between gap-4">
         <div>
           <Heading level={1}>
-            {auth.is_logged_in && auth.account_name
+            {auth.is_logged_in &&
+            auth.account_name &&
+            auth.account_name !== 'Google Account'
               ? `${getGreeting()}, ${auth.account_name}`
               : getGreeting()}
           </Heading>
@@ -248,11 +253,12 @@ function ShelfSection({
                 }`}
               >
                 <div className="relative h-12 w-12 rounded-sm overflow-hidden bg-bg-deep shrink-0">
-                  <img
+                  <MediaCover
                     src={item.thumbnail_url}
                     alt={item.title}
-                    loading="lazy"
-                    className="bragi-media-card-img h-full w-full object-cover"
+                    iconSize={18}
+                    className="h-full w-full"
+                    imgClassName="bragi-media-card-img"
                   />
                   <span className="bragi-media-card-play absolute inset-0 bg-black/55 flex items-center justify-center text-white">
                     <Play size={15} strokeWidth={2} className="translate-x-[1px]" />
@@ -291,18 +297,13 @@ function ShelfSection({
                 }`}
               >
                 <div className="relative aspect-square w-full rounded-sm overflow-hidden bg-bg-deep mb-2.5">
-                  {item.thumbnail_url ? (
-                    <img
-                      src={item.thumbnail_url}
-                      alt={item.title}
-                      loading="lazy"
-                      className="bragi-media-card-img h-full w-full object-cover"
-                    />
-                  ) : (
-                    <div className="h-full w-full flex items-center justify-center font-mono text-ink-muted">
-                      ᚫ
-                    </div>
-                  )}
+                  <MediaCover
+                    src={item.thumbnail_url}
+                    alt={item.title}
+                    iconSize={28}
+                    className="h-full w-full"
+                    imgClassName="bragi-media-card-img"
+                  />
                   <span className="bragi-media-card-play absolute bottom-2 right-2 h-9 w-9 rounded-full bg-accent text-accent-ink flex items-center justify-center shadow-[0_6px_16px_rgba(0,0,0,0.5)]">
                     <Play size={14} strokeWidth={2} className="translate-x-[1px]" />
                   </span>
