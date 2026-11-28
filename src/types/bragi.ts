@@ -85,8 +85,6 @@ export interface GeneralConfig {
   close_to_tray: boolean;
   start_at_login: boolean;
   resume_last_session: boolean;
-  custom_oauth_client_id: string;
-  custom_oauth_client_secret: string;
 }
 
 export interface AppearanceConfig {
