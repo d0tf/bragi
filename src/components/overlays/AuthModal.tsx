@@ -15,7 +15,7 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { Badge, Button, Heading, IconButton, Text } from '@/components/ui';
+import { Badge, Button, Heading, IconButton, Kbd, Mono, Text } from '@/components/ui';
 import { bragiApi } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 
@@ -179,9 +179,9 @@ export function AuthModal() {
           handleClose();
         }
       }}
-      className="bragi-modal-backdrop fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      className="bragi-modal-backdrop fixed inset-0 z-50 bg-bg-deep/80 flex items-center justify-center p-4"
     >
-      <div className="bragi-modal-panel bragi-floating w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-2xl bg-bg-card p-6 space-y-5">
+      <div className="bragi-modal-panel bragi-floating w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-lg bg-bg-card p-6 space-y-5">
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
             <Heading level={2}>
@@ -200,30 +200,30 @@ export function AuthModal() {
 
         {auth.is_logged_in ? (
           <div className="space-y-4">
-            <div className="rounded-xl bg-bg-raised border border-border-hairline p-4 flex items-center justify-between gap-3">
+            <div className="rounded-lg bg-bg-raised bragi-surface p-4 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 {auth.avatar_url ? (
                   <img
                     src={auth.avatar_url}
                     alt={auth.account_name ?? 'Account'}
-                    className="h-10 w-10 rounded-full object-cover shrink-0 border border-border-strong"
+                    className="h-10 w-10 rounded-full object-cover shrink-0 bragi-surface"
                   />
                 ) : (
-                  <div className="h-10 w-10 rounded-full bg-bg-card border border-border-hairline flex items-center justify-center text-ink-secondary shrink-0">
+                  <div className="h-10 w-10 rounded-full bg-bg-card bragi-surface flex items-center justify-center text-ink-secondary shrink-0">
                     <User size={18} strokeWidth={1.75} />
                   </div>
                 )}
                 <div className="min-w-0">
-                  <Text size="sm" weight="medium" tone="primary" truncate>
-                    {auth.account_name ?? 'YouTube Music Account'}
+                  <Text size="md" weight="medium" tone="primary" truncate>
+                    {auth.account_name ?? 'YouTube Music account'}
                   </Text>
-                  <Text size="xs" tone="muted" truncate>
-                    {auth.account_handle ?? 'Synced directly with YouTube Music'}
+                  <Text size="sm" tone="secondary" truncate>
+                    {auth.account_handle ?? 'Connected to YouTube Music'}
                   </Text>
                 </div>
               </div>
               <Badge variant="moss">
-                <ShieldCheck size={11} strokeWidth={1.75} />
+                <ShieldCheck size={12} strokeWidth={1.75} />
                 Active
               </Badge>
             </div>
@@ -240,36 +240,36 @@ export function AuthModal() {
         ) : (
           <div className="space-y-4">
             {waitingPopup ? (
-              <div className="rounded-xl bg-bg-deep border border-accent/35 p-5 text-center space-y-2.5">
+              <div className="rounded-lg bg-bg-deep bragi-surface p-5 text-center space-y-2.5">
                 <div className="flex justify-center">
                   <span className="h-5 w-5 rounded-full border-2 border-accent border-t-transparent animate-spin" />
                 </div>
                 <Text size="sm" weight="medium" tone="primary">
                   Waiting for YouTube Music sign-in...
                 </Text>
-                <Text size="xs" tone="secondary">
-                  Finish signing in inside the popup window. Bragi will capture your session into
-                  Windows Credential Manager and close the popup automatically.
+                <Text size="sm" tone="secondary">
+                  Finish signing in inside the popup window. Bragi saves your session to Windows
+                  Credential Manager and closes the window automatically.
                 </Text>
               </div>
             ) : (
-              <div className="rounded-xl bg-bg-raised/80 border border-border-hairline p-4 space-y-1.5">
+              <div className="rounded-lg bg-bg-raised bragi-surface p-4 space-y-1.5">
                 <div className="flex items-center gap-2">
                   <ShieldCheck size={14} strokeWidth={1.75} className="text-moss shrink-0" />
-                  <Text as="span" size="xs" weight="medium" tone="primary">
-                    One-time sign-in — Zero Background Browser
+                  <Text as="span" size="sm" weight="medium" tone="primary">
+                    One-time sign-in
                   </Text>
                 </div>
-                <Text size="xs" tone="secondary">
-                  Opens an isolated sign-in window that closes immediately once your session is
-                  saved in Windows Credential Manager. Bragi stays 100% native UI + Pure-Rust audio.
+                <Text size="sm" tone="secondary">
+                  Opens an isolated sign-in window that closes right after saving your session in
+                  Windows Credential Manager.
                 </Text>
               </div>
             )}
 
             {error && (
-              <div className="rounded-lg bg-ember-subtle border border-ember/30 p-3">
-                <Text size="xs" tone="ember">
+              <div className="rounded-md bg-ember-soft p-3">
+                <Text size="sm" tone="ember">
                   {error}
                 </Text>
               </div>
@@ -308,33 +308,49 @@ export function AuthModal() {
               </button>
 
               {showCookieFallback && (
-                <div className="rounded-xl bg-bg-deep border border-border-hairline p-4 space-y-3.5">
-                  {/* Method switcher + quick open link */}
+                <div className="rounded-lg bg-bg-deep bragi-surface p-4 space-y-3.5">
+                  {/* Method switcher (neutral selection, never crimson) + quick open link */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="inline-flex rounded-lg bg-bg-card border border-border-hairline p-0.5">
+                    <div className="inline-flex rounded-md bg-bg-card bragi-surface p-0.5">
                       <button
                         type="button"
+                        aria-pressed={cookieTab === 'file'}
                         onClick={() => setCookieTab('file')}
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                        className={`px-2.5 py-1.5 rounded-sm flex items-center gap-1.5 cursor-pointer ${
                           cookieTab === 'file'
-                            ? 'bg-accent text-accent-ink'
+                            ? 'bg-bg-hover text-ink-primary'
                             : 'text-ink-secondary hover:text-ink-primary'
                         }`}
                       >
-                        <FileUp size={12} strokeWidth={1.75} />
-                        Import cookies.txt
+                        <FileUp size={13} strokeWidth={1.75} />
+                        <Text
+                          as="span"
+                          size="xs"
+                          weight="medium"
+                          tone={cookieTab === 'file' ? 'primary' : 'secondary'}
+                        >
+                          Import cookies.txt
+                        </Text>
                       </button>
                       <button
                         type="button"
+                        aria-pressed={cookieTab === 'devtools'}
                         onClick={() => setCookieTab('devtools')}
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1.5 cursor-pointer ${
+                        className={`px-2.5 py-1.5 rounded-sm flex items-center gap-1.5 cursor-pointer ${
                           cookieTab === 'devtools'
-                            ? 'bg-accent text-accent-ink'
+                            ? 'bg-bg-hover text-ink-primary'
                             : 'text-ink-secondary hover:text-ink-primary'
                         }`}
                       >
-                        <Terminal size={12} strokeWidth={1.75} />
-                        No Extension (DevTools)
+                        <Terminal size={13} strokeWidth={1.75} />
+                        <Text
+                          as="span"
+                          size="xs"
+                          weight="medium"
+                          tone={cookieTab === 'devtools' ? 'primary' : 'secondary'}
+                        >
+                          No extension (DevTools)
+                        </Text>
                       </button>
                     </div>
 
@@ -343,61 +359,57 @@ export function AuthModal() {
                       size="sm"
                       onClick={() => void openUrl(YTM_WEB_URL)}
                     >
-                      <ExternalLink size={12} strokeWidth={1.75} />
+                      <ExternalLink size={13} strokeWidth={1.75} />
                       Open YouTube Music
                     </Button>
                   </div>
 
                   {cookieTab === 'file' ? (
                     <div className="space-y-3">
-                      <ol className="space-y-2 text-[12px] text-ink-secondary leading-relaxed">
+                      <ol className="space-y-2 text-[13px] text-ink-secondary leading-[18px]">
                         <li className="flex gap-2">
-                          <span className="font-mono text-[11px] text-accent shrink-0">1.</span>
+                          <Mono tone="muted" className="shrink-0">1.</Mono>
                           <span>
-                            Open{' '}
-                            <span className="font-mono text-ink-primary">music.youtube.com</span> in
-                            Chrome, Edge, or Firefox (Incognito recommended so the session lasts
-                            longer) and sign in.
+                            Open <Mono tone="primary">music.youtube.com</Mono> in Chrome, Edge, or
+                            Firefox and sign in.
                           </span>
                         </li>
                         <li className="flex gap-2">
-                          <span className="font-mono text-[11px] text-accent shrink-0">2.</span>
+                          <Mono tone="muted" className="shrink-0">2.</Mono>
                           <span className="space-y-1.5">
                             <span className="block">
-                              Export a <span className="font-mono text-ink-primary">cookies.txt</span>{' '}
-                              file using the open-source{' '}
+                              Export a <Mono tone="primary">cookies.txt</Mono> file using{' '}
                               <span className="text-ink-primary font-medium">
                                 Get cookies.txt LOCALLY
-                              </span>{' '}
-                              extension:
+                              </span>
+                              :
                             </span>
                             <span className="flex flex-wrap gap-2">
                               <button
                                 type="button"
                                 onClick={() => void openUrl(CHROME_COOKIES_EXT_URL)}
-                                className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline cursor-pointer"
+                                className="inline-flex items-center gap-1 text-[12px] text-ink-primary underline underline-offset-2 hover:text-ink-secondary cursor-pointer"
                               >
                                 Chrome / Edge Web Store
-                                <ExternalLink size={10} strokeWidth={1.75} />
+                                <ExternalLink size={11} strokeWidth={1.75} />
                               </button>
                               <span className="text-ink-muted">·</span>
                               <button
                                 type="button"
                                 onClick={() => void openUrl(FIREFOX_COOKIES_EXT_URL)}
-                                className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline cursor-pointer"
+                                className="inline-flex items-center gap-1 text-[12px] text-ink-primary underline underline-offset-2 hover:text-ink-secondary cursor-pointer"
                               >
                                 Firefox Add-ons
-                                <ExternalLink size={10} strokeWidth={1.75} />
+                                <ExternalLink size={11} strokeWidth={1.75} />
                               </button>
                             </span>
                           </span>
                         </li>
                         <li className="flex gap-2">
-                          <span className="font-mono text-[11px] text-accent shrink-0">3.</span>
+                          <Mono tone="muted" className="shrink-0">3.</Mono>
                           <span>
-                            Click the button below to import the downloaded{' '}
-                            <span className="font-mono text-ink-primary">.txt</span> file — Bragi
-                            connects immediately.
+                            Import the downloaded <Mono tone="primary">.txt</Mono> file below to
+                            connect immediately.
                           </span>
                         </li>
                       </ol>
@@ -417,50 +429,39 @@ export function AuthModal() {
                           loading={loading}
                           onClick={() => fileInputRef.current?.click()}
                         >
-                          <FileUp size={13} strokeWidth={1.75} />
-                          Import cookies.txt File
+                          <FileUp size={14} strokeWidth={1.75} />
+                          Import cookies.txt
                         </Button>
                       </div>
                     </div>
                   ) : (
                     <div className="space-y-3">
-                      <ol className="space-y-2 text-[12px] text-ink-secondary leading-relaxed">
+                      <ol className="space-y-2 text-[13px] text-ink-secondary leading-[18px]">
                         <li className="flex gap-2">
-                          <span className="font-mono text-[11px] text-accent shrink-0">1.</span>
+                          <Mono tone="muted" className="shrink-0">1.</Mono>
                           <span>
-                            Open{' '}
-                            <span className="font-mono text-ink-primary">music.youtube.com</span>{' '}
-                            while signed in, then press{' '}
-                            <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm bg-bg-card border border-border-hairline text-ink-primary">
-                              F12
-                            </kbd>{' '}
-                            and open the <span className="text-ink-primary font-medium">Network</span>{' '}
-                            tab.
+                            Open <Mono tone="primary">music.youtube.com</Mono> while signed in,
+                            press <Kbd>F12</Kbd>, and open the{' '}
+                            <span className="text-ink-primary font-medium">Network</span> tab.
                           </span>
                         </li>
                         <li className="flex gap-2">
-                          <span className="font-mono text-[11px] text-accent shrink-0">2.</span>
+                          <Mono tone="muted" className="shrink-0">2.</Mono>
                           <span>
-                            Type <span className="font-mono text-ink-primary">browse</span> in the
-                            filter box and press{' '}
-                            <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm bg-bg-card border border-border-hairline text-ink-primary">
-                              F5
-                            </kbd>{' '}
-                            to reload.
+                            Filter by <Mono tone="primary">browse</Mono> and press <Kbd>F5</Kbd> to
+                            reload.
                           </span>
                         </li>
                         <li className="flex gap-2">
-                          <span className="font-mono text-[11px] text-accent shrink-0">3.</span>
+                          <Mono tone="muted" className="shrink-0">3.</Mono>
                           <span>
-                            Right-click any <span className="font-mono text-ink-primary">browse</span>{' '}
-                            request → <span className="text-ink-primary font-medium">Copy</span> →{' '}
-                            <span className="text-ink-primary font-medium">Copy as cURL</span> (cmd,
-                            bash, PowerShell, or fetch all work).
+                            Right-click any <Mono tone="primary">browse</Mono> request → Copy → Copy
+                            as cURL.
                           </span>
                         </li>
                         <li className="flex gap-2">
-                          <span className="font-mono text-[11px] text-accent shrink-0">4.</span>
-                          <span>Click the 1-click button below to paste and connect:</span>
+                          <Mono tone="muted" className="shrink-0">4.</Mono>
+                          <span>Paste from clipboard and connect:</span>
                         </li>
                       </ol>
 
@@ -471,22 +472,21 @@ export function AuthModal() {
                           loading={loading}
                           onClick={handlePasteAndConnect}
                         >
-                          <ClipboardPaste size={13} strokeWidth={1.75} />
-                          Paste from Clipboard &amp; Connect
+                          <ClipboardPaste size={14} strokeWidth={1.75} />
+                          Paste from clipboard &amp; connect
                         </Button>
                       </div>
 
-                      <div className="space-y-2 pt-1 border-t border-border-hairline">
+                      <div className="space-y-2 pt-2 border-t border-hairline">
                         <Text size="xs" tone="muted">
-                          Or paste manually below (Cookie header, cURL, PowerShell, fetch, or
-                          cookies.txt):
+                          Or paste manually (Cookie header, cURL, PowerShell, fetch, or cookies.txt):
                         </Text>
                         <textarea
                           value={cookieInput}
                           onChange={(e) => setCookieInput(e.target.value)}
                           rows={2}
-                          placeholder="Paste copied cURL / Cookie / cookies.txt here..."
-                          className="w-full rounded-lg bg-bg-card border border-border-hairline focus:border-accent/60 focus:outline-none p-2.5 font-mono text-[11px] text-ink-primary placeholder:text-ink-muted resize-none"
+                          placeholder="Paste copied cURL, Cookie header, or cookies.txt..."
+                          className="w-full rounded-md bg-bg-card bragi-inset-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent p-2.5 font-mono text-[12px] text-ink-primary placeholder:text-ink-muted resize-none"
                         />
                         <div className="flex justify-end">
                           <Button
@@ -496,7 +496,7 @@ export function AuthModal() {
                             disabled={!cookieInput.trim()}
                             onClick={() => void submitCookiePayload(cookieInput)}
                           >
-                            Connect Manually
+                            Connect manually
                           </Button>
                         </div>
                       </div>

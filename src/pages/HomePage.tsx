@@ -1,6 +1,21 @@
-import { ArrowLeft, Play, RefreshCw, Compass } from 'lucide-react';
-import { Button, Card, Heading, MediaCover, Text } from '@/components/ui';
-import { formatTime } from '@/lib/tauri';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, MoreHorizontal, Play, RefreshCw } from 'lucide-react';
+import {
+  Button,
+  Card,
+  Display,
+  Heading,
+  IconButton,
+  Label,
+  MediaCard,
+  MediaCover,
+  Mono,
+  PlayButton,
+  Text,
+  TrackListHeader,
+  TrackRow,
+} from '@/components/ui';
+import { AsciiField } from '@/components/ui/AsciiField';
 import { useAppStore } from '@/stores/appStore';
 import type { HomeShelf, ShelfItem, TrackItem } from '@/types/bragi';
 
@@ -11,32 +26,68 @@ function getGreeting(): string {
   return 'Good evening';
 }
 
+function getTimeEyebrow(): string {
+  const now = new Date();
+  const weekday = now.toLocaleDateString('en-US', { weekday: 'long' });
+  const h = now.getHours();
+  const part =
+    h < 5 ? 'late night' : h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night';
+  return `${weekday} ${part}`;
+}
+
+function shelfItemToTrack(item: ShelfItem): TrackItem {
+  const cleanArtist = (item.subtitle || 'Unknown artist')
+    .replace(/^(Song|Video|Single|Episode|Track)\s*[•·]\s*/i, '')
+    .trim();
+  return {
+    video_id: item.video_id ?? item.id,
+    title: item.title,
+    artist: cleanArtist || 'Unknown artist',
+    duration_secs: item.duration_secs ?? 0,
+    thumbnail_url: item.thumbnail_url,
+  };
+}
+
 export function HomePage() {
   const homeShelves = useAppStore((s) => s.homeShelves);
   const homeLoading = useAppStore((s) => s.homeLoading);
+  const libraryData = useAppStore((s) => s.libraryData);
   const activeCollection = useAppStore((s) => s.activeCollection);
   const collectionLoading = useAppStore((s) => s.collectionLoading);
   const auth = useAppStore((s) => s.auth);
   const player = useAppStore((s) => s.player);
 
   const loadHome = useAppStore((s) => s.loadHome);
+  const loadLibrary = useAppStore((s) => s.loadLibrary);
   const openCollection = useAppStore((s) => s.openCollection);
   const closeCollection = useAppStore((s) => s.closeCollection);
   const playTrack = useAppStore((s) => s.playTrack);
+  const togglePlayPause = useAppStore((s) => s.togglePlayPause);
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [menuOpen]);
+
+  const resumeTrack = useMemo<TrackItem | null>(() => {
+    if (player.current_track) return player.current_track;
+    if (libraryData?.local_recent[0]) return libraryData.local_recent[0];
+    if (libraryData?.history[0]) return libraryData.history[0];
+    return null;
+  }, [player.current_track, libraryData]);
 
   const handleShelfItemClick = (item: ShelfItem) => {
     if (item.kind === 'track' && item.video_id) {
-      const cleanArtist = (item.subtitle || 'Unknown Artist')
-        .replace(/^(Song|Video|Single|Episode|Track)\s*[•·]\s*/i, '')
-        .trim();
-      const clickedTrack: TrackItem = {
-        video_id: item.video_id,
-        title: item.title,
-        artist: cleanArtist || 'Unknown Artist',
-        duration_secs: item.duration_secs ?? 0,
-        thumbnail_url: item.thumbnail_url,
-      };
-      // Start an automatic YouTube Music Radio queue seeded from this exact track
+      const clickedTrack = shelfItemToTrack(item);
       void playTrack(clickedTrack, [clickedTrack], 0);
     } else {
       void openCollection(item.id, item.kind);
@@ -46,17 +97,17 @@ export function HomePage() {
   // Collection detail drill-down view
   if (activeCollection || collectionLoading) {
     return (
-      <div className="p-6 max-w-[1220px] mx-auto space-y-6">
+      <div className="p-8 max-w-[1280px] mx-auto space-y-6 pb-12">
         <Button variant="ghost" size="sm" onClick={closeCollection}>
-          <ArrowLeft size={14} strokeWidth={1.75} />
-          Back to Home
+          <ArrowLeft size={15} strokeWidth={1.75} />
+          Back to home
         </Button>
 
         {collectionLoading || !activeCollection ? (
-          <div className="py-20 flex flex-col items-center gap-3">
+          <div className="py-24 flex flex-col items-center gap-3">
             <span className="h-6 w-6 rounded-full border-2 border-accent border-t-transparent animate-spin" />
-            <Text size="sm" tone="muted">
-              Loading collection...
+            <Text size="sm" tone="secondary">
+              Loading tracks...
             </Text>
           </div>
         ) : (
@@ -70,13 +121,17 @@ export function HomePage() {
                 className="h-44 w-44 rounded-xl bragi-floating shrink-0"
               />
               <div className="space-y-3 min-w-0">
-                <Text as="span" size="xs" tone="accent" weight="medium">
-                  {activeCollection.kind.toUpperCase()}
-                </Text>
+                <Label>{activeCollection.kind}</Label>
                 <Heading level={1}>{activeCollection.title}</Heading>
-                <Text size="sm" tone="secondary">
-                  {activeCollection.subtitle} · {activeCollection.tracks.length} tracks
-                </Text>
+                <div className="flex items-center gap-2">
+                  <Text as="span" size="sm" tone="secondary">
+                    {activeCollection.subtitle}
+                  </Text>
+                  <Text as="span" size="sm" tone="muted">
+                    ·
+                  </Text>
+                  <Mono tone="muted">{activeCollection.tracks.length} tracks</Mono>
+                </div>
                 {activeCollection.tracks.length > 0 && (
                   <Button
                     variant="primary"
@@ -88,54 +143,30 @@ export function HomePage() {
                       )
                     }
                   >
-                    <Play size={14} strokeWidth={2} />
-                    Play All
+                    <Play size={14} fill="currentColor" strokeWidth={0} />
+                    Play all
                   </Button>
                 )}
               </div>
             </div>
 
-            <Card padding="sm" className="divide-y divide-border-hairline">
+            <Card padding="sm" className="space-y-1">
+              <TrackListHeader />
               {activeCollection.tracks.map((track, idx) => {
                 const isCurrent = player.current_track?.video_id === track.video_id;
                 return (
-                  <button
+                  <TrackRow
                     key={`${track.video_id}-${idx}`}
-                    type="button"
-                    onClick={() =>
-                      void playTrack(track, activeCollection.tracks, idx)
-                    }
-                    className={`bragi-pressable w-full h-12 px-3 rounded-sm flex items-center gap-3 text-left cursor-pointer ${
-                      isCurrent ? 'bg-accent-subtle' : 'hover:bg-bg-raised'
-                    }`}
-                  >
-                    <Text as="span" size="xs" tone="muted" align="right" mono className="w-6">
-                      {idx + 1}
-                    </Text>
-                    <MediaCover
-                      src={track.thumbnail_url}
-                      alt={track.title}
-                      iconSize={14}
-                      className="h-8 w-8 rounded-sm shrink-0"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <Text
-                        as="div"
-                        size="sm"
-                        weight="medium"
-                        tone={isCurrent ? 'accent' : 'primary'}
-                        truncate
-                      >
-                        {track.title}
-                      </Text>
-                      <Text as="div" size="xs" tone="muted" truncate>
-                        {track.artist}
-                      </Text>
-                    </div>
-                    <Text as="span" size="xs" tone="muted" mono>
-                      {track.duration_secs > 0 ? formatTime(track.duration_secs) : ''}
-                    </Text>
-                  </button>
+                    index={idx}
+                    title={track.title}
+                    artist={track.artist}
+                    album={track.album}
+                    durationSecs={track.duration_secs}
+                    thumbnailUrl={track.thumbnail_url}
+                    playing={isCurrent}
+                    paused={!player.is_playing}
+                    onClick={() => void playTrack(track, activeCollection.tracks, idx)}
+                  />
                 );
               })}
             </Card>
@@ -145,67 +176,150 @@ export function HomePage() {
     );
   }
 
-  return (
-    <div className="p-6 max-w-[1560px] mx-auto space-y-8 pb-12">
-      {/* Compact Music-First Header (no oversized Hero card) */}
-      <div className="flex items-center justify-between gap-4">
-        <div>
-          <Heading level={1}>
-            {auth.is_logged_in &&
-            auth.account_name &&
-            auth.account_name !== 'Google Account'
-              ? `${getGreeting()}, ${auth.account_name}`
-              : getGreeting()}
-          </Heading>
-          <Text size="xs" tone="muted">
-            {auth.is_logged_in
-              ? 'Personalized recommendations synced with YouTube Music'
-              : 'Live YouTube Music recommendations, quick picks, and charts'}
-          </Text>
-        </div>
+  const showEmpty = !homeLoading && homeShelves.length === 0;
+  const likedCount = libraryData?.liked_tracks.length ?? 0;
+  const greeting =
+    auth.is_logged_in && auth.account_name && auth.account_name !== 'Google Account'
+      ? `${getGreeting()}, ${auth.account_name}`
+      : getGreeting();
 
-        <Button
-          variant="secondary"
-          size="sm"
-          loading={homeLoading}
-          onClick={() => void loadHome(true)}
-        >
-          <RefreshCw size={13} strokeWidth={1.75} />
-          Refresh
-        </Button>
-      </div>
+  const isResumeCurrent =
+    Boolean(resumeTrack) && player.current_track?.video_id === resumeTrack?.video_id;
+
+  return (
+    <div className="p-8 max-w-[1280px] mx-auto space-y-8 pb-12">
+      {/* Hero with Aurora AsciiField on the right ~55% (DESIGN.md §8) */}
+      {!showEmpty && (
+        <section className="relative min-h-[208px] rounded-lg overflow-hidden flex flex-col justify-between gap-6 py-4">
+          <div className="absolute inset-y-0 right-0 w-[58%] pointer-events-none">
+            <AsciiField mode="aurora" mask="hero" />
+          </div>
+
+          <div className="relative z-10 flex items-start justify-between gap-4">
+            <Label>{getTimeEyebrow()}</Label>
+            <div className="relative" ref={menuRef}>
+              <IconButton
+                label="More options"
+                size="sm"
+                onClick={() => setMenuOpen((v) => !v)}
+              >
+                <MoreHorizontal size={16} strokeWidth={1.75} />
+              </IconButton>
+              {menuOpen && (
+                <div className="bragi-menu-enter bragi-floating absolute right-0 top-9 w-44 rounded-lg bg-bg-card p-1.5 z-30">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void loadHome(true);
+                      void loadLibrary(true);
+                    }}
+                    className="bragi-pressable w-full px-2.5 py-2 rounded-md flex items-center gap-2 text-left text-ink-secondary hover:bg-bg-raised hover:text-ink-primary cursor-pointer"
+                  >
+                    <RefreshCw
+                      size={14}
+                      strokeWidth={1.75}
+                      className={homeLoading ? 'animate-spin' : ''}
+                    />
+                    <Text as="span" size="sm" tone="primary">
+                      Refresh home
+                    </Text>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="relative z-10 flex flex-col md:flex-row md:items-end justify-between gap-6">
+            <div className="space-y-2 min-w-0">
+              <Display className="truncate">{greeting}</Display>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Text as="span" size="sm" tone="secondary">
+                  {auth.is_logged_in
+                    ? 'Synced with YouTube Music'
+                    : 'Recommendations, quick picks, and charts'}
+                </Text>
+                {auth.is_logged_in && likedCount > 0 && (
+                  <>
+                    <Text as="span" size="sm" tone="muted">
+                      ·
+                    </Text>
+                    <Mono tone="secondary">{likedCount} liked songs</Mono>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {resumeTrack && (
+              <div className="rounded-lg bg-bg-card bragi-surface p-3 flex items-center gap-3 w-full md:w-[310px] shrink-0">
+                <MediaCover
+                  src={resumeTrack.thumbnail_url}
+                  alt={resumeTrack.title}
+                  iconSize={18}
+                  loading="eager"
+                  className="h-11 w-11 rounded-sm shrink-0"
+                />
+                <div className="min-w-0 flex-1">
+                  <Label>Resume</Label>
+                  <Text as="div" size="md" weight="medium" tone="primary" truncate>
+                    {resumeTrack.title}
+                  </Text>
+                  <Text as="div" size="sm" tone="secondary" truncate>
+                    {resumeTrack.artist}
+                  </Text>
+                </div>
+                <PlayButton
+                  size="sm"
+                  playing={isResumeCurrent && player.is_playing}
+                  loading={isResumeCurrent && player.is_buffering}
+                  label={isResumeCurrent && player.is_playing ? 'Pause' : `Play ${resumeTrack.title}`}
+                  onClick={() => {
+                    if (isResumeCurrent) {
+                      void togglePlayPause();
+                    } else {
+                      void playTrack(resumeTrack, [resumeTrack], 0);
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {homeLoading && homeShelves.length === 0 ? (
         <div className="py-24 flex flex-col items-center gap-3">
           <span className="h-6 w-6 rounded-full border-2 border-accent border-t-transparent animate-spin" />
-          <Text size="sm" tone="muted">
-            Loading recommendations from YouTube Music...
+          <Text size="sm" tone="secondary">
+            Loading recommendations...
           </Text>
         </div>
-      ) : homeShelves.length === 0 ? (
-        <Card padding="lg" className="py-14 flex flex-col items-center gap-3 text-center">
-          <div className="h-11 w-11 rounded-xl bg-bg-raised flex items-center justify-center text-ink-muted">
-            <Compass size={20} strokeWidth={1.75} />
+      ) : showEmpty ? (
+        <div className="relative min-h-[340px] rounded-lg overflow-hidden flex flex-col items-center justify-center gap-3 text-center p-8">
+          <AsciiField mode="fjord" mask="radial" />
+          <div className="relative z-10 flex flex-col items-center gap-3">
+            <Heading level={2}>Could not load recommendations</Heading>
+            <Text size="sm" tone="secondary">
+              Check your connection and try refreshing.
+            </Text>
+            <Button variant="primary" size="sm" onClick={() => void loadHome(true)}>
+              Try again
+            </Button>
           </div>
-          <Heading level={3}>Could not load recommendations</Heading>
-          <Text size="sm" tone="muted">
-            Check your internet connection and try refreshing.
-          </Text>
-          <Button variant="primary" size="sm" onClick={() => void loadHome(true)}>
-            Try Again
-          </Button>
-        </Card>
+        </div>
       ) : (
         <div className="space-y-8">
           {homeShelves.map((shelf, sIdx) => (
             <ShelfSection
               key={`${shelf.title}-${sIdx}`}
               shelf={shelf}
-              compactTrackGrid={
-                sIdx === 0 && shelf.items.every((i) => i.kind === 'track')
-              }
+              quickPicks={sIdx === 0 && shelf.items.every((i) => i.kind === 'track')}
               currentVideoId={player.current_track?.video_id ?? null}
-              onSelect={(item) => handleShelfItemClick(item)}
+              isPlaying={player.is_playing}
+              onSelect={handleShelfItemClick}
+              onPlayAll={(tracks) => {
+                if (tracks.length > 0) void playTrack(tracks[0], tracks, 0);
+              }}
             />
           ))}
         </div>
@@ -216,113 +330,97 @@ export function HomePage() {
 
 function ShelfSection({
   shelf,
-  compactTrackGrid,
+  quickPicks,
   currentVideoId,
+  isPlaying,
   onSelect,
+  onPlayAll,
 }: {
   shelf: HomeShelf;
-  compactTrackGrid: boolean;
+  quickPicks: boolean;
   currentVideoId: string | null;
+  isPlaying: boolean;
   onSelect: (item: ShelfItem) => void;
+  onPlayAll: (tracks: TrackItem[]) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (quickPicks) {
+    const visible = shelf.items.slice(0, 9);
+    const allTracks = shelf.items.filter((i) => i.video_id).map(shelfItemToTrack);
+
+    return (
+      <section className="space-y-3">
+        <div className="flex items-end justify-between gap-4">
+          <div className="space-y-0.5">
+            {shelf.subtitle && <Label>{shelf.subtitle}</Label>}
+            <Heading level={2}>{shelf.title}</Heading>
+          </div>
+          {allTracks.length > 0 && (
+            <Button variant="ghost" size="sm" onClick={() => onPlayAll(allTracks)}>
+              Play all
+            </Button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-3 gap-y-1">
+          {visible.map((item, idx) => {
+            const isCurrent = Boolean(item.video_id && item.video_id === currentVideoId);
+            const track = shelfItemToTrack(item);
+            return (
+              <TrackRow
+                key={`${item.id}-${idx}`}
+                compact
+                title={track.title}
+                artist={track.artist}
+                durationSecs={track.duration_secs}
+                thumbnailUrl={track.thumbnail_url}
+                playing={isCurrent}
+                paused={!isPlaying}
+                onClick={() => onSelect(item)}
+              />
+            );
+          })}
+        </div>
+      </section>
+    );
+  }
+
+  const initialLimit = 6;
+  const visibleItems = expanded ? shelf.items : shelf.items.slice(0, initialLimit);
+  const canExpand = shelf.items.length > initialLimit;
+
   return (
-    <section className="space-y-3">
-      <div>
-        {shelf.subtitle && (
-          <Text as="div" size="xs" tone="muted">
-            {shelf.subtitle}
-          </Text>
+    <section className="space-y-4">
+      <div className="flex items-end justify-between gap-4">
+        <div className="space-y-0.5">
+          {shelf.subtitle && <Label>{shelf.subtitle}</Label>}
+          <Heading level={2}>{shelf.title}</Heading>
+        </div>
+        {canExpand && (
+          <Button variant="ghost" size="sm" onClick={() => setExpanded((v) => !v)}>
+            {expanded ? 'Show less' : 'Show all'}
+          </Button>
         )}
-        <Heading level={2}>{shelf.title}</Heading>
       </div>
 
-      {compactTrackGrid ? (
-        /* Container-aware Quick Picks track grid (never squishes when Up Next is open) */
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,1fr))] gap-2.5">
-          {shelf.items.slice(0, 12).map((item, idx) => {
-            const isCurrent = Boolean(item.video_id && item.video_id === currentVideoId);
-            return (
-              <button
-                key={`${item.id}-${idx}`}
-                type="button"
-                onClick={() => onSelect(item)}
-                className={`group bragi-pressable rounded-xl bg-bg-card bragi-surface p-2.5 flex items-center gap-3 text-left cursor-pointer ${
-                  isCurrent ? 'ring-1 ring-accent/60 bg-bg-raised' : 'hover:bg-bg-raised'
-                }`}
-              >
-                <div className="relative h-14 w-14 rounded-md overflow-hidden bg-bg-deep shrink-0">
-                  <MediaCover
-                    src={item.thumbnail_url}
-                    alt={item.title}
-                    iconSize={18}
-                    className="h-full w-full"
-                    imgClassName="bragi-media-card-img"
-                  />
-                  <span className="bragi-media-card-play absolute inset-0 bg-black/55 flex items-center justify-center text-white">
-                    <Play size={16} strokeWidth={2} className="translate-x-[1px]" />
-                  </span>
-                </div>
-                <div className="min-w-0 flex-1">
-                  <Text
-                    as="div"
-                    size="sm"
-                    weight="medium"
-                    tone={isCurrent ? 'accent' : 'primary'}
-                    truncate
-                  >
-                    {item.title}
-                  </Text>
-                  <Text as="div" size="xs" tone="muted" truncate>
-                    {item.subtitle}
-                  </Text>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-        /* Spacious container-aware cover grid (always >= 176px per card even with Up Next open) */
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-4">
-          {shelf.items.slice(0, 12).map((item, iIdx) => {
-            const isCurrent = Boolean(item.video_id && currentVideoId === item.video_id);
-            return (
-              <button
-                key={`${item.id}-${iIdx}`}
-                type="button"
-                onClick={() => onSelect(item)}
-                className={`group bragi-pressable rounded-xl bg-bg-card bragi-surface p-3 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-accent ${
-                  isCurrent ? 'ring-1 ring-accent/60 bg-bg-raised' : 'hover:bg-bg-raised'
-                }`}
-              >
-                <div className="relative aspect-square w-full rounded-lg overflow-hidden bg-bg-deep mb-3">
-                  <MediaCover
-                    src={item.thumbnail_url}
-                    alt={item.title}
-                    iconSize={32}
-                    className="h-full w-full"
-                    imgClassName="bragi-media-card-img"
-                  />
-                  <span className="bragi-media-card-play bragi-floating absolute bottom-2.5 right-2.5 h-10 w-10 rounded-full bg-accent-fill text-on-accent flex items-center justify-center">
-                    <Play size={15} strokeWidth={2} className="translate-x-[1px]" />
-                  </span>
-                </div>
-                <Text
-                  as="div"
-                  size="sm"
-                  weight="medium"
-                  tone={isCurrent ? 'accent' : 'primary'}
-                  truncate
-                >
-                  {item.title}
-                </Text>
-                <Text as="div" size="xs" tone="muted" truncate>
-                  {item.subtitle || item.kind}
-                </Text>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
+        {visibleItems.map((item, iIdx) => {
+          const isCurrent = Boolean(item.video_id && currentVideoId === item.video_id);
+          return (
+            <MediaCard
+              key={`${item.id}-${iIdx}`}
+              title={item.title}
+              subtitle={item.subtitle || item.kind}
+              thumbnailUrl={item.thumbnail_url}
+              playing={isCurrent}
+              paused={!isPlaying}
+              rounded={item.kind === 'artist' ? 'circle' : 'square'}
+              onClick={() => onSelect(item)}
+            />
+          );
+        })}
+      </div>
     </section>
   );
 }

@@ -1,12 +1,16 @@
+import { useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
 import {
   Card,
+  Chip,
   Heading,
   IconButton,
   Input,
+  Kbd,
+  Mono,
   SettingRow,
-  Switch,
   Text,
+  Toggle,
 } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
 import type {
@@ -18,14 +22,34 @@ import type {
   ThemeMode,
 } from '@/types/bragi';
 
-const SPONSOR_CATEGORIES = [
-  { id: 'music_offtopic', label: 'Non-Music Sections' },
-  { id: 'sponsor', label: 'Sponsor' },
-  { id: 'intro', label: 'Intro / Intermission' },
-  { id: 'outro', label: 'Outro / Credits' },
-  { id: 'interaction', label: 'Interaction Reminder' },
-  { id: 'selfpromo', label: 'Self-Promotion' },
+type SettingsSectionId =
+  | 'appearance'
+  | 'playback'
+  | 'quality'
+  | 'windows'
+  | 'plugins'
+  | 'about';
+
+const SECTIONS: { id: SettingsSectionId; label: string }[] = [
+  { id: 'appearance', label: 'Appearance' },
+  { id: 'playback', label: 'Playback' },
+  { id: 'quality', label: 'Audio quality' },
+  { id: 'windows', label: 'Windows' },
+  { id: 'plugins', label: 'Plugins' },
+  { id: 'about', label: 'About' },
 ];
+
+const SPONSOR_CATEGORIES = [
+  { id: 'music_offtopic', label: 'Non-music' },
+  { id: 'sponsor', label: 'Sponsor' },
+  { id: 'intro', label: 'Intro' },
+  { id: 'outro', label: 'Outro' },
+  { id: 'interaction', label: 'Reminders' },
+  { id: 'selfpromo', label: 'Self-promo' },
+];
+
+const SELECT_CLASS =
+  'h-9 rounded-md bg-bg-raised bragi-inset-strong px-3 text-[13px] leading-[18px] text-ink-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent cursor-pointer';
 
 export function SettingsPage() {
   const config = useAppStore((s) => s.config);
@@ -33,6 +57,8 @@ export function SettingsPage() {
   const uiZoom = useAppStore((s) => s.uiZoom);
   const stepUiZoom = useAppStore((s) => s.stepUiZoom);
   const resetUiZoom = useAppStore((s) => s.resetUiZoom);
+
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance');
 
   if (!config) return null;
 
@@ -50,575 +76,659 @@ export function SettingsPage() {
     });
   };
 
+  const scrollToSection = (id: SettingsSectionId) => {
+    setActiveSection(id);
+    document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   return (
-    <div className="p-6 max-w-[920px] mx-auto space-y-6 pb-14">
-      <div className="space-y-1">
-        <Heading level={1}>Settings & Plugins</Heading>
+    <div className="p-8 max-w-[1040px] mx-auto pb-16">
+      <div className="space-y-1 mb-8">
+        <Heading level={1}>Settings</Heading>
         <Text size="sm" tone="secondary">
-          Configure Bragi’s theme, Windows integration, and plugins. Do Not Track privacy protection is built-in and always active.
+          Configure appearance, playback, audio quality, Windows behavior, and plugins.
         </Text>
       </div>
 
-      {/* 1. Appearance */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2">
-          <Heading level={3}>Appearance</Heading>
-        </div>
-
-        <SettingRow
-          title="Color Theme"
-          description="Obsidian Dark (pure black surfaces + crisp white ink + Skaldic Crimson accent) or Pure Light."
-          control={
-            <select
-              aria-label="Color Theme"
-              value={config.appearance.theme}
-              onChange={(e) =>
-                patch((d) => {
-                  d.appearance.theme = e.target.value as ThemeMode;
-                  return d;
-                })
-              }
-              className="h-9 rounded-lg bg-bg-raised border border-border-hairline px-3 text-[13px] text-ink-primary"
-            >
-              <option value="skald-dark">Obsidian Dark (Default)</option>
-              <option value="vellum-light">Pure Light</option>
-            </select>
-          }
-        />
-
-        <SettingRow
-          title="Display Zoom"
-          description="Scale the interface cleanly with Ctrl + / Ctrl Shift + (zoom in), Ctrl - (zoom out), or Ctrl 0 (reset)."
-          control={
-            <div className="inline-flex items-center gap-1 rounded-lg bg-bg-raised border border-border-hairline p-1">
-              <IconButton
-                label="Zoom Out (Ctrl -)"
-                size="sm"
-                disabled={uiZoom <= 0.8}
-                onClick={() => stepUiZoom(-0.1)}
-              >
-                <Minus size={13} strokeWidth={2} />
-              </IconButton>
+      <div className="flex flex-col md:flex-row items-start gap-8">
+        {/* Left section list (DESIGN.md §8) */}
+        <nav
+          aria-label="Settings sections"
+          className="w-full md:w-[180px] shrink-0 md:sticky md:top-6 flex md:flex-col gap-1 overflow-x-auto pb-2 md:pb-0"
+        >
+          {SECTIONS.map((sec) => {
+            const active = activeSection === sec.id;
+            return (
               <button
+                key={sec.id}
                 type="button"
-                onClick={resetUiZoom}
-                title="Reset Zoom to 100% (Ctrl 0)"
-                className="h-7 min-w-[54px] px-2 rounded-sm hover:bg-bg-hover font-mono text-[12px] tabular-nums text-ink-primary cursor-pointer"
+                onClick={() => scrollToSection(sec.id)}
+                className={`bragi-pressable h-9 px-3 rounded-md text-left whitespace-nowrap cursor-pointer ${
+                  active
+                    ? 'bg-bg-raised text-ink-primary'
+                    : 'text-ink-secondary hover:bg-bg-card hover:text-ink-primary'
+                }`}
               >
-                {Math.round(uiZoom * 100)}%
-              </button>
-              <IconButton
-                label="Zoom In (Ctrl +)"
-                size="sm"
-                disabled={uiZoom >= 1.5}
-                onClick={() => stepUiZoom(0.1)}
-              >
-                <Plus size={13} strokeWidth={2} />
-              </IconButton>
-            </div>
-          }
-        />
-      </Card>
-
-      {/* 2. Windows System Integration */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2">
-          <Heading level={3}>Windows & Startup</Heading>
-        </div>
-
-        <SettingRow
-          title="Close to System Tray"
-          description="Keep audio playing silently in the Windows System Tray when closing the window."
-          control={
-            <Switch
-              label="Close to System Tray"
-              checked={config.general.close_to_tray}
-              onChange={(v) =>
-                patch((d) => {
-                  d.general.close_to_tray = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Minimize to System Tray"
-          description="Hide the taskbar entry when minimizing Bragi."
-          control={
-            <Switch
-              label="Minimize to System Tray"
-              checked={config.general.minimize_to_tray}
-              onChange={(v) =>
-                patch((d) => {
-                  d.general.minimize_to_tray = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Start at Windows Login"
-          description="Automatically launch Bragi when you sign in to Windows."
-          control={
-            <Switch
-              label="Start at Windows Login"
-              checked={config.general.start_at_login}
-              onChange={(v) =>
-                patch((d) => {
-                  d.general.start_at_login = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-      </Card>
-
-      {/* 3. Plugin: Precise Volume */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2 flex items-center justify-between">
-          <Heading level={3}>Precise Volume</Heading>
-          <Switch
-            label="Enable Precise Volume"
-            checked={config.precise_volume.enabled}
-            onChange={(v) =>
-              patch((d) => {
-                d.precise_volume.enabled = v;
-                return d;
-              })
-            }
-          />
-        </div>
-
-        <SettingRow
-          title="Volume Step (%)"
-          description="Increment applied per mouse-wheel tick, arrow key, or global hotkey."
-          control={
-            <Input
-              type="number"
-              mono
-              min={0.5}
-              max={15}
-              step={0.5}
-              value={config.precise_volume.step_percent}
-              onChange={(e) =>
-                patch((d) => {
-                  d.precise_volume.step_percent = Math.max(
-                    0.5,
-                    Math.min(15, Number(e.target.value) || 1),
-                  );
-                  return d;
-                })
-              }
-              className="w-24 text-right"
-            />
-          }
-        />
-
-        <SettingRow
-          title="Perceptual Exponential Curve"
-          description="Gives smoother, finer volume steps in the quiet 1%–25% range for late-night listening."
-          control={
-            <Switch
-              label="Perceptual Exponential Curve"
-              checked={config.precise_volume.exponential_curve}
-              onChange={(v) =>
-                patch((d) => {
-                  d.precise_volume.exponential_curve = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Local Arrow Keys (Up / Down)"
-          description="Adjust volume with ArrowUp and ArrowDown whenever the window is focused."
-          control={
-            <Switch
-              label="Local Arrow Keys"
-              checked={config.precise_volume.arrows_shortcut}
-              onChange={(v) =>
-                patch((d) => {
-                  d.precise_volume.arrows_shortcut = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Global Volume Shortcuts"
-          description="Optional Windows global shortcuts (e.g. Ctrl+Alt+Up and Ctrl+Alt+Down)."
-          control={
-            <div className="flex items-center gap-2">
-              <Input
-                mono
-                placeholder="Ctrl+Alt+Up"
-                value={config.precise_volume.global_volume_up}
-                onChange={(e) =>
-                  patch((d) => {
-                    d.precise_volume.global_volume_up = e.target.value;
-                    return d;
-                  })
-                }
-                className="w-36"
-              />
-              <Input
-                mono
-                placeholder="Ctrl+Alt+Down"
-                value={config.precise_volume.global_volume_down}
-                onChange={(e) =>
-                  patch((d) => {
-                    d.precise_volume.global_volume_down = e.target.value;
-                    return d;
-                  })
-                }
-                className="w-36"
-              />
-            </div>
-          }
-        />
-      </Card>
-
-      {/* 4. Plugin: Quality Changer & Resilience */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2">
-          <Heading level={3}>Quality Changer & Stream Engine</Heading>
-        </div>
-
-        <SettingRow
-          title="Preferred Stream Quality"
-          description="Select target adaptive audio bitrate (also switchable live from the Player Bar)."
-          control={
-            <select
-              aria-label="Preferred Stream Quality"
-              value={config.quality_changer.preference}
-              onChange={(e) =>
-                patch((d) => {
-                  d.quality_changer.preference = e.target.value as QualityPreference;
-                  return d;
-                })
-              }
-              className="h-9 rounded-lg bg-bg-raised border border-border-hairline px-3 text-[13px] text-ink-primary"
-            >
-              <option value="auto">Auto (Best)</option>
-              <option value="best">Best Available</option>
-              <option value="high">High (~160 kbps)</option>
-              <option value="medium">Medium (~128 kbps)</option>
-              <option value="low">Low (Data Saver)</option>
-            </select>
-          }
-        />
-
-        <SettingRow
-          title="Preferred Audio Codec"
-          description="Opus (48 kHz WebM) or AAC-LC (44.1 kHz MP4), both decoded natively in pure Rust."
-          control={
-            <select
-              aria-label="Preferred Audio Codec"
-              value={config.quality_changer.codec_preference}
-              onChange={(e) =>
-                patch((d) => {
-                  d.quality_changer.codec_preference = e.target.value as CodecPreference;
-                  return d;
-                })
-              }
-              className="h-9 rounded-lg bg-bg-raised border border-border-hairline px-3 text-[13px] text-ink-primary"
-            >
-              <option value="auto">Auto</option>
-              <option value="opus">Opus (WebM)</option>
-              <option value="aac">AAC (M4A)</option>
-            </select>
-          }
-        />
-
-        <SettingRow
-          title="Optional yt-dlp Fallback"
-          description="Only invoked automatically if YouTube changes stream ciphering and direct RustyPipe extraction fails."
-          control={
-            <Switch
-              label="Optional yt-dlp Fallback"
-              checked={config.quality_changer.yt_dlp_fallback}
-              onChange={(v) =>
-                patch((d) => {
-                  d.quality_changer.yt_dlp_fallback = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-      </Card>
-
-      {/* 5. Plugin: Synced Lyrics (Strictly 2 Providers: LRClib & YouTube Music) */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2 flex items-center justify-between">
-          <Heading level={3}>Synced Lyrics (Apple Music Karaoke Stage)</Heading>
-          <Switch
-            label="Enable Synced Lyrics"
-            checked={config.synced_lyrics.enabled}
-            onChange={(v) =>
-              patch((d) => {
-                d.synced_lyrics.enabled = v;
-                return d;
-              })
-            }
-          />
-        </div>
-
-        <SettingRow
-          title="Primary Lyrics Provider"
-          description="Strictly 2 providers (LRClib & YouTube Music). Automatically falls back to the second provider if not found."
-          control={
-            <select
-              aria-label="Primary Lyrics Provider"
-              value={config.synced_lyrics.preferred_provider}
-              onChange={(e) =>
-                patch((d) => {
-                  d.synced_lyrics.preferred_provider = e.target.value as LyricsProviderId;
-                  return d;
-                })
-              }
-              className="h-9 rounded-lg bg-bg-raised border border-border-hairline px-3 text-[13px] text-ink-primary"
-            >
-              <option value="lrclib">LRClib (Default)</option>
-              <option value="ytmusic">YouTube Music</option>
-            </select>
-          }
-        />
-
-        <SettingRow
-          title="Ambient Album Art Backdrop"
-          description="Soft cover color wash behind the full-stage Karaoke Lyrics view."
-          control={
-            <Switch
-              label="Ambient Album Art Backdrop"
-              checked={config.synced_lyrics.ambient_backdrop}
-              onChange={(v) =>
-                patch((d) => {
-                  d.synced_lyrics.ambient_backdrop = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Show Line Timecodes"
-          description="Display [mm:ss] timestamps alongside synchronized lines."
-          control={
-            <Switch
-              label="Show Line Timecodes"
-              checked={config.synced_lyrics.show_time_codes}
-              onChange={(v) =>
-                patch((d) => {
-                  d.synced_lyrics.show_time_codes = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-      </Card>
-
-      {/* 6. Plugin: SponsorBlock */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2 flex items-center justify-between">
-          <Heading level={3}>SponsorBlock</Heading>
-          <Switch
-            label="Enable SponsorBlock"
-            checked={config.sponsorblock.enabled}
-            onChange={(v) =>
-              patch((d) => {
-                d.sponsorblock.enabled = v;
-                return d;
-              })
-            }
-          />
-        </div>
-
-        <SettingRow
-          title="Skip Categories"
-          description="Automatically jump over non-music intros, outros, and sponsor segments."
-          control={
-            <div className="flex flex-wrap justify-end gap-1.5 max-w-md">
-              {SPONSOR_CATEGORIES.map((c) => {
-                const active = config.sponsorblock.categories.includes(c.id);
-                return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => toggleSponsorCategory(c.id)}
-                    className={`bragi-pressable h-7 px-2.5 rounded-md text-[11px] font-medium border cursor-pointer ${
-                      active
-                        ? 'bg-accent-subtle text-accent border-accent/40'
-                        : 'bg-bg-raised text-ink-muted border-border-hairline hover:text-ink-primary'
-                    }`}
-                  >
-                    {c.label}
-                  </button>
-                );
-              })}
-            </div>
-          }
-        />
-
-        <SettingRow
-          title="Show Undo Skip Toast"
-          description="Display a brief Undo button whenever SponsorBlock skips a segment."
-          control={
-            <Switch
-              label="Show Undo Skip Toast"
-              checked={config.sponsorblock.show_skip_toast}
-              onChange={(v) =>
-                patch((d) => {
-                  d.sponsorblock.show_skip_toast = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-      </Card>
-
-      {/* 7. Plugin: Discord Rich Presence */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2 flex items-center justify-between">
-          <Heading level={3}>Discord Rich Presence</Heading>
-          <Switch
-            label="Enable Discord Rich Presence"
-            checked={config.discord.enabled}
-            onChange={(v) =>
-              patch((d) => {
-                d.discord.enabled = v;
-                return d;
-              })
-            }
-          />
-        </div>
-
-        <SettingRow
-          title="Auto-Reconnect to Discord"
-          description="Automatically retry connecting to the local Discord client every 5 seconds when disconnected."
-          control={
-            <Switch
-              label="Auto-Reconnect to Discord"
-              checked={config.discord.auto_reconnect}
-              onChange={(v) =>
-                patch((d) => {
-                  d.discord.auto_reconnect = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Status Display Text"
-          description="Choose what Discord shows in your member list status."
-          control={
-            <select
-              aria-label="Status Display Text"
-              value={config.discord.status_display_type}
-              onChange={(e) =>
-                patch((d) => {
-                  d.discord.status_display_type = e.target.value as DiscordStatusDisplay;
-                  return d;
-                })
-              }
-              className="h-9 rounded-lg bg-bg-raised border border-border-hairline px-3 text-[13px] text-ink-primary"
-            >
-              <option value="title">Listening to Song Title</option>
-              <option value="artist">Listening to Artist</option>
-              <option value="app">Listening to Bragi</option>
-            </select>
-          }
-        />
-
-        <SettingRow
-          title="Hide Duration Left"
-          description="Hide elapsed/remaining progress bar on Discord."
-          control={
-            <Switch
-              label="Hide Duration Left"
-              checked={config.discord.hide_duration_left}
-              onChange={(v) =>
-                patch((d) => {
-                  d.discord.hide_duration_left = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Show Listen Button"
-          description="Attach a 'Listen on YouTube Music' link button to your Discord activity."
-          control={
-            <Switch
-              label="Show Listen Button"
-              checked={config.discord.show_listen_button}
-              onChange={(v) =>
-                patch((d) => {
-                  d.discord.show_listen_button = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Clear Presence When Paused"
-          description="Automatically clear your Discord activity after music stays paused for the configured timeout."
-          control={
-            <div className="flex items-center gap-3">
-              <div className="flex items-center gap-1.5">
-                <Input
-                  type="number"
-                  mono
-                  min={1}
-                  max={120}
-                  step={1}
-                  disabled={!config.discord.activity_timeout_enabled}
-                  value={Math.max(1, Math.round(config.discord.clear_on_pause_timeout_secs / 60))}
-                  onChange={(e) =>
-                    patch((d) => {
-                      const mins = Math.max(1, Math.min(120, Number(e.target.value) || 10));
-                      d.discord.clear_on_pause_timeout_secs = mins * 60;
-                      return d;
-                    })
-                  }
-                  className="w-20 text-right"
-                />
-                <Text as="span" size="xs" tone="muted">
-                  min
+                <Text
+                  as="span"
+                  size="sm"
+                  weight={active ? 'medium' : 'normal'}
+                  tone={active ? 'primary' : 'secondary'}
+                >
+                  {sec.label}
                 </Text>
-              </div>
-              <Switch
-                label="Clear Presence When Paused"
-                checked={config.discord.activity_timeout_enabled}
-                onChange={(v) =>
-                  patch((d) => {
-                    d.discord.activity_timeout_enabled = v;
-                    return d;
-                  })
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Right settings panels (760px max per DESIGN.md §3 & §8) */}
+        <div className="flex-1 min-w-0 max-w-[760px] w-full space-y-8">
+          {/* 1. Appearance */}
+          <section id="settings-appearance" className="space-y-3 scroll-mt-6">
+            <Heading level={3}>Appearance</Heading>
+            <Card padding="none">
+              <SettingRow
+                title="Theme"
+                description="Switch between Obsidian Dark and Pure Light."
+                control={
+                  <select
+                    aria-label="Theme"
+                    value={config.appearance.theme}
+                    onChange={(e) =>
+                      patch((d) => {
+                        d.appearance.theme = e.target.value as ThemeMode;
+                        return d;
+                      })
+                    }
+                    className={SELECT_CLASS}
+                  >
+                    <option value="skald-dark">Obsidian Dark</option>
+                    <option value="vellum-light">Pure Light</option>
+                  </select>
                 }
               />
-            </div>
-          }
-        />
-      </Card>
+
+              <SettingRow
+                title="Interface zoom"
+                description="Resize the entire window with Ctrl +, Ctrl -, or Ctrl 0."
+                control={
+                  <div className="inline-flex items-center gap-1 rounded-md bg-bg-raised bragi-inset-strong p-0.5">
+                    <IconButton
+                      label="Zoom out (Ctrl -)"
+                      size="sm"
+                      disabled={uiZoom <= 0.8}
+                      onClick={() => stepUiZoom(-0.1)}
+                    >
+                      <Minus size={13} strokeWidth={1.75} />
+                    </IconButton>
+                    <button
+                      type="button"
+                      onClick={resetUiZoom}
+                      title="Reset zoom to 100% (Ctrl 0)"
+                      className="h-7 min-w-[52px] px-2 rounded-sm hover:bg-bg-hover cursor-pointer"
+                    >
+                      <Mono tone="primary">{Math.round(uiZoom * 100)}%</Mono>
+                    </button>
+                    <IconButton
+                      label="Zoom in (Ctrl +)"
+                      size="sm"
+                      disabled={uiZoom >= 1.5}
+                      onClick={() => stepUiZoom(0.1)}
+                    >
+                      <Plus size={13} strokeWidth={1.75} />
+                    </IconButton>
+                  </div>
+                }
+              />
+            </Card>
+          </section>
+
+          {/* 2. Playback */}
+          <section id="settings-playback" className="space-y-3 scroll-mt-6">
+            <Heading level={3}>Playback</Heading>
+            <Card padding="none">
+              <SettingRow
+                title="Auto-discover similar songs"
+                description="When the queue ends, keep playing similar songs."
+                control={
+                  <Toggle
+                    label="Auto-discover similar songs"
+                    checked={config.general.auto_discover_radio}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.general.auto_discover_radio = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Precise volume"
+                description="Adjust volume with the scroll wheel over the player bar."
+                control={
+                  <Toggle
+                    label="Enable precise volume"
+                    checked={config.precise_volume.enabled}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.precise_volume.enabled = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Volume step"
+                description="Percent change applied per scroll tick or shortcut press."
+                control={
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      mono
+                      min={0.5}
+                      max={15}
+                      step={0.5}
+                      value={config.precise_volume.step_percent}
+                      onChange={(e) =>
+                        patch((d) => {
+                          d.precise_volume.step_percent = Math.max(
+                            0.5,
+                            Math.min(15, Number(e.target.value) || 1),
+                          );
+                          return d;
+                        })
+                      }
+                      className="w-20 text-right"
+                    />
+                    <Mono tone="muted">%</Mono>
+                  </div>
+                }
+              />
+
+              <SettingRow
+                title="Perceptual volume curve"
+                description="Gives finer steps at low volume for quiet listening."
+                control={
+                  <Toggle
+                    label="Perceptual volume curve"
+                    checked={config.precise_volume.exponential_curve}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.precise_volume.exponential_curve = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Arrow key volume"
+                description="Use Up and Down arrows to adjust volume while focused."
+                control={
+                  <Toggle
+                    label="Arrow key volume"
+                    checked={config.precise_volume.arrows_shortcut}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.precise_volume.arrows_shortcut = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Global volume shortcuts"
+                description="Optional system-wide shortcuts (for example, Ctrl+Alt+Up)."
+                control={
+                  <div className="flex items-center gap-2">
+                    <Input
+                      mono
+                      placeholder="Ctrl+Alt+Up"
+                      value={config.precise_volume.global_volume_up}
+                      onChange={(e) =>
+                        patch((d) => {
+                          d.precise_volume.global_volume_up = e.target.value;
+                          return d;
+                        })
+                      }
+                      className="w-36"
+                    />
+                    <Input
+                      mono
+                      placeholder="Ctrl+Alt+Down"
+                      value={config.precise_volume.global_volume_down}
+                      onChange={(e) =>
+                        patch((d) => {
+                          d.precise_volume.global_volume_down = e.target.value;
+                          return d;
+                        })
+                      }
+                      className="w-36"
+                    />
+                  </div>
+                }
+              />
+            </Card>
+          </section>
+
+          {/* 3. Audio quality */}
+          <section id="settings-quality" className="space-y-3 scroll-mt-6">
+            <Heading level={3}>Audio quality</Heading>
+            <Card padding="none">
+              <SettingRow
+                title="Preferred stream quality"
+                description="Target audio bitrate; also switchable live from the player bar."
+                control={
+                  <select
+                    aria-label="Preferred stream quality"
+                    value={config.quality_changer.preference}
+                    onChange={(e) =>
+                      patch((d) => {
+                        d.quality_changer.preference = e.target.value as QualityPreference;
+                        return d;
+                      })
+                    }
+                    className={SELECT_CLASS}
+                  >
+                    <option value="auto">Auto (Best)</option>
+                    <option value="best">Best available</option>
+                    <option value="high">High (160 kbps)</option>
+                    <option value="medium">Medium (128 kbps)</option>
+                    <option value="low">Data saver</option>
+                  </select>
+                }
+              />
+
+              <SettingRow
+                title="Preferred codec"
+                description="Choose Opus (48 kHz) or AAC (44.1 kHz)."
+                control={
+                  <select
+                    aria-label="Preferred codec"
+                    value={config.quality_changer.codec_preference}
+                    onChange={(e) =>
+                      patch((d) => {
+                        d.quality_changer.codec_preference = e.target.value as CodecPreference;
+                        return d;
+                      })
+                    }
+                    className={SELECT_CLASS}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="opus">Opus</option>
+                    <option value="aac">AAC</option>
+                  </select>
+                }
+              />
+
+              <SettingRow
+                title="yt-dlp fallback"
+                description="Use a local yt-dlp binary if direct stream resolution fails."
+                control={
+                  <Toggle
+                    label="yt-dlp fallback"
+                    checked={config.quality_changer.yt_dlp_fallback}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.quality_changer.yt_dlp_fallback = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+            </Card>
+          </section>
+
+          {/* 4. Windows */}
+          <section id="settings-windows" className="space-y-3 scroll-mt-6">
+            <Heading level={3}>Windows</Heading>
+            <Card padding="none">
+              <SettingRow
+                title="Close to system tray"
+                description="Keep music playing when you close the window."
+                control={
+                  <Toggle
+                    label="Close to system tray"
+                    checked={config.general.close_to_tray}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.general.close_to_tray = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Minimize to system tray"
+                description="Hide the taskbar button when you minimize Bragi."
+                control={
+                  <Toggle
+                    label="Minimize to system tray"
+                    checked={config.general.minimize_to_tray}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.general.minimize_to_tray = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Start at Windows login"
+                description="Launch Bragi automatically when you sign in to Windows."
+                control={
+                  <Toggle
+                    label="Start at Windows login"
+                    checked={config.general.start_at_login}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.general.start_at_login = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+            </Card>
+          </section>
+
+          {/* 5. Plugins */}
+          <section id="settings-plugins" className="space-y-4 scroll-mt-6">
+            <Heading level={3}>Plugins</Heading>
+
+            {/* Lyrics */}
+            <Card padding="none">
+              <SettingRow
+                title="Synced lyrics"
+                description="Show synchronized lyrics in the full-stage lyrics view."
+                control={
+                  <Toggle
+                    label="Enable synced lyrics"
+                    checked={config.synced_lyrics.enabled}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.synced_lyrics.enabled = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Primary lyrics source"
+                description="Falls back to the second source automatically when a track is missing."
+                control={
+                  <select
+                    aria-label="Primary lyrics source"
+                    value={config.synced_lyrics.preferred_provider}
+                    onChange={(e) =>
+                      patch((d) => {
+                        d.synced_lyrics.preferred_provider = e.target.value as LyricsProviderId;
+                        return d;
+                      })
+                    }
+                    className={SELECT_CLASS}
+                  >
+                    <option value="lrclib">LRCLIB</option>
+                    <option value="ytmusic">YouTube Music</option>
+                  </select>
+                }
+              />
+
+              <SettingRow
+                title="Show line timestamps"
+                description="Display timestamps next to each synchronized lyric line."
+                control={
+                  <Toggle
+                    label="Show line timestamps"
+                    checked={config.synced_lyrics.show_time_codes}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.synced_lyrics.show_time_codes = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+            </Card>
+
+            {/* SponsorBlock */}
+            <Card padding="none">
+              <SettingRow
+                title="SponsorBlock"
+                description="Skip non-music intros, outros, and sponsor segments automatically."
+                control={
+                  <Toggle
+                    label="Enable SponsorBlock"
+                    checked={config.sponsorblock.enabled}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.sponsorblock.enabled = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Skip categories"
+                description="Choose which segments SponsorBlock jumps past."
+                control={
+                  <div className="flex flex-wrap justify-end gap-1.5 max-w-md">
+                    {SPONSOR_CATEGORIES.map((c) => (
+                      <Chip
+                        key={c.id}
+                        selected={config.sponsorblock.categories.includes(c.id)}
+                        onClick={() => toggleSponsorCategory(c.id)}
+                      >
+                        {c.label}
+                      </Chip>
+                    ))}
+                  </div>
+                }
+              />
+
+              <SettingRow
+                title="Show undo toast"
+                description="Offer a brief undo button after skipping a segment."
+                control={
+                  <Toggle
+                    label="Show undo toast"
+                    checked={config.sponsorblock.show_skip_toast}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.sponsorblock.show_skip_toast = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+            </Card>
+
+            {/* Discord Rich Presence */}
+            <Card padding="none">
+              <SettingRow
+                title="Discord Rich Presence"
+                description="Show what you are listening to on your Discord profile."
+                control={
+                  <Toggle
+                    label="Enable Discord Rich Presence"
+                    checked={config.discord.enabled}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.discord.enabled = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Auto-reconnect to Discord"
+                description="Retry connecting every 5 seconds when Discord restarts."
+                control={
+                  <Toggle
+                    label="Auto-reconnect to Discord"
+                    checked={config.discord.auto_reconnect}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.discord.auto_reconnect = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Status display text"
+                description="Choose what appears in your Discord member list status."
+                control={
+                  <select
+                    aria-label="Status display text"
+                    value={config.discord.status_display_type}
+                    onChange={(e) =>
+                      patch((d) => {
+                        d.discord.status_display_type = e.target.value as DiscordStatusDisplay;
+                        return d;
+                      })
+                    }
+                    className={SELECT_CLASS}
+                  >
+                    <option value="title">Song title</option>
+                    <option value="artist">Artist</option>
+                    <option value="app">Bragi</option>
+                  </select>
+                }
+              />
+
+              <SettingRow
+                title="Hide time remaining"
+                description="Remove the elapsed and remaining timer from Discord."
+                control={
+                  <Toggle
+                    label="Hide time remaining"
+                    checked={config.discord.hide_duration_left}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.discord.hide_duration_left = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Show listen button"
+                description="Include a YouTube Music link button on your activity."
+                control={
+                  <Toggle
+                    label="Show listen button"
+                    checked={config.discord.show_listen_button}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.discord.show_listen_button = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Clear when paused"
+                description="Remove your Discord activity after music stays paused."
+                control={
+                  <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        type="number"
+                        mono
+                        min={1}
+                        max={120}
+                        step={1}
+                        disabled={!config.discord.activity_timeout_enabled}
+                        value={Math.max(
+                          1,
+                          Math.round(config.discord.clear_on_pause_timeout_secs / 60),
+                        )}
+                        onChange={(e) =>
+                          patch((d) => {
+                            const mins = Math.max(1, Math.min(120, Number(e.target.value) || 10));
+                            d.discord.clear_on_pause_timeout_secs = mins * 60;
+                            return d;
+                          })
+                        }
+                        className="w-16 text-right"
+                      />
+                      <Mono tone="muted">min</Mono>
+                    </div>
+                    <Toggle
+                      label="Clear when paused"
+                      checked={config.discord.activity_timeout_enabled}
+                      onChange={(v) =>
+                        patch((d) => {
+                          d.discord.activity_timeout_enabled = v;
+                          return d;
+                        })
+                      }
+                    />
+                  </div>
+                }
+              />
+            </Card>
+          </section>
+
+          {/* 6. About */}
+          <section id="settings-about" className="space-y-3 scroll-mt-6">
+            <Heading level={3}>About</Heading>
+            <Card padding="none">
+              <SettingRow
+                title="Bragi"
+                description="Desktop YouTube Music client with built-in privacy protection."
+                control={<Mono tone="secondary">v0.1.0</Mono>}
+              />
+              <SettingRow
+                title="Privacy protection"
+                description="Blocks tracking requests, strips share parameters, and hides SponsorBlock queries with hash prefixes."
+                control={<Mono tone="secondary">Always on</Mono>}
+              />
+              <SettingRow
+                title="Keyboard shortcuts"
+                description="Search, settings, sidebar, zoom, and playback."
+                control={
+                  <div className="flex flex-wrap justify-end gap-1.5">
+                    <Kbd>Ctrl K</Kbd>
+                    <Kbd>Ctrl ,</Kbd>
+                    <Kbd>Ctrl B</Kbd>
+                    <Kbd>Ctrl +/-/0</Kbd>
+                    <Kbd>Space</Kbd>
+                  </div>
+                }
+              />
+            </Card>
+          </section>
+        </div>
+      </div>
     </div>
   );
 }
