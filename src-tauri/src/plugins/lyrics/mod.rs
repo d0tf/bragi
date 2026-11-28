@@ -60,11 +60,12 @@ impl LyricsService {
 
         for provider in order {
             let cache_key = (video_id.to_string(), provider);
-            if let Some(cached) = self.cache.lock().get(&cache_key).cloned() {
-                if cached.is_some() {
-                    return cached;
+            if forced_provider.is_none() {
+                if let Some(cached) = self.cache.lock().get(&cache_key).cloned() {
+                    if cached.is_some() {
+                        return cached;
+                    }
                 }
-                continue;
             }
 
             let fetched = match provider {
@@ -95,8 +96,8 @@ impl LyricsService {
                 }
             };
 
-            self.cache.lock().insert(cache_key, fetched.clone());
             if fetched.is_some() {
+                self.cache.lock().insert(cache_key, fetched.clone());
                 return fetched;
             }
         }

@@ -33,7 +33,7 @@ export function SearchPage() {
   };
 
   return (
-    <div className="p-6 max-w-[1220px] mx-auto space-y-6 pb-10">
+    <div className="p-6 max-w-[1560px] mx-auto space-y-6 pb-10">
       <div className="space-y-1">
         <Heading level={1}>Search</Heading>
         <Text size="sm" tone="secondary">
@@ -141,7 +141,7 @@ export function SearchPage() {
           {collections.length > 0 && (
             <section className="space-y-3">
               <Heading level={2}>Albums & Playlists</Heading>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-4">
                 {collections.map((item, idx) => (
                   <button
                     key={`${item.id}-${idx}`}
@@ -150,13 +150,13 @@ export function SearchPage() {
                       setActiveTab('home');
                       void openCollection(item.id, item.kind);
                     }}
-                    className="group bragi-pressable rounded-xl bg-bg-card bragi-surface p-2 text-left hover:bg-bg-raised cursor-pointer"
+                    className="group bragi-pressable rounded-xl bg-bg-card bragi-surface p-3 text-left hover:bg-bg-raised cursor-pointer"
                   >
-                    <div className="relative aspect-square w-full rounded-sm overflow-hidden bg-bg-deep mb-2">
+                    <div className="relative aspect-square w-full rounded-lg overflow-hidden bg-bg-deep mb-3">
                       <MediaCover
                         src={item.thumbnail_url}
                         alt={item.title}
-                        iconSize={24}
+                        iconSize={28}
                         className="h-full w-full"
                         imgClassName="bragi-media-card-img"
                       />

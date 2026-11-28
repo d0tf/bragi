@@ -10,14 +10,16 @@ import {
   MicVocal,
   Music,
 } from 'lucide-react';
-import { Badge, Button, Heading, IconButton, Text } from '@/components/ui';
+import { Badge, Button, Heading, IconButton, MediaCover, Text } from '@/components/ui';
 import { formatTime } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { LyricLine, LyricsProviderId } from '@/types/bragi';
 
 /**
- * Apple Music-inspired Split Karaoke Stage (Strictly 2 Providers: LRClib & YouTube Music).
- * Uses Emil Kowalski's --ease-drawer @starting-style entrance & eased multi-stop vignette mask.
+ * Custom Bragi Karaoke Stage (Strictly 2 Providers: LRClib & YouTube Music).
+ * - True word-by-word sweep ONLY when real word-level timestamps exist (Enhanced LRC).
+ * - Crisp full-line highlight for line-synced lyrics (YouTube Music / standard LRC) — never fakes mid-word cuts.
+ * - 60fps interpolated playback clock + zero-GPU-blur ambient wash.
  */
 export function LyricsStage() {
   const open = useAppStore((s) => s.lyricsOpen);
@@ -35,12 +37,41 @@ export function LyricsStage() {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const lineRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const [userScrolled, setUserScrolled] = useState(false);
+  const [selectedProvider, setSelectedProvider] = useState<LyricsProviderId | null>(null);
+  const [interpolatedMs, setInterpolatedMs] = useState(0);
+  const anchorRef = useRef<{ posMs: number; wallMs: number }>({ posMs: 0, wallMs: 0 });
   const programmaticScrollUntil = useRef(0);
 
   const track = player.current_track;
-  const currentMs = player.position_secs * 1000;
   const ambientBackdrop = config?.synced_lyrics.ambient_backdrop ?? true;
   const showTimeCodes = config?.synced_lyrics.show_time_codes ?? false;
+
+  // Keep local high-resolution anchor synced with Rust 12 Hz ticks
+  useEffect(() => {
+    const posMs = player.position_secs * 1000;
+    anchorRef.current = { posMs, wallMs: performance.now() };
+    setInterpolatedMs(posMs);
+  }, [player.position_secs, track?.video_id]);
+
+  // Smooth 60fps clock interpolation ONLY when stage is open & playing with word-level karaoke
+  const hasWordSync = useMemo(
+    () => Boolean(lyrics?.synced && lyrics.lines.some((l) => l.words.length > 0)),
+    [lyrics],
+  );
+
+  useEffect(() => {
+    if (!open || !player.is_playing || !hasWordSync) return;
+    let rafId = 0;
+    const step = () => {
+      const elapsed = Math.min(250, Math.max(0, performance.now() - anchorRef.current.wallMs));
+      setInterpolatedMs(anchorRef.current.posMs + elapsed);
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [open, player.is_playing, hasWordSync]);
+
+  const currentMs = hasWordSync ? interpolatedMs : player.position_secs * 1000;
 
   const activeIndex = useMemo(() => {
     if (!lyrics?.synced || lyrics.lines.length === 0) return -1;
@@ -80,7 +111,7 @@ export function LyricsStage() {
     const el = lineRefs.current.get(activeIndex);
     if (!container || !el) return;
     const targetTop =
-      el.offsetTop - container.clientHeight * 0.35 + el.clientHeight * 0.5;
+      el.offsetTop - container.clientHeight * 0.36 + el.clientHeight * 0.5;
     programmaticScrollUntil.current = Date.now() + 650;
     container.scrollTo({
       top: Math.max(0, targetTop),
@@ -95,6 +126,7 @@ export function LyricsStage() {
 
   useEffect(() => {
     setUserScrolled(false);
+    setSelectedProvider(null);
   }, [track?.video_id]);
 
   useEffect(() => {
@@ -120,30 +152,33 @@ export function LyricsStage() {
       role="dialog"
       aria-modal="true"
       aria-label="Synced Lyrics Stage"
-      className="bragi-stage-enter fixed inset-x-0 top-11 bottom-[76px] z-30 bg-bg-canvas overflow-hidden flex"
+      className="bragi-stage-enter fixed inset-x-0 top-11 bottom-[84px] z-30 bg-bg-canvas overflow-hidden flex"
     >
-      {/* Subtle cover-derived ambient wash */}
-      {ambientBackdrop && track.thumbnail_url && (
-        <div aria-hidden="true" className="absolute inset-0 pointer-events-none overflow-hidden">
-          <img
-            src={track.thumbnail_url}
-            alt=""
-            className="w-full h-full object-cover scale-125 blur-[96px] opacity-[0.18] saturate-[0.85]"
-          />
-          <div className="absolute inset-0 bg-bg-canvas/74" />
-        </div>
+      {/* Lightweight zero-texture ambient gradient wash */}
+      {ambientBackdrop && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 pointer-events-none"
+          style={{
+            background:
+              'radial-gradient(ellipse 65% 60% at 22% 45%, rgba(244, 63, 94, 0.11), transparent 70%), radial-gradient(ellipse 55% 55% at 78% 60%, rgba(244, 63, 94, 0.06), transparent 72%)',
+          }}
+        />
       )}
 
-      {/* Top-right stage controls */}
+      {/* Top-right stage controls: Provider Switch + Refresh + Close */}
       <div className="absolute top-4 right-5 z-20 flex items-center gap-2">
-        <div className="inline-flex items-center rounded-lg bg-bg-card/90 border border-border-hairline p-1 backdrop-blur-md">
+        <div className="inline-flex items-center rounded-lg bg-bg-card border border-border-hairline p-1">
           {(['lrclib', 'ytmusic'] as LyricsProviderId[]).map((pid) => {
-            const active = lyrics?.provider === pid;
+            const active = (lyrics?.provider ?? selectedProvider) === pid;
             return (
               <button
                 key={pid}
                 type="button"
-                onClick={() => void loadLyrics(pid)}
+                onClick={() => {
+                  setSelectedProvider(pid);
+                  void loadLyrics(pid);
+                }}
                 className={`bragi-pressable h-7 px-2.5 rounded-sm text-[11px] font-medium cursor-pointer ${
                   active
                     ? 'bg-accent text-accent-ink'
@@ -160,7 +195,7 @@ export function LyricsStage() {
           label="Refetch lyrics"
           variant="raised"
           size="sm"
-          onClick={() => void loadLyrics(lyrics?.provider ?? null)}
+          onClick={() => void loadLyrics(selectedProvider ?? lyrics?.provider ?? null)}
         >
           <RefreshCw size={13} strokeWidth={1.75} className={lyricsLoading ? 'animate-spin' : ''} />
         </IconButton>
@@ -176,12 +211,14 @@ export function LyricsStage() {
       </div>
 
       {/* Left Column: Album Artwork + Metadata + Transport */}
-      <div className="relative z-10 w-[40%] max-w-[460px] shrink-0 flex flex-col items-center justify-center p-10 border-r border-border-hairline">
-        <div className="w-full max-w-[300px] space-y-6">
-          <img
+      <div className="relative z-10 w-[38%] max-w-[440px] shrink-0 flex flex-col items-center justify-center p-10 border-r border-border-hairline">
+        <div className="w-full max-w-[290px] space-y-6">
+          <MediaCover
             src={track.thumbnail_url}
             alt={track.title}
-            className="w-full aspect-square rounded-2xl object-cover bg-bg-raised bragi-floating"
+            iconSize={48}
+            loading="eager"
+            className="w-full aspect-square rounded-2xl bragi-floating"
           />
 
           <div className="space-y-1.5">
@@ -198,13 +235,17 @@ export function LyricsStage() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {lyrics && (
               <Badge variant={lyrics.synced ? 'accent' : 'neutral'}>
-                {lyrics.synced ? 'Time-Synced' : 'Plain Lyrics'}
+                {hasWordSync
+                  ? 'Word-Synced Karaoke'
+                  : lyrics.synced
+                    ? 'Line-Synced'
+                    : 'Plain Lyrics'}
               </Badge>
             )}
-            {lyrics?.inexact && <Badge variant="neutral">Approximate Match</Badge>}
+            {lyrics?.inexact && <Badge variant="neutral">Closest Match</Badge>}
             {lyrics?.instrumental && <Badge variant="moss">Instrumental</Badge>}
           </div>
 
@@ -231,13 +272,13 @@ export function LyricsStage() {
         </div>
       </div>
 
-      {/* Right Column: Apple Music Karaoke Canvas */}
+      {/* Right Column: Custom Crisp Karaoke Stage */}
       <div className="relative z-10 flex-1 min-w-0 flex flex-col">
         {lyricsLoading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3">
             <span className="h-6 w-6 rounded-full border-2 border-accent border-t-transparent animate-spin" />
             <Text size="sm" tone="secondary">
-              Fetching synchronized lyrics from LRClib & YouTube Music...
+              Fetching synchronized lyrics from LRClib &amp; YouTube Music...
             </Text>
           </div>
         ) : !lyrics ? (
@@ -247,7 +288,11 @@ export function LyricsStage() {
             </div>
             <Heading level={3}>No lyrics available for this track</Heading>
             <Text size="sm" tone="muted">
-              Checked both LRClib and YouTube Music.
+              {selectedProvider === 'lrclib'
+                ? 'Not found on LRClib — try switching to YouTube Music.'
+                : selectedProvider === 'ytmusic'
+                  ? 'Not found on YouTube Music — try switching to LRClib.'
+                  : 'Checked both LRClib and YouTube Music.'}
             </Text>
           </div>
         ) : lyrics.instrumental ? (
@@ -265,7 +310,7 @@ export function LyricsStage() {
             <div
               ref={scrollContainerRef}
               onScroll={handleManualScroll}
-              className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-6 scroll-smooth"
+              className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5 scroll-smooth"
             >
               {interludeInfo && interludeInfo.afterIndex === -1 && (
                 <InstrumentalDots progress={interludeInfo.progress} />
@@ -287,21 +332,13 @@ export function LyricsStage() {
                   return null;
                 }
 
-                const blurPx =
-                  isActive || userScrolled
-                    ? 0
-                    : distance === 1
-                      ? 0.5
-                      : distance === 2
-                        ? 1.1
-                        : 1.8;
                 const opacity = isActive
                   ? 1
                   : userScrolled
                     ? 0.72
                     : isPast
-                      ? Math.max(0.22, 0.44 - distance * 0.08)
-                      : Math.max(0.26, 0.62 - distance * 0.1);
+                      ? Math.max(0.24, 0.44 - distance * 0.06)
+                      : Math.max(0.28, 0.64 - distance * 0.09);
 
                 return (
                   <button
@@ -317,11 +354,14 @@ export function LyricsStage() {
                     }}
                     style={{
                       opacity,
-                      filter: blurPx > 0 ? `blur(${blurPx}px)` : undefined,
-                      transform: isActive ? 'scale(1.03)' : 'scale(1)',
+                      transform: isActive ? 'translateX(6px) scale(1.02)' : 'translateX(0) scale(1)',
                       transformOrigin: 'left center',
                     }}
-                    className="group block w-full text-left transition-[transform,opacity,filter] duration-300 ease-[var(--ease-out)] hover:opacity-100 hover:blur-none cursor-pointer focus-visible:outline-2 focus-visible:outline-accent rounded-lg py-1"
+                    className={`group relative block w-full text-left transition-[transform,opacity] duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-accent rounded-lg py-1.5 pl-4 ${
+                      isActive
+                        ? 'before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-full before:bg-accent'
+                        : ''
+                    }`}
                   >
                     <div className="flex items-baseline gap-4">
                       {showTimeCodes && (
@@ -380,9 +420,10 @@ function KaraokeLineText({
   isPast: boolean;
   currentMs: number;
 }) {
+  // True word-by-word karaoke sweep ONLY when genuine word timestamps exist (Enhanced LRC)
   if (isActive && line.words.length > 0) {
     return (
-      <span className="text-[28px] leading-[1.32] font-semibold tracking-[-0.02em] flex flex-wrap gap-x-[0.28em] gap-y-1">
+      <span className="text-[28px] leading-[1.32] font-bold tracking-[-0.02em] flex flex-wrap gap-x-[0.28em] gap-y-1">
         {line.words.map((w, i) => {
           const span = Math.max(80, w.end_ms - w.time_ms);
           const pct = Math.min(100, Math.max(0, ((currentMs - w.time_ms) / span) * 100));
@@ -404,16 +445,11 @@ function KaraokeLineText({
     );
   }
 
+  // Crisp full-line highlight for line-synced lyrics (YouTube Music & standard LRC):
+  // never fakes a horizontal mid-word wipe across inter-line silence.
   if (isActive) {
-    const dur = Math.max(600, line.duration_ms);
-    const pct = Math.min(100, Math.max(0, ((currentMs - line.time_ms) / dur) * 100));
     return (
-      <span
-        className="karaoke-line-fill text-[28px] leading-[1.32] font-semibold tracking-[-0.02em]"
-        style={{
-          backgroundImage: `linear-gradient(90deg, var(--bragi-ink-primary) ${pct}%, var(--bragi-ink-muted) ${Math.min(100, pct + 8)}%)`,
-        }}
-      >
+      <span className="text-[28px] leading-[1.32] font-bold tracking-[-0.02em] text-ink-primary">
         {line.text}
       </span>
     );
@@ -432,7 +468,7 @@ function KaraokeLineText({
 
 function InstrumentalDots({ progress }: { progress: number }) {
   return (
-    <div className="flex items-center gap-2.5 py-2" aria-label="Instrumental interlude">
+    <div className="flex items-center gap-2.5 py-2 pl-4" aria-label="Instrumental interlude">
       {[0, 1, 2].map((i) => {
         const threshold = i / 3;
         const active = progress >= threshold;

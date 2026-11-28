@@ -62,14 +62,14 @@ export function LibraryPage() {
   ];
 
   return (
-    <div className="p-6 max-w-[1220px] mx-auto space-y-6 pb-10">
+    <div className="p-6 max-w-[1560px] mx-auto space-y-6 pb-10">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1">
           <Heading level={1}>Library</Heading>
           <Text size="sm" tone="secondary">
             {auth.is_logged_in
-              ? 'Synced playlists, liked songs, and listening history from your Google account.'
-              : 'Local recently played tracks in Guest Mode. Sign in via your default browser to sync your library.'}
+              ? 'Synced playlists, liked songs, and listening history directly from YouTube Music.'
+              : 'Local recently played tracks in Guest Mode. Sign in with YouTube Music to sync your library.'}
           </Text>
         </div>
         <Button variant="secondary" size="sm" loading={loading} onClick={fetchLibrary}>
@@ -114,12 +114,12 @@ export function LibraryPage() {
           <div className="space-y-1">
             <Heading level={3}>Sync your YouTube Music Library</Heading>
             <Text size="sm" tone="secondary">
-              Sign in safely through Chrome, Edge, or Firefox — Bragi never asks for your password.
+              Connect your YouTube Music session to sync your real Liked Songs, playlists, history, and personalized Home.
             </Text>
           </div>
           <Button variant="primary" onClick={() => setAuthModalOpen(true)}>
             <LogIn size={14} strokeWidth={1.75} />
-            Sign in via Default Browser
+            Sign in with YouTube Music
           </Button>
         </Card>
       )}
@@ -152,7 +152,7 @@ export function LibraryPage() {
           {(filter === 'all' || filter === 'playlists') && data && data.playlists.length > 0 && (
             <section className="space-y-3">
               <Heading level={2}>Saved Playlists</Heading>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-3.5">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(176px,1fr))] gap-4">
                 {data.playlists.map((pl) => (
                   <button
                     key={pl.id}
@@ -161,18 +161,18 @@ export function LibraryPage() {
                       setActiveTab('home');
                       void openCollection(pl.id, pl.kind);
                     }}
-                    className="group bragi-pressable rounded-xl bg-bg-card bragi-surface p-2 text-left hover:bg-bg-raised cursor-pointer"
+                    className="group bragi-pressable rounded-xl bg-bg-card bragi-surface p-3 text-left hover:bg-bg-raised cursor-pointer"
                   >
-                    <div className="relative aspect-square w-full rounded-sm overflow-hidden bg-bg-deep mb-2">
+                    <div className="relative aspect-square w-full rounded-lg overflow-hidden bg-bg-deep mb-3">
                       <MediaCover
                         src={pl.thumbnail_url}
                         alt={pl.title}
-                        iconSize={24}
+                        iconSize={28}
                         className="h-full w-full"
                         imgClassName="bragi-media-card-img"
                       />
-                      <span className="bragi-media-card-play absolute bottom-2 right-2 h-8 w-8 rounded-full bg-accent text-accent-ink flex items-center justify-center shadow-lg">
-                        <Play size={13} strokeWidth={2} className="translate-x-[1px]" />
+                      <span className="bragi-media-card-play absolute bottom-2.5 right-2.5 h-9 w-9 rounded-full bg-accent text-accent-ink flex items-center justify-center shadow-lg">
+                        <Play size={14} strokeWidth={2} className="translate-x-[1px]" />
                       </span>
                     </div>
                     <Text as="div" size="sm" weight="medium" tone="primary" truncate>
@@ -288,15 +288,25 @@ function TrackListCard({
   currentVideoId: string | null;
   onSelect: (track: TrackItem, index: number) => void;
 }) {
+  const [visibleCount, setVisibleCount] = useState(60);
+
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [tracks]);
+
+  const visible = tracks.slice(0, visibleCount);
+  const remaining = tracks.length - visible.length;
+
   return (
     <Card padding="sm" className="divide-y divide-border-hairline">
-      {tracks.map((t, idx) => {
+      {visible.map((t, idx) => {
         const isCurrent = currentVideoId === t.video_id;
         return (
           <button
             key={`${t.video_id}-${idx}`}
             type="button"
             onClick={() => onSelect(t, idx)}
+            style={{ contentVisibility: 'auto', containIntrinsicSize: '48px' }}
             className={`bragi-pressable w-full h-12 px-3 rounded-sm flex items-center gap-3 text-left cursor-pointer ${
               isCurrent ? 'bg-accent-subtle' : 'hover:bg-bg-raised'
             }`}
@@ -327,6 +337,17 @@ function TrackListCard({
           </button>
         );
       })}
+      {remaining > 0 && (
+        <div className="pt-2 pb-1 flex justify-center">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setVisibleCount((c) => c + 100)}
+          >
+            Show {Math.min(100, remaining)} more ({remaining} remaining)
+          </Button>
+        </div>
+      )}
     </Card>
   );
 }

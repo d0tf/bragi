@@ -1,8 +1,8 @@
-import { ShieldCheck } from 'lucide-react';
+import { Minus, Plus } from 'lucide-react';
 import {
-  Badge,
   Card,
   Heading,
+  IconButton,
   Input,
   SettingRow,
   Switch,
@@ -29,8 +29,10 @@ const SPONSOR_CATEGORIES = [
 
 export function SettingsPage() {
   const config = useAppStore((s) => s.config);
-  const privacyStats = useAppStore((s) => s.privacyStats);
   const updateConfig = useAppStore((s) => s.updateConfig);
+  const uiZoom = useAppStore((s) => s.uiZoom);
+  const stepUiZoom = useAppStore((s) => s.stepUiZoom);
+  const resetUiZoom = useAppStore((s) => s.resetUiZoom);
 
   if (!config) return null;
 
@@ -53,7 +55,7 @@ export function SettingsPage() {
       <div className="space-y-1">
         <Heading level={1}>Settings & Plugins</Heading>
         <Text size="sm" tone="secondary">
-          Configure Bragi’s theme, Windows integration, and all 7 curated plugins.
+          Configure Bragi’s theme, Windows integration, and plugins. Do Not Track privacy protection is built-in and always active.
         </Text>
       </div>
 
@@ -81,6 +83,39 @@ export function SettingsPage() {
               <option value="skald-dark">Obsidian Dark (Default)</option>
               <option value="vellum-light">Pure Light</option>
             </select>
+          }
+        />
+
+        <SettingRow
+          title="Display Zoom"
+          description="Scale the interface cleanly with Ctrl + / Ctrl Shift + (zoom in), Ctrl - (zoom out), or Ctrl 0 (reset)."
+          control={
+            <div className="inline-flex items-center gap-1 rounded-lg bg-bg-raised border border-border-hairline p-1">
+              <IconButton
+                label="Zoom Out (Ctrl -)"
+                size="sm"
+                disabled={uiZoom <= 0.8}
+                onClick={() => stepUiZoom(-0.1)}
+              >
+                <Minus size={13} strokeWidth={2} />
+              </IconButton>
+              <button
+                type="button"
+                onClick={resetUiZoom}
+                title="Reset Zoom to 100% (Ctrl 0)"
+                className="h-7 min-w-[54px] px-2 rounded-sm hover:bg-bg-hover font-mono text-[12px] tabular-nums text-ink-primary cursor-pointer"
+              >
+                {Math.round(uiZoom * 100)}%
+              </button>
+              <IconButton
+                label="Zoom In (Ctrl +)"
+                size="sm"
+                disabled={uiZoom >= 1.5}
+                onClick={() => stepUiZoom(0.1)}
+              >
+                <Plus size={13} strokeWidth={2} />
+              </IconButton>
+            </div>
           }
         />
       </Card>
@@ -581,80 +616,6 @@ export function SettingsPage() {
                 }
               />
             </div>
-          }
-        />
-      </Card>
-
-      {/* 8. Plugin: Do Not Track (Privacy) */}
-      <Card padding="md" className="space-y-1">
-        <div className="pb-2 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Heading level={3}>Do Not Track</Heading>
-            <Badge variant="moss" mono>
-              <ShieldCheck size={11} strokeWidth={1.75} />
-              {privacyStats.telemetry_blocked + privacyStats.ads_pruned + privacyStats.params_stripped} Blocked
-            </Badge>
-          </div>
-          <Switch
-            label="Enable Do Not Track"
-            checked={config.do_not_track.enabled}
-            onChange={(v) =>
-              patch((d) => {
-                d.do_not_track.enabled = v;
-                return d;
-              })
-            }
-          />
-        </div>
-
-        <SettingRow
-          title="Send DNT & Sec-GPC Headers"
-          description="Attach Do-Not-Track and Global Privacy Control headers on outbound API requests."
-          control={
-            <Switch
-              label="Send DNT Headers"
-              checked={config.do_not_track.send_dnt_headers}
-              onChange={(v) =>
-                patch((d) => {
-                  d.do_not_track.send_dnt_headers = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="SponsorBlock Hash-Prefix Privacy"
-          description="Query SponsorBlock using a 4-char SHA-256 prefix so full video IDs are never sent in plaintext."
-          control={
-            <Switch
-              label="SponsorBlock Hash-Prefix Privacy"
-              checked={config.do_not_track.use_sponsorblock_hash_prefix}
-              onChange={(v) =>
-                patch((d) => {
-                  d.do_not_track.use_sponsorblock_hash_prefix = v;
-                  return d;
-                })
-              }
-            />
-          }
-        />
-
-        <SettingRow
-          title="Strip Tracking Parameters"
-          description="Automatically remove si, pp, feature, and utm_* tracking parameters from copied/shared URLs."
-          control={
-            <Switch
-              label="Strip Tracking Parameters"
-              checked={config.do_not_track.strip_tracking_params}
-              onChange={(v) =>
-                patch((d) => {
-                  d.do_not_track.strip_tracking_params = v;
-                  return d;
-                })
-              }
-            />
           }
         />
       </Card>

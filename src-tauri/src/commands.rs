@@ -10,10 +10,14 @@ use crate::plugins::precise_volume::step_volume;
 use crate::plugins::sponsorblock;
 use crate::state::SharedAppState;
 use crate::ytm;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
+
+const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
+const YTM_SIGNIN_URL: &str =
+    "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
 // --- Config & Settings ---
 
@@ -31,10 +35,12 @@ pub fn get_builtin_eq_presets() -> Vec<EqPreset> {
 pub fn update_config(
     app: AppHandle,
     state: State<'_, SharedAppState>,
-    new_config: AppConfig,
+    mut new_config: AppConfig,
 ) -> Result<AppConfig, String> {
     ytm::validate_yt_dlp_path(&new_config.quality_changer.yt_dlp_path)?;
     sponsorblock::validate_sponsorblock_url(&new_config.sponsorblock.api_url)?;
+    // Do Not Track privacy protection is always enabled by default and cannot be disabled.
+    new_config.do_not_track = crate::config::DoNotTrackConfig::default();
 
     let prev = state.config.lock().clone();
     *state.config.lock() = new_config.clone();
@@ -129,11 +135,141 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
     }
 }
 
-// --- Default Browser Authentication (Zero In-App Browser) ---
+// --- YouTube Music Authentication (Ephemeral WebView2 Popup + Paste Cookie Fallback) ---
 
 #[tauri::command]
 pub async fn get_auth_state(state: State<'_, SharedAppState>) -> Result<AuthState, String> {
     Ok(state.auth.get_state().await)
+}
+
+/// Open an isolated, ephemeral Tauri WebView2 window directly to YouTube Music sign-in.
+/// Zero IPC permissions are granted to this window; the instant `music.youtube.com` loads
+/// with valid session cookies (`SAPISID`/`__Secure-3PAPISID`), cookies are persisted exclusively
+/// in Windows Credential Manager and the popup window is destroyed immediately.
+#[tauri::command]
+pub async fn start_ytm_webview_login(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<(), String> {
+    let generation = state.auth.next_login_generation();
+
+    if let Some(existing) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
+        let _ = existing.destroy();
+    }
+
+    let login_url = tauri::Url::parse(YTM_SIGNIN_URL)
+        .map_err(|e| format!("Invalid YouTube Music login URL: {e}"))?;
+    let profile_dir = state.app_data_dir.join("ytm-auth-webview");
+
+    WebviewWindowBuilder::new(&app, YTM_LOGIN_WINDOW_LABEL, WebviewUrl::External(login_url))
+        .title("Sign in to YouTube Music — Bragi")
+        .inner_size(520.0, 700.0)
+        .center()
+        .data_directory(profile_dir)
+        .build()
+        .map_err(|e| format!("Failed to open YouTube Music sign-in window: {e}"))?;
+
+    let app_h = app.clone();
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let ytm_origin = match tauri::Url::parse("https://music.youtube.com/") {
+            Ok(u) => u,
+            Err(_) => return,
+        };
+
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            if !st.auth.is_login_generation_current(generation) {
+                return;
+            }
+            let Some(win) = app_h.get_webview_window(YTM_LOGIN_WINDOW_LABEL) else {
+                let _ = app_h.emit("auth:webview-closed", ());
+                return;
+            };
+
+            let on_ytm = win
+                .url()
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("music.youtube.com")))
+                .unwrap_or(false);
+            if !on_ytm {
+                continue;
+            }
+
+            let Ok(cookies) = win.cookies_for_url(ytm_origin.clone()) else {
+                continue;
+            };
+            let has_sapisid = cookies.iter().any(|c| {
+                matches!(c.name(), "SAPISID" | "__Secure-3PAPISID") && !c.value().is_empty()
+            });
+            let has_sid = cookies.iter().any(|c| {
+                matches!(c.name(), "SID" | "__Secure-3PSID" | "__Secure-1PSID")
+                    && !c.value().is_empty()
+            });
+            if !has_sapisid || !has_sid {
+                continue;
+            }
+
+            let cookie_header = cookies
+                .iter()
+                .map(|c| format!("{}={}", c.name(), c.value()))
+                .collect::<Vec<_>>()
+                .join("; ");
+
+            match st
+                .auth
+                .complete_cookie_login(&st.http, &st.rustypipe, &cookie_header, Some(generation))
+                .await
+            {
+                Ok(auth_state) => {
+                    let _ = win.destroy();
+                    let _ = app_h.emit("auth:state-changed", auth_state);
+                    return;
+                }
+                Err(e) if e.starts_with("Failed to store session") => {
+                    tracing::error!("YouTube Music popup sign-in storage failed: {e}");
+                    let _ = win.destroy();
+                    let _ = app_h.emit("auth:webview-error", e);
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!("Waiting for full YouTube Music session cookies: {e}");
+                }
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_ytm_login(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<(), String> {
+    state.auth.cancel_pending_login().await;
+    if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
+        let _ = win.destroy();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn login_with_cookie(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    cookie_input: String,
+) -> Result<AuthState, String> {
+    let generation = state.auth.next_login_generation();
+    if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
+        let _ = win.destroy();
+    }
+    let auth_state = state
+        .auth
+        .complete_cookie_login(&state.http, &state.rustypipe, &cookie_input, Some(generation))
+        .await?;
+    let _ = app.emit("auth:state-changed", auth_state.clone());
+    Ok(auth_state)
 }
 
 #[tauri::command]
@@ -174,6 +310,9 @@ pub async fn cancel_browser_login(state: State<'_, SharedAppState>) -> Result<()
 
 #[tauri::command]
 pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<AuthState, String> {
+    if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
+        let _ = win.destroy();
+    }
     let cleared = state.auth.logout(&state.rustypipe).await;
     let _ = app.emit("auth:state-changed", cleared.clone());
     Ok(cleared)
@@ -184,12 +323,14 @@ pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<
 #[tauri::command]
 pub async fn get_home_feed(state: State<'_, SharedAppState>) -> Result<Vec<HomeShelf>, String> {
     let is_logged_in = state.auth.get_state().await.is_logged_in;
+    let ytm_cookie = state.auth.get_ytm_cookie().await;
     let dnt_cfg = state.config.lock().do_not_track.clone();
     let local_recent = state.local_recent.lock().clone();
     Ok(ytm::fetch_home_shelves(
         &state.http,
         &state.rustypipe,
         is_logged_in,
+        ytm_cookie.as_deref(),
         &local_recent,
         &dnt_cfg,
         &state.dnt,
@@ -223,14 +364,31 @@ pub async fn get_collection_detail(
         return Err("Invalid collection ID".into());
     }
     let is_logged_in = state.auth.get_state().await.is_logged_in;
-    ytm::get_collection(&state.http, &state.rustypipe, is_logged_in, &id, &kind).await
+    let ytm_cookie = state.auth.get_ytm_cookie().await;
+    ytm::get_collection(
+        &state.http,
+        &state.rustypipe,
+        is_logged_in,
+        ytm_cookie.as_deref(),
+        &id,
+        &kind,
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn get_library_data(state: State<'_, SharedAppState>) -> Result<LibraryData, String> {
     let is_logged_in = state.auth.get_state().await.is_logged_in;
+    let ytm_cookie = state.auth.get_ytm_cookie().await;
     let local_recent = state.local_recent.lock().clone();
-    Ok(ytm::fetch_library(&state.http, &state.rustypipe, is_logged_in, local_recent).await)
+    Ok(ytm::fetch_library(
+        &state.http,
+        &state.rustypipe,
+        is_logged_in,
+        ytm_cookie.as_deref(),
+        local_recent,
+    )
+    .await)
 }
 
 // --- Playback, Queue, Quality Changer, Precise Volume & SponsorBlock ---
@@ -305,6 +463,16 @@ pub async fn play_track(
 
     match stream_res {
         Ok((chosen, available)) => {
+            let resolved_dur = if chosen.duration_secs > 1.0 {
+                chosen.duration_secs
+            } else {
+                track.duration_secs as f64
+            };
+            let mut enriched_track = track.clone();
+            if enriched_track.duration_secs == 0 && resolved_dur > 1.0 {
+                enriched_track.duration_secs = resolved_dur.round() as u32;
+            }
+
             {
                 let mut ps = state.player_state.lock();
                 if !state.is_playback_generation_current(generation) {
@@ -313,6 +481,24 @@ pub async fn play_track(
                 ps.active_stream = Some(chosen.info.clone());
                 ps.available_streams = available;
                 ps.sponsor_segments = segments.clone();
+                if resolved_dur > 1.0 {
+                    ps.duration_secs = resolved_dur;
+                    if let Some(ref mut ct) = ps.current_track {
+                        if ct.duration_secs == 0 {
+                            ct.duration_secs = resolved_dur.round() as u32;
+                        }
+                    }
+                    let q_idx = ps.queue_index;
+                    if let Some(q_item) = ps.queue.get_mut(q_idx) {
+                        if q_item.video_id == enriched_track.video_id && q_item.duration_secs == 0 {
+                            q_item.duration_secs = resolved_dur.round() as u32;
+                        }
+                    }
+                }
+            }
+
+            if enriched_track.duration_secs > 0 && track.duration_secs == 0 {
+                state.update_smtc_metadata(&enriched_track);
             }
 
             // Cache resolved streams for seamless mid-track quality switching
@@ -329,33 +515,55 @@ pub async fn play_track(
                 auto_play: true,
             });
 
-            state.discord.update_track(
-                track.clone(),
-                true,
-                0.0,
-                track.duration_secs as f64,
-            );
+            state
+                .discord
+                .update_track(enriched_track.clone(), true, 0.0, resolved_dur);
 
-            // Auto-populate Up Next Radio in background if queue only has 1 track
-            let needs_radio = state.player_state.lock().queue.len() <= 1;
-            if needs_radio {
+            // Infinite YouTube Music Auto-Discover Radio:
+            // Whenever 4 or fewer tracks remain in Up Next, automatically discover & append fresh related tracks!
+            let radio_seed = {
+                let ps = state.player_state.lock();
+                let remaining = ps.queue.len().saturating_sub(ps.queue_index + 1);
+                if remaining <= 4 {
+                    ps.queue
+                        .last()
+                        .map(|t| t.video_id.clone())
+                        .or_else(|| Some(track.video_id.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some(seed_vid) = radio_seed {
                 let st = state.inner().clone();
                 let app_h = app.clone();
-                let vid = track.video_id.clone();
                 tokio::spawn(async move {
-                    let related = ytm::fetch_radio_up_next(&st.rustypipe, &vid).await;
+                    let ytm_cookie = st.auth.get_ytm_cookie().await;
+                    let related = ytm::fetch_radio_up_next(
+                        &st.http,
+                        &st.rustypipe,
+                        ytm_cookie.as_deref(),
+                        &seed_vid,
+                    )
+                    .await;
                     if !related.is_empty() && st.is_playback_generation_current(generation) {
-                        let mut ps = st.player_state.lock();
-                        if st.is_playback_generation_current(generation)
-                            && ps.current_track.as_ref().map(|t| t.video_id.as_str())
-                                == Some(vid.as_str())
-                            && ps.queue.len() <= 1
-                        {
-                            ps.queue.extend(related);
-                            let snap = ps.clone();
-                            drop(ps);
-                            let _ = app_h.emit("player:state", snap);
-                        }
+                        let snap = {
+                            let mut ps = st.player_state.lock();
+                            if !st.is_playback_generation_current(generation) {
+                                return;
+                            }
+                            let mut added = 0usize;
+                            for cand in related {
+                                if !ps.queue.iter().any(|q| q.video_id == cand.video_id) {
+                                    ps.queue.push(cand);
+                                    added += 1;
+                                }
+                            }
+                            if added == 0 {
+                                return;
+                            }
+                            ps.clone()
+                        };
+                        let _ = app_h.emit("player:state", snap);
                     }
                 });
             }
@@ -378,6 +586,40 @@ pub async fn play_track(
             Err(err)
         }
     }
+}
+
+/// Manually or automatically discover & append fresh YouTube Music Radio tracks to Up Next.
+#[tauri::command]
+pub async fn load_more_radio(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<PlayerStateSnapshot, String> {
+    let seed_vid = {
+        let ps = state.player_state.lock();
+        ps.queue
+            .last()
+            .or(ps.current_track.as_ref())
+            .map(|t| t.video_id.clone())
+    };
+    let Some(seed) = seed_vid else {
+        return Ok(state.player_state.lock().clone());
+    };
+
+    let ytm_cookie = state.auth.get_ytm_cookie().await;
+    let related =
+        ytm::fetch_radio_up_next(&state.http, &state.rustypipe, ytm_cookie.as_deref(), &seed).await;
+
+    let snap = {
+        let mut ps = state.player_state.lock();
+        for cand in related {
+            if !ps.queue.iter().any(|q| q.video_id == cand.video_id) {
+                ps.queue.push(cand);
+            }
+        }
+        ps.clone()
+    };
+    let _ = app.emit("player:state", snap.clone());
+    Ok(snap)
 }
 
 #[tauri::command]

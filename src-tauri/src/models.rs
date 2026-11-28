@@ -57,6 +57,10 @@ pub struct ResolvedAudioStream {
     pub url: String,
     pub content_length: u64,
     pub mime_type: String,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub duration_secs: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -148,6 +152,7 @@ pub struct DeviceLoginPrompt {
     pub user_code: String,
     pub verification_url: String,
     pub expires_in_secs: u32,
+    pub poll_interval_secs: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

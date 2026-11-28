@@ -35,6 +35,7 @@ impl PlaybackGeneration {
 
 pub struct AppState {
     pub config: Mutex<AppConfig>,
+    pub app_data_dir: PathBuf,
     pub config_path: PathBuf,
     pub recent_path: PathBuf,
     pub http: Client,

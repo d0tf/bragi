@@ -52,6 +52,7 @@ pub fn run() {
             let config_path = app_data_dir.join("bragi-settings.json");
             let recent_path = app_data_dir.join("recent-tracks.json");
             let rp_cache_path = app_data_dir.join("rustypipe-cache.json");
+            let webview_profile_dir = app_data_dir.join("ytm-auth-webview");
 
             let initial_config = AppConfig::load_from_file(&config_path);
             let local_recent: Vec<TrackItem> = std::fs::read_to_string(&recent_path)
@@ -106,15 +107,22 @@ pub fn run() {
                                 ps.is_buffering = is_buffering;
                                 ps.duration_secs
                             };
-                            let _ = app_handle_audio.emit(
-                                "player:tick",
-                                serde_json::json!({
-                                    "position_secs": position_secs,
-                                    "duration_secs": dur_final,
-                                    "is_playing": is_playing,
-                                    "is_buffering": is_buffering
-                                }),
-                            );
+                            // Skip 12 Hz WebView IPC ticks while hidden in System Tray to save CPU & RAM
+                            let is_visible = app_handle_audio
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .unwrap_or(true);
+                            if is_visible {
+                                let _ = app_handle_audio.emit(
+                                    "player:tick",
+                                    serde_json::json!({
+                                        "position_secs": position_secs,
+                                        "duration_secs": dur_final,
+                                        "is_playing": is_playing,
+                                        "is_buffering": is_buffering
+                                    }),
+                                );
+                            }
                         }
                         AudioEvent::TrackEnded => {
                             let snap = {
@@ -147,11 +155,12 @@ pub fn run() {
 
             let state: SharedAppState = Arc::new(AppState {
                 config: Mutex::new(initial_config.clone()),
+                app_data_dir,
                 config_path,
                 recent_path,
                 http,
                 rustypipe,
-                auth: AuthManager::new(rp_cache_path),
+                auth: AuthManager::new(rp_cache_path, webview_profile_dir),
                 audio,
                 lyrics: LyricsService::new(),
                 discord,
@@ -218,6 +227,9 @@ pub fn run() {
             commands::update_config,
             commands::update_equalizer,
             commands::get_auth_state,
+            commands::start_ytm_webview_login,
+            commands::cancel_ytm_login,
+            commands::login_with_cookie,
             commands::start_browser_login,
             commands::poll_browser_login,
             commands::cancel_browser_login,
@@ -228,6 +240,7 @@ pub fn run() {
             commands::get_library_data,
             commands::get_player_state,
             commands::play_track,
+            commands::load_more_radio,
             commands::toggle_play_pause,
             commands::seek_to,
             commands::set_volume,
