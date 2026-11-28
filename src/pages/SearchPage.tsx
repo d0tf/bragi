@@ -17,6 +17,7 @@ import type { ShelfItem, TrackItem } from '@/types/bragi';
 
 export function SearchPage() {
   const searchQuery = useAppStore((s) => s.searchQuery);
+  const addRecentSearch = useAppStore((s) => s.addRecentSearch);
   const player = useAppStore((s) => s.player);
   const playTrack = useAppStore((s) => s.playTrack);
   const openCollection = useAppStore((s) => s.openCollection);
@@ -50,6 +51,9 @@ export function SearchPage() {
           setTracks(foundTracks);
           setCollections(foundCollections);
           setCompletedQuery(trimmed);
+          if (trimmed.length >= 2 && (foundTracks.length > 0 || foundCollections.length > 0)) {
+            addRecentSearch(trimmed);
+          }
         })
         .catch(() => {
           if (requestSeq.current !== seq) return;
@@ -63,7 +67,7 @@ export function SearchPage() {
     }, 200);
 
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [searchQuery, addRecentSearch]);
 
   const albums = useMemo(
     () => collections.filter((c) => c.kind === 'album'),

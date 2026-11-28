@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Minus, Plus } from 'lucide-react';
 import {
   Card,
@@ -8,6 +8,7 @@ import {
   Input,
   Kbd,
   Mono,
+  Select,
   SettingRow,
   Text,
   Toggle,
@@ -48,9 +49,6 @@ const SPONSOR_CATEGORIES = [
   { id: 'selfpromo', label: 'Self-promo' },
 ];
 
-const SELECT_CLASS =
-  'h-9 rounded-md bg-bg-raised bragi-inset-strong px-3 text-[13px] leading-[18px] text-ink-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent cursor-pointer';
-
 export function SettingsPage() {
   const config = useAppStore((s) => s.config);
   const updateConfig = useAppStore((s) => s.updateConfig);
@@ -59,6 +57,38 @@ export function SettingsPage() {
   const resetUiZoom = useAppStore((s) => s.resetUiZoom);
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance');
+  const containerRef = useRef<HTMLDivElement>(null);
+  const lockUntilRef = useRef(0);
+
+  // Scroll-spy synced to the nearest scrollable <main> container
+  useEffect(() => {
+    const scroller = containerRef.current?.closest('main');
+    if (!scroller) return;
+
+    const updateFromScroll = () => {
+      if (Date.now() < lockUntilRef.current) return;
+      const nearBottom =
+        scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 24;
+      if (nearBottom) {
+        setActiveSection(SECTIONS[SECTIONS.length - 1].id);
+        return;
+      }
+
+      const topOffset = scroller.getBoundingClientRect().top + 96;
+      let current: SettingsSectionId = SECTIONS[0].id;
+      for (const sec of SECTIONS) {
+        const el = document.getElementById(`settings-${sec.id}`);
+        if (el && el.getBoundingClientRect().top <= topOffset) {
+          current = sec.id;
+        }
+      }
+      setActiveSection(current);
+    };
+
+    scroller.addEventListener('scroll', updateFromScroll, { passive: true });
+    updateFromScroll();
+    return () => scroller.removeEventListener('scroll', updateFromScroll);
+  }, []);
 
   if (!config) return null;
 
@@ -78,11 +108,12 @@ export function SettingsPage() {
 
   const scrollToSection = (id: SettingsSectionId) => {
     setActiveSection(id);
+    lockUntilRef.current = Date.now() + 450;
     document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   return (
-    <div className="p-8 max-w-[1040px] mx-auto pb-16">
+    <div ref={containerRef} className="p-8 max-w-[1040px] mx-auto pb-16">
       <div className="space-y-1 mb-8">
         <Heading level={1}>Settings</Heading>
         <Text size="sm" tone="secondary">
@@ -132,7 +163,7 @@ export function SettingsPage() {
                 title="Theme"
                 description="Switch between Obsidian Dark and Pure Light."
                 control={
-                  <select
+                  <Select
                     aria-label="Theme"
                     value={config.appearance.theme}
                     onChange={(e) =>
@@ -141,11 +172,10 @@ export function SettingsPage() {
                         return d;
                       })
                     }
-                    className={SELECT_CLASS}
                   >
                     <option value="skald-dark">Obsidian Dark</option>
                     <option value="vellum-light">Pure Light</option>
-                  </select>
+                  </Select>
                 }
               />
 
@@ -327,7 +357,7 @@ export function SettingsPage() {
                 title="Preferred stream quality"
                 description="Target audio bitrate; also switchable live from the player bar."
                 control={
-                  <select
+                  <Select
                     aria-label="Preferred stream quality"
                     value={config.quality_changer.preference}
                     onChange={(e) =>
@@ -336,14 +366,13 @@ export function SettingsPage() {
                         return d;
                       })
                     }
-                    className={SELECT_CLASS}
                   >
                     <option value="auto">Auto (best)</option>
                     <option value="best">Best available</option>
                     <option value="high">High (160 kbps)</option>
                     <option value="medium">Medium (128 kbps)</option>
                     <option value="low">Data saver</option>
-                  </select>
+                  </Select>
                 }
               />
 
@@ -351,7 +380,7 @@ export function SettingsPage() {
                 title="Preferred codec"
                 description="Choose Opus (48 kHz) or AAC (44.1 kHz)."
                 control={
-                  <select
+                  <Select
                     aria-label="Preferred codec"
                     value={config.quality_changer.codec_preference}
                     onChange={(e) =>
@@ -360,12 +389,11 @@ export function SettingsPage() {
                         return d;
                       })
                     }
-                    className={SELECT_CLASS}
                   >
                     <option value="auto">Auto</option>
                     <option value="opus">Opus</option>
                     <option value="aac">AAC</option>
-                  </select>
+                  </Select>
                 }
               />
 
@@ -472,7 +500,7 @@ export function SettingsPage() {
                 title="Primary lyrics source"
                 description="Falls back to the second source automatically when a track is missing."
                 control={
-                  <select
+                  <Select
                     aria-label="Primary lyrics source"
                     value={config.synced_lyrics.preferred_provider}
                     onChange={(e) =>
@@ -481,11 +509,10 @@ export function SettingsPage() {
                         return d;
                       })
                     }
-                    className={SELECT_CLASS}
                   >
                     <option value="lrclib">LRCLIB</option>
                     <option value="ytmusic">YouTube Music</option>
-                  </select>
+                  </Select>
                 }
               />
 
@@ -602,7 +629,7 @@ export function SettingsPage() {
                 title="Status display text"
                 description="Choose what appears in your Discord member list status."
                 control={
-                  <select
+                  <Select
                     aria-label="Status display text"
                     value={config.discord.status_display_type}
                     onChange={(e) =>
@@ -611,12 +638,11 @@ export function SettingsPage() {
                         return d;
                       })
                     }
-                    className={SELECT_CLASS}
                   >
                     <option value="title">Song title</option>
                     <option value="artist">Artist</option>
                     <option value="app">Bragi</option>
-                  </select>
+                  </Select>
                 }
               />
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { clsx } from 'clsx';
-import { Music, Pause, Play, Search, X } from 'lucide-react';
+import { ChevronDown, Music, Pause, Play, Search, X } from 'lucide-react';
 import { formatTime } from '@/lib/tauri';
 
 /**
@@ -38,6 +38,25 @@ export function BragiMark({
 }
 BragiMark.displayName = 'BragiMark';
 
+export function Wordmark({
+  className,
+  children,
+  ...rest
+}: React.HTMLAttributes<HTMLSpanElement>) {
+  return (
+    <span
+      className={clsx(
+        'font-display text-[16px] leading-[20px] font-semibold tracking-[0.01em] text-ink-primary select-none',
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </span>
+  );
+}
+Wordmark.displayName = 'Wordmark';
+
 export interface DisplayProps extends React.HTMLAttributes<HTMLHeadingElement> {
   tone?: 'primary' | 'secondary';
 }
@@ -46,7 +65,7 @@ export function Display({ tone = 'primary', className, children, ...rest }: Disp
   return (
     <h1
       className={clsx(
-        'text-[40px] leading-[44px] font-semibold tracking-[-0.035em]',
+        'font-display text-[44px] leading-[48px] font-semibold tracking-[-0.01em]',
         tone === 'primary' ? 'text-ink-primary' : 'text-ink-secondary',
         className,
       )}
@@ -72,10 +91,10 @@ export function Heading({
 }: HeadingProps) {
   const Tag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4';
   const sizeStyles: Record<1 | 2 | 3 | 4, string> = {
-    1: 'text-[26px] leading-[1.2] font-semibold tracking-[-0.025em]',
-    2: 'text-[18px] leading-[1.25] font-semibold tracking-[-0.02em]',
-    3: 'text-[15px] leading-[1.3] font-semibold tracking-[-0.01em]',
-    4: 'text-[14px] leading-[1.35] font-medium',
+    1: 'font-display text-[28px] leading-[1.15] font-semibold tracking-[-0.005em]',
+    2: 'font-sans text-[18px] leading-[1.25] font-bold tracking-[-0.01em]',
+    3: 'font-sans text-[15px] leading-[1.3] font-bold tracking-[-0.005em]',
+    4: 'font-sans text-[14px] leading-[1.35] font-medium',
   };
   const toneStyles = {
     primary: 'text-ink-primary',
@@ -247,7 +266,7 @@ export function Lyric({ tone = 'secondary', className, children, ...rest }: Lyri
   return (
     <span
       className={clsx(
-        'text-[28px] leading-[38px] font-semibold tracking-[-0.02em]',
+        'font-display text-[28px] leading-[38px] font-medium tracking-[-0.005em]',
         toneStyles[tone],
         className,
       )}
@@ -267,7 +286,7 @@ export function LyricActive({
   return (
     <span
       className={clsx(
-        'text-[34px] leading-[42px] font-bold tracking-[-0.025em] text-ink-primary',
+        'font-display text-[34px] leading-[42px] font-semibold tracking-[-0.01em] text-ink-primary',
         className,
       )}
       {...rest}
@@ -571,6 +590,36 @@ export function Input({ mono = false, className, ...rest }: InputProps) {
 }
 Input.displayName = 'Input';
 
+export interface SelectProps extends React.SelectHTMLAttributes<HTMLSelectElement> {
+  containerClassName?: string;
+}
+
+export function Select({ containerClassName, className, children, ...rest }: SelectProps) {
+  return (
+    <div className={clsx('relative inline-flex items-center', containerClassName)}>
+      <select
+        className={clsx(
+          'appearance-none h-9 rounded-md bg-bg-raised bragi-inset-strong pl-3 pr-9',
+          'text-[13px] leading-[18px] text-ink-primary hover:bg-bg-hover cursor-pointer',
+          'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+          'disabled:opacity-50 transition-[background-color] duration-150',
+          className,
+        )}
+        {...rest}
+      >
+        {children}
+      </select>
+      <ChevronDown
+        size={15}
+        strokeWidth={1.75}
+        aria-hidden="true"
+        className="pointer-events-none absolute right-2.5 text-ink-secondary"
+      />
+    </div>
+  );
+}
+Select.displayName = 'Select';
+
 export interface SearchFieldProps
   extends Omit<React.InputHTMLAttributes<HTMLInputElement>, 'size'> {
   compact?: boolean;
@@ -597,6 +646,10 @@ export const SearchField = React.forwardRef<HTMLInputElement, SearchFieldProps>(
         <input
           ref={ref}
           type="text"
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           value={value}
           className={clsx(
             'min-w-0 flex-1 bg-transparent text-ink-primary placeholder:text-ink-muted outline-none',

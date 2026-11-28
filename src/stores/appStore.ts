@@ -45,6 +45,7 @@ interface AppStore {
   libraryLoading: boolean;
 
   searchQuery: string;
+  recentSearches: string[];
 
   lyrics: LyricsResult | null;
   lyricsLoading: boolean;
@@ -62,6 +63,9 @@ interface AppStore {
   stepUiZoom: (delta: number) => void;
   resetUiZoom: () => void;
   setSearchQuery: (query: string) => void;
+  addRecentSearch: (query: string) => void;
+  removeRecentSearch: (query: string) => void;
+  clearRecentSearches: () => void;
   dismissHomeSyncError: () => void;
 
   loadHome: (force?: boolean) => Promise<void>;
@@ -141,6 +145,30 @@ function readStoredUiZoom(): number {
   }
 }
 
+const MAX_RECENT_SEARCHES = 8;
+
+function readStoredRecentSearches(): string[] {
+  try {
+    const raw = getSafeStorage()?.getItem('bragi-recent-searches');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      .slice(0, MAX_RECENT_SEARCHES);
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredRecentSearches(items: string[]) {
+  try {
+    getSafeStorage()?.setItem('bragi-recent-searches', JSON.stringify(items));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 let hudTimer: ReturnType<typeof setTimeout> | null = null;
 let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -176,6 +204,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   libraryLoading: false,
 
   searchQuery: '',
+  recentSearches: readStoredRecentSearches(),
 
   lyrics: null,
   lyricsLoading: false,
@@ -312,6 +341,27 @@ export const useAppStore = create<AppStore>((set, get) => ({
     get().setUiZoom(1, true);
   },
   setSearchQuery: (query) => set({ searchQuery: query }),
+  addRecentSearch: (query) => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    const next = [
+      trimmed,
+      ...get().recentSearches.filter((q) => q.toLowerCase() !== lower),
+    ].slice(0, MAX_RECENT_SEARCHES);
+    set({ recentSearches: next });
+    writeStoredRecentSearches(next);
+  },
+  removeRecentSearch: (query) => {
+    const lower = query.trim().toLowerCase();
+    const next = get().recentSearches.filter((q) => q.toLowerCase() !== lower);
+    set({ recentSearches: next });
+    writeStoredRecentSearches(next);
+  },
+  clearRecentSearches: () => {
+    set({ recentSearches: [] });
+    writeStoredRecentSearches([]);
+  },
   dismissHomeSyncError: () => set({ homeSyncError: null }),
 
   loadHome: async (force = false) => {

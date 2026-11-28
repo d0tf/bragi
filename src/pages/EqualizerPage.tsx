@@ -516,7 +516,7 @@ export function EqualizerPage() {
                       onChange={(e) =>
                         setBand(idx, { filter_type: e.target.value as FilterType })
                       }
-                      className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-0.5 font-mono text-[10px] text-ink-muted"
+                      className="appearance-none w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[10px] text-ink-secondary hover:bg-bg-hover cursor-pointer"
                     >
                       <option value="lowshelf">LS</option>
                       <option value="peaking">PK</option>
