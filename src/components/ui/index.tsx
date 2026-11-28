@@ -192,13 +192,13 @@ export function Button({
 }: ButtonProps) {
   const variantStyles = {
     primary:
-      'bg-accent text-accent-ink hover:bg-accent-hover shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_14px_-4px_rgba(244,63,94,0.45)]',
+      'bg-accent-fill text-on-accent hover:bg-accent-fill-hover',
     secondary:
-      'bg-bg-raised text-ink-primary border border-border-hairline hover:bg-bg-hover hover:border-border-strong shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]',
+      'bg-bg-raised text-ink-primary bragi-inset-strong hover:bg-bg-hover',
     ghost:
       'bg-transparent text-ink-secondary hover:bg-bg-raised hover:text-ink-primary active:bg-bg-hover',
     danger:
-      'bg-ember-subtle text-ember border border-ember/25 hover:bg-ember hover:text-white',
+      'bg-ember-soft text-ember border border-ember/25 hover:bg-ember hover:text-on-accent',
   };
   const sizeStyles = {
     sm: 'h-8 px-3 rounded-md text-[12px] font-medium gap-1.5',
@@ -254,9 +254,9 @@ export function IconButton({
       ? 'bg-accent text-accent-ink hover:bg-accent-hover'
       : 'bg-bg-raised text-ink-primary border border-border-hairline hover:bg-bg-hover',
     accent:
-      'bg-accent text-accent-ink hover:bg-accent-hover shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_4px_16px_-4px_rgba(244,63,94,0.5)]',
+      'bg-accent-fill text-on-accent hover:bg-accent-fill-hover',
     danger:
-      'bg-transparent text-ink-secondary hover:bg-ember hover:text-white active:bg-ember',
+      'bg-transparent text-ink-secondary hover:bg-ember hover:text-on-accent active:bg-ember',
   };
   const sizeStyles = {
     sm: 'h-7 w-7 rounded-md',
@@ -327,7 +327,7 @@ export function NavItem({
         'bragi-pressable w-full h-9 px-3 rounded-lg flex items-center gap-2.5 text-[13px] leading-[1.35] font-medium cursor-pointer',
         'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent',
         active
-          ? 'bg-bg-raised text-ink-primary shadow-[0_0_0_1px_var(--bragi-border-hairline),inset_0_1px_0_rgba(255,255,255,0.04)]'
+          ? 'bg-bg-raised text-ink-primary bragi-surface'
           : 'text-ink-secondary hover:bg-bg-card hover:text-ink-primary',
         className,
       )}

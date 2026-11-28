@@ -302,7 +302,7 @@ function ShelfSection({
                     className="h-full w-full"
                     imgClassName="bragi-media-card-img"
                   />
-                  <span className="bragi-media-card-play absolute bottom-2.5 right-2.5 h-10 w-10 rounded-full bg-accent text-accent-ink flex items-center justify-center shadow-[0_6px_16px_rgba(0,0,0,0.5)]">
+                  <span className="bragi-media-card-play bragi-floating absolute bottom-2.5 right-2.5 h-10 w-10 rounded-full bg-accent-fill text-on-accent flex items-center justify-center">
                     <Play size={15} strokeWidth={2} className="translate-x-[1px]" />
                   </span>
                 </div>
