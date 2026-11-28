@@ -20,6 +20,15 @@ struct HashPrefixVideoEntry {
     segments: Vec<RawSkipSegment>,
 }
 
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
 pub fn validate_sponsorblock_url(raw: &str) -> Result<String, String> {
     let parsed = url::Url::parse(raw.trim())
         .map_err(|e| format!("Invalid SponsorBlock API URL: {e}"))?;
@@ -31,6 +40,43 @@ pub fn validate_sponsorblock_url(raw: &str) -> Result<String, String> {
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("SponsorBlock API URL must not contain credentials".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("SponsorBlock API URL must not include query or fragment".into());
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+            {
+                return Err("SponsorBlock API URL must point to a public host".into());
+            }
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            if is_non_public_ipv4(ip) {
+                return Err("SponsorBlock API URL must point to a public host".into());
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_mapped_non_public = ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4);
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_unique_local
+                || is_link_local
+                || is_mapped_non_public
+            {
+                return Err("SponsorBlock API URL must point to a public host".into());
+            }
+        }
+        None => {
+            return Err("SponsorBlock API URL must include a host".into());
+        }
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
@@ -197,5 +243,35 @@ mod tests {
         assert!(validate_sponsorblock_url("file:///etc/passwd").is_err());
         assert!(validate_sponsorblock_url("https://user:pass@example.com").is_err());
         assert!(validate_sponsorblock_url("").is_err());
+    }
+
+    #[test]
+    fn rejects_query_fragment_and_private_hosts_in_sponsorblock_url() {
+        assert_eq!(
+            validate_sponsorblock_url("https://sponsor.ajay.app").unwrap(),
+            "https://sponsor.ajay.app"
+        );
+
+        let rejected = [
+            "https://sponsor.ajay.app?x=1",
+            "https://sponsor.ajay.app#frag",
+            "https://localhost:8443",
+            "https://api.localhost",
+            "https://nas.local",
+            "https://127.0.0.1",
+            "https://192.168.1.10",
+            "https://10.0.0.1",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://[fe80::1]",
+            "https://[fd00::1]",
+            "https://[::ffff:127.0.0.1]",
+        ];
+        for raw in rejected {
+            assert!(
+                validate_sponsorblock_url(raw).is_err(),
+                "expected rejected SponsorBlock URL: {raw}"
+            );
+        }
     }
 }

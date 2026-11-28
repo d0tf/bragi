@@ -78,7 +78,15 @@ pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok("yt-dlp".to_string());
     }
-    let stem = std::path::Path::new(trimmed)
+    let path = std::path::Path::new(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), None | Some("exe")) {
+        return Err("Custom yt-dlp path must point to a yt-dlp executable".into());
+    }
+    let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase());
@@ -3422,10 +3430,23 @@ async fn resolve_via_yt_dlp(
     let bin = validate_yt_dlp_path(custom_path)?;
 
     let url = format!("https://music.youtube.com/watch?v={video_id}");
-    let output = tokio::process::Command::new(&bin)
-        .args(["-J", "--no-playlist", "--no-warnings", "--", &url])
-        .output()
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args([
+        "--ignore-config",
+        "--no-exec",
+        "-J",
+        "--no-playlist",
+        "--no-warnings",
+        "--",
+        &url,
+    ])
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
+        .map_err(|_| "yt-dlp timed out after 15s".to_string())?
         .map_err(|e| format!("yt-dlp not available: {e}"))?;
 
     if !output.status.success() {
@@ -3589,6 +3610,24 @@ mod tests {
         assert!(validate_yt_dlp_path("cmd.exe").is_err());
         assert!(validate_yt_dlp_path(r"C:\Windows\System32\powershell.exe").is_err());
         assert!(validate_yt_dlp_path("yt-dlp\n--exec").is_err());
+    }
+
+    #[test]
+    fn rejects_script_extensions_in_yt_dlp_path() {
+        assert_eq!(validate_yt_dlp_path("").unwrap(), "yt-dlp");
+        assert_eq!(validate_yt_dlp_path("yt-dlp").unwrap(), "yt-dlp");
+        assert_eq!(validate_yt_dlp_path("yt-dlp.exe").unwrap(), "yt-dlp.exe");
+        assert_eq!(
+            validate_yt_dlp_path(r"C:\Tools\yt-dlp_x86.exe").unwrap(),
+            r"C:\Tools\yt-dlp_x86.exe"
+        );
+
+        assert!(validate_yt_dlp_path(r"C:\tools\yt-dlp.bat").is_err());
+        assert!(validate_yt_dlp_path("yt-dlp.cmd").is_err());
+        assert!(validate_yt_dlp_path("yt-dlp.ps1").is_err());
+        assert!(validate_yt_dlp_path("yt-dlp.vbs").is_err());
+        assert!(validate_yt_dlp_path("yt-dlp.js").is_err());
+        assert!(validate_yt_dlp_path("yt-dlp.com").is_err());
     }
 
     #[test]

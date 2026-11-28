@@ -733,6 +733,67 @@ fn validate_normalized_cookie(cookie: &str) -> Result<String, String> {
     Ok(compacted)
 }
 
+/// Allowlist for navigations inside the ephemeral YouTube Music sign-in WebView2 popup.
+/// Permits `about:blank` and HTTPS navigations to Google / YouTube auth origins (including
+/// subdomains needed for Google 2FA, passkey, and challenge frames) while rejecting insecure
+/// schemes and unrelated third-party hosts.
+pub fn is_allowed_login_navigation_url(url: &url::Url) -> bool {
+    if url.as_str().eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') {
+        return false;
+    }
+    matches!(
+        host.as_str(),
+        "accounts.google.com"
+            | "music.youtube.com"
+            | "www.youtube.com"
+            | "youtube.com"
+            | "myaccount.google.com"
+            | "gds.google.com"
+    ) || host.ends_with(".google.com")
+        || host.ends_with(".youtube.com")
+        || host.ends_with(".gstatic.com")
+        || host.ends_with(".googleusercontent.com")
+}
+
+/// Remove an ephemeral WebView2 profile directory with bounded retries so child processes
+/// (`msedgewebview2.exe`) have time to release SQLite file locks after window destruction.
+pub async fn purge_dir_with_retry(path: &std::path::Path) {
+    if !path.exists() {
+        return;
+    }
+    const MAX_ATTEMPTS: usize = 8;
+    let mut last_err = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    }
+    if path.exists() {
+        tracing::warn!(
+            "Failed to purge ephemeral WebView profile directory {} after {MAX_ATTEMPTS} attempts: {:?}",
+            path.display(),
+            last_err
+        );
+    }
+}
+
 pub struct AuthManager {
     pending_code: Arc<Mutex<Option<PendingDeviceLogin>>>,
     state: Arc<Mutex<AuthState>>,
@@ -772,8 +833,16 @@ impl AuthManager {
         self.login_generation.load(Ordering::SeqCst) == generation
     }
 
+    pub async fn purge_webview_profile_dir(&self) {
+        purge_dir_with_retry(&self.webview_profile_dir).await;
+    }
+
     /// Check if an existing YouTube Music web session cookie (or legacy OAuth token) is valid on startup.
     pub async fn check_existing_session(&self, http: &Client, rp: &RustyPipe) -> AuthState {
+        if self.webview_profile_dir.exists() {
+            self.purge_webview_profile_dir().await;
+        }
+
         if let Some(cookie) = self.cookie_store.load() {
             if let Some(profile) = fetch_web_remix_profile(http, &cookie).await {
                 *self.ytm_cookie.lock().await = Some(cookie.clone());
@@ -956,9 +1025,7 @@ impl AuthManager {
         let _ = rp.user_auth_logout().await;
         ChunkedSecretStore::os(KEYRING_CACHE_USER).delete();
         let _ = std::fs::remove_file(&self.fallback_file);
-        if self.webview_profile_dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.webview_profile_dir);
-        }
+        self.purge_webview_profile_dir().await;
         let cleared = AuthState::default();
         *self.state.lock().await = cleared.clone();
         cleared
@@ -1784,5 +1851,68 @@ fetch("https://music.youtube.com/youtubei/v1/browse", {
         assert!(compact.contains("SID=new_sid"));
         assert!(compact.contains("SAPISID=keep_sapi"));
         assert!(compact.contains("__Secure-3PSID=keep_3psid"));
+    }
+
+    #[test]
+    fn allows_only_google_and_youtube_https_login_urls() {
+        let allowed = [
+            "about:blank",
+            "https://accounts.google.com/ServiceLogin?service=youtube",
+            "https://music.youtube.com/",
+            "https://www.youtube.com/signin",
+            "https://youtube.com/",
+            "https://myaccount.google.com/security",
+            "https://gds.google.com/web/chip",
+            "https://ssl.gstatic.com/accounts/ui/logo.png",
+            "https://lh3.googleusercontent.com/a/default",
+            "https://ACCOUNTS.GOOGLE.COM/v3/signin",
+        ];
+        for raw in allowed {
+            let parsed = url::Url::parse(raw).expect("valid allowed url");
+            assert!(
+                is_allowed_login_navigation_url(&parsed),
+                "expected allowed URL: {raw}"
+            );
+        }
+
+        let rejected = [
+            "http://accounts.google.com/",
+            "http://music.youtube.com/",
+            "https://evil.example.com/accounts.google.com",
+            "https://evilgoogle.com/",
+            "https://.google.com/",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<script>alert(1)</script>",
+        ];
+        for raw in rejected {
+            let parsed = url::Url::parse(raw).expect("valid rejected url");
+            assert!(
+                !is_allowed_login_navigation_url(&parsed),
+                "expected rejected URL: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn purges_ephemeral_webview_profile_directory() {
+        let unique = format!(
+            "bragi-test-webview-purge-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let nested = dir.join("EBWebView").join("Default").join("Network");
+        std::fs::create_dir_all(&nested).expect("create temp webview profile tree");
+        std::fs::write(nested.join("Cookies"), b"dummy-sqlite-cookies")
+            .expect("write dummy cookie file");
+        std::fs::write(dir.join("Local State"), b"{}").expect("write dummy state file");
+        assert!(dir.exists());
+
+        purge_dir_with_retry(&dir).await;
+        assert!(!dir.exists(), "ephemeral webview profile dir should be purged");
     }
 }
