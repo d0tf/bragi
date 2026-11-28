@@ -4,38 +4,72 @@
   --font-sans: "Geist Variable", "Geist", system-ui, -apple-system, sans-serif;
   --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, monospace;
 
+  /* Spacing base (4px grid) */
+  --spacing: 4px;
+
+  /* Radii (DESIGN.md §3) */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+
+  /* Layout sizes (DESIGN.md §3) */
+  --size-titlebar: 48px;
+  --size-sidebar: 232px;
+  --size-playerbar: 80px;
+  --size-queue: 360px;
+
+  /* Surfaces */
   --color-bg-deep: var(--bragi-bg-deep);
   --color-bg-canvas: var(--bragi-bg-canvas);
   --color-bg-card: var(--bragi-bg-card);
   --color-bg-raised: var(--bragi-bg-raised);
   --color-bg-hover: var(--bragi-bg-hover);
 
-  --color-border-hairline: var(--bragi-border-hairline);
-  --color-border-strong: var(--bragi-border-strong);
+  /* Hairlines (v2 + legacy aliases) */
+  --color-hairline: var(--bragi-hairline);
+  --color-hairline-strong: var(--bragi-hairline-strong);
+  --color-border-hairline: var(--bragi-hairline);
+  --color-border-strong: var(--bragi-hairline-strong);
 
+  /* Ink */
   --color-ink-primary: var(--bragi-ink-primary);
   --color-ink-secondary: var(--bragi-ink-secondary);
   --color-ink-muted: var(--bragi-ink-muted);
 
+  /* Crimson voice */
   --color-accent: var(--bragi-accent);
   --color-accent-hover: var(--bragi-accent-hover);
-  --color-accent-ink: var(--bragi-accent-ink);
-  --color-accent-subtle: var(--bragi-accent-subtle);
+  --color-accent-fill: var(--bragi-accent-fill);
+  --color-accent-fill-hover: var(--bragi-accent-fill-hover);
+  --color-accent-soft: var(--bragi-accent-soft);
+  --color-on-accent: var(--bragi-on-accent);
+  /* Legacy aliases during phased migration */
+  --color-accent-ink: var(--bragi-on-accent);
+  --color-accent-subtle: var(--bragi-accent-soft);
 
+  /* Semantic status */
   --color-moss: var(--bragi-moss);
-  --color-moss-subtle: var(--bragi-moss-subtle);
+  --color-moss-soft: var(--bragi-moss-soft);
+  --color-moss-subtle: var(--bragi-moss-soft);
   --color-ember: var(--bragi-ember);
-  --color-ember-subtle: var(--bragi-ember-subtle);
+  --color-ember-soft: var(--bragi-ember-soft);
+  --color-ember-subtle: var(--bragi-ember-soft);
+
+  /* ASCII field layers */
+  --color-ascii-ink: var(--bragi-ascii-ink);
+  --color-ascii-ink-strong: var(--bragi-ascii-ink-strong);
+  --color-ascii-accent: var(--bragi-ascii-accent);
 }
 
-/* Emil Kowalski custom easing curves */
+/* Motion easing curves (DESIGN.md §6) */
 :root {
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
-/* Obsidian Dark (Default): True pitch-black surfaces + crisp white text + Skaldic Crimson accent */
+/* Obsidian Dark (Default — DESIGN.md §1) */
 :root,
 [data-theme="skald-dark"] {
   color-scheme: dark;
@@ -43,55 +77,89 @@
   --bragi-bg-canvas: #0a0a0c;
   --bragi-bg-card: #111114;
   --bragi-bg-raised: #18181b;
-  --bragi-bg-hover: #222226;
-
-  --bragi-border-hairline: rgba(255, 255, 255, 0.08);
-  --bragi-border-strong: rgba(255, 255, 255, 0.15);
-  --bragi-card-shadow: 0 0 0 1px rgba(255, 255, 255, 0.075), inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 8px 24px -12px rgba(0, 0, 0, 0.7);
-  --bragi-float-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 20px 44px -10px rgba(0, 0, 0, 0.85);
+  --bragi-bg-hover: #222227;
 
   --bragi-ink-primary: #fafafa;
   --bragi-ink-secondary: #a1a1aa;
-  --bragi-ink-muted: #71717a;
+  --bragi-ink-muted: #8b8b94;
+
+  --bragi-hairline: rgba(255, 255, 255, 0.07);
+  --bragi-hairline-strong: rgba(255, 255, 255, 0.14);
 
   --bragi-accent: #f43f5e;
   --bragi-accent-hover: #fb7185;
-  --bragi-accent-ink: #ffffff;
-  --bragi-accent-subtle: rgba(244, 63, 94, 0.14);
+  --bragi-accent-fill: #e11d48;
+  --bragi-accent-fill-hover: #be123c;
+  --bragi-accent-soft: rgba(244, 63, 94, 0.14);
+  --bragi-on-accent: #ffffff;
 
   --bragi-moss: #22c55e;
-  --bragi-moss-subtle: rgba(34, 197, 94, 0.14);
+  --bragi-moss-soft: rgba(34, 197, 94, 0.12);
   --bragi-ember: #ef4444;
-  --bragi-ember-subtle: rgba(239, 68, 68, 0.15);
+  --bragi-ember-soft: rgba(239, 68, 68, 0.14);
+
+  --bragi-ascii-ink: rgba(250, 250, 250, 0.10);
+  --bragi-ascii-ink-strong: rgba(250, 250, 250, 0.22);
+  --bragi-ascii-accent: rgba(244, 63, 94, 0.45);
+
+  --bragi-surface-shadow: 0 0 0 1px var(--bragi-hairline), 0 1px 2px rgba(0, 0, 0, 0.4);
+  --bragi-floating-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 18px 40px -12px rgba(0, 0, 0, 0.7);
+  --bragi-inset-strong: inset 0 0 0 1px var(--bragi-hairline-strong);
+  --bragi-focus-halo: 0 0 0 1px var(--bragi-accent), 0 0 0 4px var(--bragi-accent-soft);
+
+  /* Legacy aliases */
+  --bragi-border-hairline: var(--bragi-hairline);
+  --bragi-border-strong: var(--bragi-hairline-strong);
+  --bragi-accent-ink: var(--bragi-on-accent);
+  --bragi-accent-subtle: var(--bragi-accent-soft);
+  --bragi-moss-subtle: var(--bragi-moss-soft);
+  --bragi-ember-subtle: var(--bragi-ember-soft);
 }
 
-/* Pure Light (Optional): Crisp white & zinc + Skaldic Crimson */
+/* Pure Light (DESIGN.md §1) */
 [data-theme="vellum-light"] {
   color-scheme: light;
   --bragi-bg-deep: #f4f4f5;
   --bragi-bg-canvas: #ffffff;
   --bragi-bg-card: #fafafa;
-  --bragi-bg-raised: #f1f1f4;
+  --bragi-bg-raised: #f4f4f5;
   --bragi-bg-hover: #e4e4e7;
-
-  --bragi-border-hairline: rgba(9, 9, 11, 0.08);
-  --bragi-border-strong: rgba(9, 9, 11, 0.16);
-  --bragi-card-shadow: 0 0 0 1px rgba(9, 9, 11, 0.08), 0 2px 8px -4px rgba(0, 0, 0, 0.06);
-  --bragi-float-shadow: 0 0 0 1px rgba(9, 9, 11, 0.1), 0 16px 36px -10px rgba(0, 0, 0, 0.16);
 
   --bragi-ink-primary: #09090b;
   --bragi-ink-secondary: #52525b;
-  --bragi-ink-muted: #71717a;
+  --bragi-ink-muted: #63636b;
+
+  --bragi-hairline: rgba(9, 9, 11, 0.08);
+  --bragi-hairline-strong: rgba(9, 9, 11, 0.16);
 
   --bragi-accent: #e11d48;
   --bragi-accent-hover: #be123c;
-  --bragi-accent-ink: #ffffff;
-  --bragi-accent-subtle: rgba(225, 29, 72, 0.1);
+  --bragi-accent-fill: #e11d48;
+  --bragi-accent-fill-hover: #be123c;
+  --bragi-accent-soft: rgba(225, 29, 72, 0.10);
+  --bragi-on-accent: #ffffff;
 
-  --bragi-moss: #16a34a;
-  --bragi-moss-subtle: rgba(22, 163, 74, 0.12);
+  --bragi-moss: #15803d;
+  --bragi-moss-soft: rgba(21, 128, 61, 0.10);
   --bragi-ember: #dc2626;
-  --bragi-ember-subtle: rgba(220, 38, 38, 0.12);
+  --bragi-ember-soft: rgba(220, 38, 38, 0.10);
+
+  --bragi-ascii-ink: rgba(9, 9, 11, 0.09);
+  --bragi-ascii-ink-strong: rgba(9, 9, 11, 0.18);
+  --bragi-ascii-accent: rgba(225, 29, 72, 0.35);
+
+  --bragi-surface-shadow: 0 0 0 1px var(--bragi-hairline), 0 1px 2px rgba(9, 9, 11, 0.06);
+  --bragi-floating-shadow: 0 0 0 1px rgba(9, 9, 11, 0.08), 0 18px 40px -12px rgba(9, 9, 11, 0.18);
+  --bragi-inset-strong: inset 0 0 0 1px var(--bragi-hairline-strong);
+  --bragi-focus-halo: 0 0 0 1px var(--bragi-accent), 0 0 0 4px var(--bragi-accent-soft);
+
+  /* Legacy aliases */
+  --bragi-border-hairline: var(--bragi-hairline);
+  --bragi-border-strong: var(--bragi-hairline-strong);
+  --bragi-accent-ink: var(--bragi-on-accent);
+  --bragi-accent-subtle: var(--bragi-accent-soft);
+  --bragi-moss-subtle: var(--bragi-moss-soft);
+  --bragi-ember-subtle: var(--bragi-ember-soft);
 }
 
 * {
@@ -106,7 +174,7 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background-color: var(--bragi-bg-canvas);
+  background-color: var(--bragi-bg-deep);
   color: var(--bragi-ink-primary);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
@@ -124,7 +192,7 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--bragi-border-strong);
+  background: var(--bragi-hairline-strong);
   border-radius: 999px;
   border: 2px solid transparent;
   background-clip: content-box;
@@ -150,16 +218,24 @@ input[type="range"].bragi-range:focus-visible {
   border-radius: 4px;
 }
 
-/* Shadow-ring elevation helpers */
+/* Shadow-ring elevation helpers (DESIGN.md §3) */
 .bragi-surface {
-  box-shadow: var(--bragi-card-shadow);
+  box-shadow: var(--bragi-surface-shadow);
 }
 
 .bragi-floating {
-  box-shadow: var(--bragi-float-shadow);
+  box-shadow: var(--bragi-floating-shadow);
 }
 
-/* Emil Kowalski @starting-style GPU transitions (transform + opacity only) */
+.bragi-inset-strong {
+  box-shadow: var(--bragi-inset-strong);
+}
+
+.bragi-search-field:focus-within {
+  box-shadow: var(--bragi-focus-halo);
+}
+
+/* Origin-aware @starting-style transitions (DESIGN.md §6) */
 .bragi-popover-enter {
   transform-origin: bottom right;
   opacity: 1;
@@ -171,6 +247,20 @@ input[type="range"].bragi-range:focus-visible {
   @starting-style {
     opacity: 0;
     transform: translateY(6px) scale(0.95);
+  }
+}
+
+.bragi-menu-enter {
+  transform-origin: top right;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    transform 160ms var(--ease-out),
+    opacity 140ms var(--ease-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
   }
 }
 
@@ -227,23 +317,23 @@ input[type="range"].bragi-range:focus-visible {
   opacity: 1;
   transform: translateY(0) scale(1);
   transition:
-    transform 260ms var(--ease-out),
-    opacity 200ms var(--ease-out);
+    transform 240ms var(--ease-out),
+    opacity 180ms var(--ease-out);
 
   @starting-style {
     opacity: 0;
-    transform: translateY(12px) scale(0.96);
+    transform: translateY(10px) scale(0.96);
   }
 }
 
-/* Tactile press & fine-pointer hover polish */
+/* Tactile press physics & hover gating (DESIGN.md §6) */
 .bragi-pressable {
   transition:
-    transform 160ms var(--ease-out),
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    box-shadow 180ms ease;
+    transform 120ms var(--ease-out),
+    background-color 140ms var(--ease-out),
+    border-color 140ms var(--ease-out),
+    color 140ms var(--ease-out),
+    box-shadow 160ms var(--ease-out);
 }
 
 .bragi-pressable:active {
@@ -264,16 +354,32 @@ input[type="range"].bragi-range:focus-visible {
 
 @media (hover: hover) and (pointer: fine) {
   .group:hover .bragi-media-card-img {
-    transform: scale(1.04);
+    transform: scale(1.03);
   }
 
-  .group:hover .bragi-media-card-play {
+  .group:hover .bragi-media-card-play,
+  .group:focus-within .bragi-media-card-play {
     opacity: 1;
     transform: translateY(0) scale(1);
   }
 }
 
-/* Apple Music Karaoke progressive sweep + eased multi-stop vignette */
+/* Now-playing 3-bar indicator (DESIGN.md §6) */
+@keyframes bragi-eq-bar {
+  0% {
+    transform: scaleY(0.28);
+  }
+  100% {
+    transform: scaleY(1);
+  }
+}
+
+.bragi-now-playing-bar {
+  transform-origin: bottom center;
+  animation: bragi-eq-bar 900ms ease-in-out infinite alternate;
+}
+
+/* Karaoke word sweep & eased lyrics mask */
 .karaoke-line-fill {
   background-clip: text;
   -webkit-background-clip: text;
@@ -321,25 +427,57 @@ input[type="range"].bragi-range:focus-visible {
   animation: bragi-dot-pulse 1.5s ease-in-out infinite;
 }
 
-/* Reduced motion: gentler opacity fades, zero transform movement */
+/* ASCII Field fade masks (DESIGN.md §5) */
+.bragi-ascii-mask-hero {
+  mask-image:
+    linear-gradient(to left, black 35%, transparent 100%),
+    linear-gradient(to bottom, black 55%, transparent 100%);
+  mask-composite: intersect;
+  -webkit-mask-image:
+    linear-gradient(to left, black 35%, transparent 100%),
+    linear-gradient(to bottom, black 55%, transparent 100%);
+  -webkit-mask-composite: source-in;
+}
+
+.bragi-ascii-mask-bottom {
+  mask-image: linear-gradient(to top, black 20%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, black 20%, transparent 100%);
+}
+
+.bragi-ascii-mask-radial {
+  mask-image: radial-gradient(ellipse 72% 72% at 50% 50%, black 25%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 72% 72% at 50% 50%, black 25%, transparent 100%);
+}
+
+/* Global reduced motion (DESIGN.md §6) */
 @media (prefers-reduced-motion: reduce) {
   .bragi-popover-enter,
+  .bragi-menu-enter,
   .bragi-modal-panel,
   .bragi-stage-enter,
   .bragi-drawer-right,
   .bragi-toast-enter {
     transform: none !important;
-    transition: opacity 180ms ease !important;
+    transition: opacity 150ms ease !important;
   }
 
   .bragi-pressable:active,
   .group:hover .bragi-media-card-img,
-  .bragi-media-card-play {
+  .group:hover .bragi-media-card-play {
     transform: none !important;
+  }
+
+  .bragi-now-playing-bar {
+    animation: none !important;
+    transform: scaleY(0.6) !important;
   }
 
   .interlude-dot {
     animation: none !important;
     opacity: 0.7;
+  }
+
+  [data-ascii-field="true"] {
+    transition: none !important;
   }
 }

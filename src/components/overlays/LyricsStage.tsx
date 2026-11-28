@@ -154,15 +154,11 @@ export function LyricsStage() {
       aria-label="Synced Lyrics Stage"
       className="bragi-stage-enter fixed inset-x-0 top-11 bottom-[84px] z-30 bg-bg-canvas overflow-hidden flex"
     >
-      {/* Lightweight zero-texture ambient gradient wash */}
+      {/* Subtle token-backed ambient ground */}
       {ambientBackdrop && (
         <div
           aria-hidden="true"
-          className="absolute inset-0 pointer-events-none"
-          style={{
-            background:
-              'radial-gradient(ellipse 65% 60% at 22% 45%, rgba(244, 63, 94, 0.11), transparent 70%), radial-gradient(ellipse 55% 55% at 78% 60%, rgba(244, 63, 94, 0.06), transparent 72%)',
-          }}
+          className="absolute inset-0 pointer-events-none bg-bg-canvas"
         />
       )}
 
