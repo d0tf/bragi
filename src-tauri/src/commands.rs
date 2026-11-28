@@ -246,9 +246,10 @@ pub async fn play_track(
     queue: Option<Vec<TrackItem>>,
     queue_index: Option<usize>,
 ) -> Result<PlayerStateSnapshot, String> {
-    // Update queue immediately
-    {
+    // Advance generation and update queue immediately
+    let generation = {
         let mut ps = state.player_state.lock();
+        let generation = state.next_playback_generation();
         ps.current_track = Some(track.clone());
         ps.is_buffering = true;
         ps.is_playing = true;
@@ -263,7 +264,8 @@ pub async fn play_track(
             ps.queue = vec![track.clone()];
             ps.queue_index = 0;
         }
-    }
+        generation
+    };
     state.push_recent(track.clone());
     state.update_smtc_metadata(&track);
     let _ = app.emit("player:state", state.player_state.lock().clone());
@@ -284,6 +286,10 @@ pub async fn play_track(
         sponsorblock::fetch_segments(&state.http, &track.video_id, &sb_cfg, &dnt_cfg, &state.dnt)
     );
 
+    if !state.is_playback_generation_current(generation) {
+        return Ok(state.player_state.lock().clone());
+    }
+
     // Record blocked YouTube web telemetry pings for transparency (native client sends 0 telemetry!)
     if dnt_cfg.enabled {
         state.dnt.record_telemetry_blocked(3);
@@ -293,6 +299,9 @@ pub async fn play_track(
         Ok((chosen, available)) => {
             {
                 let mut ps = state.player_state.lock();
+                if !state.is_playback_generation_current(generation) {
+                    return Ok(ps.clone());
+                }
                 ps.active_stream = Some(chosen.info.clone());
                 ps.available_streams = available;
                 ps.sponsor_segments = segments.clone();
@@ -327,9 +336,11 @@ pub async fn play_track(
                 let vid = track.video_id.clone();
                 tokio::spawn(async move {
                     let related = ytm::fetch_radio_up_next(&st.rustypipe, &vid).await;
-                    if !related.is_empty() {
+                    if !related.is_empty() && st.is_playback_generation_current(generation) {
                         let mut ps = st.player_state.lock();
-                        if ps.current_track.as_ref().map(|t| t.video_id.as_str()) == Some(vid.as_str())
+                        if st.is_playback_generation_current(generation)
+                            && ps.current_track.as_ref().map(|t| t.video_id.as_str())
+                                == Some(vid.as_str())
                             && ps.queue.len() <= 1
                         {
                             ps.queue.extend(related);
@@ -347,6 +358,9 @@ pub async fn play_track(
         }
         Err(err) => {
             let mut ps = state.player_state.lock();
+            if !state.is_playback_generation_current(generation) {
+                return Ok(ps.clone());
+            }
             ps.is_buffering = false;
             ps.is_playing = false;
             ps.error_message = Some(err.clone());
@@ -470,28 +484,51 @@ pub async fn switch_audio_quality(
     state.persist_config();
     let _ = app.emit("config:updated", state.config.lock().clone());
 
-    let (track_opt, pos, was_playing) = {
+    let (generation, track_opt) = {
         let ps = state.player_state.lock();
-        (ps.current_track.clone(), ps.position_secs, ps.is_playing)
+        (
+            state.current_playback_generation(),
+            ps.current_track.clone(),
+        )
     };
 
     if let Some(track) = track_opt {
         let is_logged_in = state.auth.get_state().await.is_logged_in;
         let q_cfg = state.config.lock().quality_changer.clone();
-        if let Ok((chosen, available)) =
-            ytm::resolve_audio_streams(&state.rustypipe, &track.video_id, &q_cfg, is_logged_in)
-                .await
-        {
-            {
-                let mut ps = state.player_state.lock();
-                ps.active_stream = Some(chosen.info.clone());
-                ps.available_streams = available;
+        let stream_res = ytm::resolve_audio_streams(
+            &state.rustypipe,
+            &track.video_id,
+            &q_cfg,
+            is_logged_in,
+        )
+        .await;
+
+        if !state.is_playback_generation_current(generation) {
+            return Ok(state.player_state.lock().clone());
+        }
+
+        match stream_res {
+            Ok((chosen, available)) => {
+                let (live_pos, was_playing) = {
+                    let mut ps = state.player_state.lock();
+                    if !state.is_playback_generation_current(generation) {
+                        return Ok(ps.clone());
+                    }
+                    ps.active_stream = Some(chosen.info.clone());
+                    ps.available_streams = available;
+                    (ps.position_secs, ps.is_playing)
+                };
+                state.audio.send(AudioCommand::Load {
+                    stream: chosen,
+                    start_secs: live_pos,
+                    auto_play: was_playing,
+                });
             }
-            state.audio.send(AudioCommand::Load {
-                stream: chosen,
-                start_secs: pos,
-                auto_play: was_playing,
-            });
+            Err(err) => {
+                return Err(format!(
+                    "Saved quality preference, but stream reload failed: {err}"
+                ));
+            }
         }
     }
 

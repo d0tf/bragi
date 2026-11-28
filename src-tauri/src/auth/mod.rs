@@ -5,6 +5,7 @@ use rustypipe::cache::CacheStorage;
 use rustypipe::client::{OauthDeviceCode, RustyPipe};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -215,6 +216,7 @@ pub struct AuthManager {
     pending_code: Arc<Mutex<Option<OauthDeviceCode>>>,
     state: Arc<Mutex<AuthState>>,
     fallback_file: PathBuf,
+    login_generation: Arc<AtomicU64>,
 }
 
 impl AuthManager {
@@ -223,6 +225,7 @@ impl AuthManager {
             pending_code: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(AuthState::default())),
             fallback_file,
+            login_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -248,6 +251,7 @@ impl AuthManager {
         &self,
         rp: &RustyPipe,
     ) -> Result<DeviceLoginPrompt, String> {
+        let generation = self.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let code = rp
             .user_auth_get_code()
             .await
@@ -265,7 +269,11 @@ impl AuthManager {
             expires_in_secs: code.expires_in,
         };
 
-        *self.pending_code.lock().await = Some(code);
+        let mut pending = self.pending_code.lock().await;
+        if self.login_generation.load(Ordering::SeqCst) != generation {
+            return Err("Browser login was cancelled".into());
+        }
+        *pending = Some(code);
         Ok(prompt)
     }
 
@@ -275,6 +283,7 @@ impl AuthManager {
         http: &Client,
         rp: &RustyPipe,
     ) -> Result<Option<AuthState>, String> {
+        let generation = self.login_generation.load(Ordering::SeqCst);
         let code_opt = self.pending_code.lock().await.take();
         let Some(code) = code_opt else {
             return Ok(None);
@@ -282,23 +291,46 @@ impl AuthManager {
 
         match rp.user_auth_login(&code).await {
             Ok(true) => {
+                if self.login_generation.load(Ordering::SeqCst) != generation {
+                    let _ = rp.user_auth_logout().await;
+                    return Ok(None);
+                }
                 let state = build_authenticated_state(http, rp).await;
+                if self.login_generation.load(Ordering::SeqCst) != generation {
+                    let _ = rp.user_auth_logout().await;
+                    return Ok(None);
+                }
                 *self.state.lock().await = state.clone();
                 Ok(Some(state))
             }
             Ok(false) => {
-                *self.pending_code.lock().await = Some(code);
+                let mut pending = self.pending_code.lock().await;
+                if self.login_generation.load(Ordering::SeqCst) == generation {
+                    *pending = Some(code);
+                }
                 Ok(None)
             }
-            Err(e) => Err(format!("Browser login failed or expired: {e}")),
+            Err(e) => {
+                if self.login_generation.load(Ordering::SeqCst) != generation {
+                    return Ok(None);
+                }
+                Err(format!("Browser login failed or expired: {e}"))
+            }
         }
     }
 
     pub async fn cancel_pending_login(&self) {
-        *self.pending_code.lock().await = None;
+        let mut pending = self.pending_code.lock().await;
+        self.login_generation.fetch_add(1, Ordering::SeqCst);
+        *pending = None;
     }
 
     pub async fn logout(&self, rp: &RustyPipe) -> AuthState {
+        {
+            let mut pending = self.pending_code.lock().await;
+            self.login_generation.fetch_add(1, Ordering::SeqCst);
+            *pending = None;
+        }
         let _ = rp.user_auth_logout().await;
         if let Ok(entry) = Entry::new(KEYRING_SERVICE, KEYRING_CACHE_USER) {
             let _ = entry.delete_credential();
@@ -438,7 +470,6 @@ pub fn parse_data_api_channel_profile(val: &Value) -> Option<AuthState> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct MockSecretStore {
         slot: Arc<std::sync::Mutex<Option<String>>>,
@@ -691,5 +722,34 @@ mod tests {
         let prof = parse_data_api_channel_profile(&sample).expect("profile");
         assert_eq!(prof.account_name.as_deref(), Some("Naufal Music"));
         assert_eq!(prof.account_handle.as_deref(), Some("@naufalmusic"));
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_login_advances_generation_and_clears_code() {
+        let temp = TempCacheFile::unique("cancel-gen");
+        let (store, _slot) = MockSecretStore::new();
+        let mgr = AuthManager::new(temp.path());
+
+        let initial_generation = mgr.login_generation.load(Ordering::SeqCst);
+        mgr.cancel_pending_login().await;
+        let next_generation = mgr.login_generation.load(Ordering::SeqCst);
+
+        assert_eq!(next_generation, initial_generation + 1);
+        assert!(mgr.pending_code.lock().await.is_none());
+
+        let http = Client::new();
+        let rp = RustyPipe::builder()
+            .storage(Box::new(SecureCacheStorage::with_secret_store(
+                temp.path(),
+                Box::new(store),
+            )))
+            .build()
+            .expect("failed to construct test RustyPipe client");
+
+        let poll_res = mgr
+            .poll_login_once(&http, &rp)
+            .await
+            .expect("poll_login_once without pending code should not error");
+        assert!(poll_res.is_none());
     }
 }

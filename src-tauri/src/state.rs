@@ -9,7 +9,29 @@ use parking_lot::Mutex;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+#[derive(Debug, Default)]
+pub struct PlaybackGeneration(AtomicU64);
+
+impl PlaybackGeneration {
+    pub fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.current() == generation
+    }
+}
 
 pub struct AppState {
     pub config: Mutex<AppConfig>,
@@ -26,9 +48,22 @@ pub struct AppState {
     pub current_streams: Mutex<Vec<ResolvedAudioStream>>,
     pub local_recent: Mutex<Vec<TrackItem>>,
     pub smtc: Mutex<Option<souvlaki::MediaControls>>,
+    pub playback_generation: PlaybackGeneration,
 }
 
 impl AppState {
+    pub fn next_playback_generation(&self) -> u64 {
+        self.playback_generation.next()
+    }
+
+    pub fn current_playback_generation(&self) -> u64 {
+        self.playback_generation.current()
+    }
+
+    pub fn is_playback_generation_current(&self, generation: u64) -> bool {
+        self.playback_generation.is_current(generation)
+    }
+
     pub fn persist_config(&self) {
         let cfg = self.config.lock().clone();
         if let Err(e) = cfg.save_to_file(&self.config_path) {
@@ -106,3 +141,27 @@ impl AppState {
 }
 
 pub type SharedAppState = Arc<AppState>;
+
+#[cfg(test)]
+mod tests {
+    use super::PlaybackGeneration;
+
+    #[test]
+    fn playback_generation_is_monotonic_and_invalidates_previous() {
+        let tracker = PlaybackGeneration::new();
+        assert_eq!(tracker.current(), 0);
+        assert!(tracker.is_current(0));
+
+        let first = tracker.next();
+        assert_eq!(first, 1);
+        assert_eq!(tracker.current(), first);
+        assert!(tracker.is_current(first));
+        assert!(!tracker.is_current(0));
+
+        let second = tracker.next();
+        assert!(second > first);
+        assert_eq!(second, 2);
+        assert!(tracker.is_current(second));
+        assert!(!tracker.is_current(first));
+    }
+}

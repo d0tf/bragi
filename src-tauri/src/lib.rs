@@ -15,7 +15,7 @@ use crate::models::{PlayerStateSnapshot, TrackItem};
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::LyricsService;
-use crate::state::{AppState, SharedAppState};
+use crate::state::{AppState, PlaybackGeneration, SharedAppState};
 use parking_lot::Mutex;
 use rustypipe::client::RustyPipe;
 use std::sync::Arc;
@@ -164,6 +164,7 @@ pub fn run() {
                 current_streams: Mutex::new(Vec::new()),
                 local_recent: Mutex::new(local_recent),
                 smtc: Mutex::new(None),
+                playback_generation: PlaybackGeneration::new(),
             });
 
             *shared_state_cell.lock() = Some(state.clone());

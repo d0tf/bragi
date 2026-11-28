@@ -19,22 +19,38 @@ export function AuthModal() {
   useEffect(() => {
     if (!open || !prompt) return;
     let cancelled = false;
-    const interval = setInterval(async () => {
-      if (cancelled) return;
-      try {
-        const result = await bragiApi.pollBrowserLogin();
-        if (result && result.is_logged_in) {
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    const scheduleNext = () => {
+      timerId = setTimeout(async () => {
+        if (cancelled) return;
+        try {
+          const result = await bragiApi.pollBrowserLogin();
+          if (cancelled) return;
+          if (result && result.is_logged_in) {
+            setPrompt(null);
+            setOpen(false);
+            return;
+          }
+        } catch (e) {
+          if (cancelled) return;
+          setError(String(e));
           setPrompt(null);
-          setOpen(false);
+          return;
         }
-      } catch (e) {
-        setError(String(e));
-        setPrompt(null);
-      }
-    }, 3500);
+        if (!cancelled) {
+          scheduleNext();
+        }
+      }, 3500);
+    };
+
+    scheduleNext();
+
     return () => {
       cancelled = true;
-      clearInterval(interval);
+      if (timerId !== undefined) {
+        clearTimeout(timerId);
+      }
     };
   }, [open, prompt, setOpen]);
 
