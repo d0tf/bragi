@@ -56,6 +56,8 @@ export function PlayerBar() {
   const playNext = useAppStore((s) => s.playNext);
   const playPrev = useAppStore((s) => s.playPrev);
   const seekTo = useAppStore((s) => s.seekTo);
+  const seekPreviewSecs = useAppStore((s) => s.seekPreviewSecs);
+  const setSeekPreviewSecs = useAppStore((s) => s.setSeekPreviewSecs);
   const setVolume = useAppStore((s) => s.setVolume);
   const stepVolume = useAppStore((s) => s.stepVolume);
   const switchQuality = useAppStore((s) => s.switchQuality);
@@ -63,9 +65,35 @@ export function PlayerBar() {
   const cycleRepeat = useAppStore((s) => s.cycleRepeat);
 
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
-  const [draggingSeek, setDraggingSeek] = useState<number | null>(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const [hoverSeek, setHoverSeek] = useState<{ pct: number; secs: number } | null>(null);
   const qualityMenuRef = useRef<HTMLDivElement>(null);
+  const scrubValueRef = useRef<number | null>(null);
+
+  const commitScrub = () => {
+    const target = scrubValueRef.current;
+    scrubValueRef.current = null;
+    setIsScrubbing(false);
+    if (target !== null) {
+      void seekTo(target);
+    } else if (seekPreviewSecs !== null) {
+      setSeekPreviewSecs(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!isScrubbing) return;
+    const onRelease = () => commitScrub();
+    window.addEventListener('pointerup', onRelease);
+    window.addEventListener('pointercancel', onRelease);
+    window.addEventListener('blur', onRelease);
+    return () => {
+      window.removeEventListener('pointerup', onRelease);
+      window.removeEventListener('pointercancel', onRelease);
+      window.removeEventListener('blur', onRelease);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isScrubbing]);
 
   useEffect(() => {
     if (!qualityMenuOpen) return;
@@ -117,7 +145,7 @@ export function PlayerBar() {
   const rawDuration = Math.max(player.duration_secs, track?.duration_secs ?? 0);
   const hasDuration = rawDuration > 0.5;
   const duration = hasDuration ? rawDuration : 0;
-  const rawPos = draggingSeek ?? player.position_secs;
+  const rawPos = seekPreviewSecs ?? player.position_secs;
   const currentPos = hasDuration ? Math.min(duration, Math.max(0, rawPos)) : Math.max(0, rawPos);
   const progressPct = hasDuration
     ? Math.min(100, Math.max(0, (currentPos / duration) * 100))
@@ -203,7 +231,7 @@ export function PlayerBar() {
           <div
             style={{ left: `${progressPct}%` }}
             className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 h-3 w-3 rounded-full bg-ink-primary ring-2 ring-accent transition-[opacity,transform] duration-150 ease-[var(--ease-out)] z-20 ${
-              draggingSeek !== null
+              seekPreviewSecs !== null
                 ? 'opacity-100 scale-100'
                 : 'opacity-0 scale-75 group-hover:opacity-100 group-hover:scale-100'
             }`}
@@ -218,16 +246,22 @@ export function PlayerBar() {
           step={0.1}
           value={hasDuration ? currentPos : 0}
           disabled={!track || !hasDuration}
-          onChange={(e) => setDraggingSeek(Number(e.target.value))}
-          onMouseUp={(e) => {
-            const v = Number((e.target as HTMLInputElement).value);
-            setDraggingSeek(null);
-            void seekTo(v);
+          onPointerDown={() => setIsScrubbing(true)}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            scrubValueRef.current = v;
+            setIsScrubbing(true);
+            setSeekPreviewSecs(v);
           }}
+          onPointerUp={() => commitScrub()}
+          onPointerCancel={() => commitScrub()}
           onKeyUp={(e) => {
             const v = Number((e.target as HTMLInputElement).value);
-            setDraggingSeek(null);
-            void seekTo(v);
+            scrubValueRef.current = v;
+            commitScrub();
+          }}
+          onBlur={() => {
+            if (scrubValueRef.current !== null) commitScrub();
           }}
           className="bragi-range absolute inset-0 w-full opacity-0 cursor-pointer z-30"
         />

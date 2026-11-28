@@ -63,8 +63,10 @@ interface AppStore {
 
   volumeHudValue: number | null;
   sponsorToast: SponsorSkipEvent | null;
+  seekPreviewSecs: number | null;
 
   init: () => Promise<void>;
+  setSeekPreviewSecs: (secs: number | null) => void;
   setActiveTab: (tab: NavTab) => void;
   navigateBack: () => void;
   navigateForward: () => void;
@@ -256,6 +258,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   volumeHudValue: null,
   sponsorToast: null,
+  seekPreviewSecs: null,
+
+  setSeekPreviewSecs: (secs) => set({ seekPreviewSecs: secs }),
 
   init: async () => {
     if (get().initialized) return;
@@ -604,7 +609,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   playTrack: async (track, queue, queueIndex) => {
-    set({ lyrics: null });
+    set({ lyrics: null, seekPreviewSecs: null });
     try {
       const snap = await bragiApi.playTrack(track, queue, queueIndex);
       set({ player: snap });
@@ -725,6 +730,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   seekTo: async (secs) => {
+    set((s) => ({
+      seekPreviewSecs: null,
+      player: { ...s.player, position_secs: secs },
+    }));
     const snap = await bragiApi.seekTo(secs);
     set({ player: snap });
   },

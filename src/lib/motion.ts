@@ -1,9 +1,8 @@
 import gsap from 'gsap';
 import { useGSAP } from '@gsap/react';
-import { Flip } from 'gsap/Flip';
 
-// Register GSAP React & Flip plugins once at module level (gsap-react & gsap-plugins guidelines)
-gsap.registerPlugin(useGSAP, Flip);
+// Register GSAP React plugin once at module level (gsap-react guideline)
+gsap.registerPlugin(useGSAP);
 
 export function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -12,4 +11,4 @@ export function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-export { gsap, useGSAP, Flip };
+export { gsap, useGSAP };
