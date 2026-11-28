@@ -36,6 +36,18 @@ fn should_emit_track_ended(
     eof_reached && !ended_emitted && queued_samples < 64
 }
 
+const MAX_CONSECUTIVE_IO_ERRORS: u32 = 3;
+const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 16;
+
+fn should_abort_on_error(is_io_error: bool, consecutive_errors: u32) -> bool {
+    let limit = if is_io_error {
+        MAX_CONSECUTIVE_IO_ERRORS
+    } else {
+        MAX_CONSECUTIVE_DECODE_ERRORS
+    };
+    consecutive_errors >= limit
+}
+
 const MAX_PCM_BUFFER_SAMPLES: usize = 48_000 * 2 * 3; // ~3 seconds stereo buffer
 
 #[derive(Debug, Clone)]
@@ -263,6 +275,7 @@ fn run_audio_thread(
         base_position_secs: f64,
         eof_reached: bool,
         ended_emitted: bool,
+        consecutive_errors: u32,
     }
 
     let mut active: Option<ActiveDecoder> = None;
@@ -381,6 +394,7 @@ fn run_audio_thread(
                                                         base_position_secs: actual_start,
                                                         eof_reached: false,
                                                         ended_emitted: false,
+                                                        consecutive_errors: 0,
                                                     });
                                                     pipe.is_playing
                                                         .store(auto_play, Ordering::Relaxed);
@@ -429,6 +443,7 @@ fn run_audio_thread(
                                     dec.base_position_secs = 0.0;
                                     dec.eof_reached = false;
                                     dec.ended_emitted = false;
+                                    dec.consecutive_errors = 0;
                                     pipe.pcm_queue.lock().clear();
                                     pipe.samples_played.store(0, Ordering::Relaxed);
                                     ignored_sponsor_uuids.clear();
@@ -476,6 +491,7 @@ fn run_audio_thread(
                             dec.base_position_secs = clamped;
                             dec.eof_reached = false;
                             dec.ended_emitted = false;
+                            dec.consecutive_errors = 0;
                             pipe.pcm_queue.lock().clear();
                             pipe.samples_played.store(0, Ordering::Relaxed);
                             event_cb(AudioEvent::Position {
@@ -525,6 +541,7 @@ fn run_audio_thread(
                             dec.base_position_secs = clamped;
                             dec.eof_reached = false;
                             dec.ended_emitted = false;
+                            dec.consecutive_errors = 0;
                             pipe.pcm_queue.lock().clear();
                             pipe.samples_played.store(0, Ordering::Relaxed);
                         }
@@ -534,12 +551,14 @@ fn run_audio_thread(
         }
 
         // 2. Decode packets ahead to keep the CPAL PCM ring comfortably fed
+        let mut abort_error: Option<String> = None;
         if let Some(dec) = active.as_mut() {
             if !dec.ended_emitted {
                 let queued = pipe.pcm_queue.lock().len();
                 if !dec.eof_reached && queued < MAX_PCM_BUFFER_SAMPLES / 2 {
                     match dec.format.next_packet() {
                         Ok(Some(packet)) => {
+                            dec.consecutive_errors = 0;
                             if packet.track_id == dec.track_id {
                                 if let Ok(audio_buf) = dec.decoder.decode(&packet) {
                                     scratch_interleaved.clear();
@@ -564,76 +583,95 @@ fn run_audio_thread(
                         {
                             dec.eof_reached = true;
                         }
-                        Err(_) => {
-                            // Skip corrupt packet and continue
+                        Err(symphonia::core::errors::Error::IoError(ref e)) => {
+                            dec.consecutive_errors += 1;
+                            if should_abort_on_error(true, dec.consecutive_errors) {
+                                abort_error = Some(format!("Audio stream interrupted: {e}"));
+                            }
+                        }
+                        Err(e) => {
+                            dec.consecutive_errors += 1;
+                            if should_abort_on_error(false, dec.consecutive_errors) {
+                                abort_error = Some(format!("Audio decode failed: {e}"));
+                            }
                         }
                     }
                 }
 
-                // Compute live playback position
-                let played_frames = pipe.samples_played.load(Ordering::Relaxed);
-                let pos_secs =
-                    dec.base_position_secs + (played_frames as f64 / pipe.output_sample_rate as f64);
+                if abort_error.is_none() {
+                    // Compute live playback position
+                    let played_frames = pipe.samples_played.load(Ordering::Relaxed);
+                    let pos_secs = dec.base_position_secs
+                        + (played_frames as f64 / pipe.output_sample_rate as f64);
 
-                // SponsorBlock frame-accurate auto-skip check
-                if pipe.is_playing.load(Ordering::Relaxed) && !sponsor_segments.is_empty() {
-                    if let Some(seg) = sponsor_segments.iter().find(|s| {
-                        !ignored_sponsor_uuids.contains(&s.uuid)
-                            && pos_secs >= s.start
-                            && pos_secs < (s.end - 0.35)
-                    }) {
-                        let target = seg.end;
-                        let evt = SponsorSkipEvent {
-                            category: seg.category.clone(),
-                            from_secs: pos_secs,
-                            to_secs: target,
-                            uuid: seg.uuid.clone(),
-                        };
-                        if dec
-                            .format
-                            .seek(
-                                SeekMode::Coarse,
-                                SeekTo::Time {
-                                    time: secs_to_time(target),
-                                    track_id: Some(dec.track_id),
-                                },
-                            )
-                            .is_ok()
-                        {
-                            dec.decoder.reset();
-                            dec.base_position_secs = target;
-                            dec.eof_reached = false;
-                            dec.ended_emitted = false;
-                            pipe.pcm_queue.lock().clear();
-                            pipe.samples_played.store(0, Ordering::Relaxed);
-                            event_cb(AudioEvent::SponsorSkipped(evt));
+                    // SponsorBlock frame-accurate auto-skip check
+                    if pipe.is_playing.load(Ordering::Relaxed) && !sponsor_segments.is_empty() {
+                        if let Some(seg) = sponsor_segments.iter().find(|s| {
+                            !ignored_sponsor_uuids.contains(&s.uuid)
+                                && pos_secs >= s.start
+                                && pos_secs < (s.end - 0.35)
+                        }) {
+                            let target = seg.end;
+                            let evt = SponsorSkipEvent {
+                                category: seg.category.clone(),
+                                from_secs: pos_secs,
+                                to_secs: target,
+                                uuid: seg.uuid.clone(),
+                            };
+                            if dec
+                                .format
+                                .seek(
+                                    SeekMode::Coarse,
+                                    SeekTo::Time {
+                                        time: secs_to_time(target),
+                                        track_id: Some(dec.track_id),
+                                    },
+                                )
+                                .is_ok()
+                            {
+                                dec.decoder.reset();
+                                dec.base_position_secs = target;
+                                dec.eof_reached = false;
+                                dec.ended_emitted = false;
+                                dec.consecutive_errors = 0;
+                                pipe.pcm_queue.lock().clear();
+                                pipe.samples_played.store(0, Ordering::Relaxed);
+                                event_cb(AudioEvent::SponsorSkipped(evt));
+                            }
                         }
                     }
-                }
 
-                // Check end-of-track
-                if should_emit_track_ended(
-                    dec.eof_reached,
-                    dec.ended_emitted,
-                    pipe.pcm_queue.lock().len(),
-                ) {
-                    dec.ended_emitted = true;
-                    pipe.is_playing.store(false, Ordering::Relaxed);
-                    event_cb(AudioEvent::TrackEnded);
-                    continue;
-                }
+                    // Check end-of-track
+                    if should_emit_track_ended(
+                        dec.eof_reached,
+                        dec.ended_emitted,
+                        pipe.pcm_queue.lock().len(),
+                    ) {
+                        dec.ended_emitted = true;
+                        pipe.is_playing.store(false, Ordering::Relaxed);
+                        event_cb(AudioEvent::TrackEnded);
+                        continue;
+                    }
 
-                // Emit smooth ~12Hz UI position ticks (needed for Apple Music karaoke sweep!)
-                if last_tick.elapsed() >= Duration::from_millis(80) {
-                    last_tick = std::time::Instant::now();
-                    event_cb(AudioEvent::Position {
-                        position_secs: pos_secs,
-                        duration_secs: dec.duration_secs,
-                        is_playing: pipe.is_playing.load(Ordering::Relaxed),
-                        is_buffering: false,
-                    });
+                    // Emit smooth ~12Hz UI position ticks (needed for Apple Music karaoke sweep!)
+                    if last_tick.elapsed() >= Duration::from_millis(80) {
+                        last_tick = std::time::Instant::now();
+                        event_cb(AudioEvent::Position {
+                            position_secs: pos_secs,
+                            duration_secs: dec.duration_secs,
+                            is_playing: pipe.is_playing.load(Ordering::Relaxed),
+                            is_buffering: false,
+                        });
+                    }
                 }
             }
+        }
+
+        if let Some(msg) = abort_error {
+            pipe.is_playing.store(false, Ordering::Relaxed);
+            active = None;
+            event_cb(AudioEvent::Error(msg));
+            continue;
         }
 
         thread::sleep(Duration::from_millis(8));
@@ -719,6 +757,14 @@ mod tests {
         // After rewind (ended_emitted=false, eof_reached=false) and reaching EOF again
         assert!(!should_emit_track_ended(false, false, 0));
         assert!(should_emit_track_ended(true, false, 0));
+    }
+
+    #[test]
+    fn error_abort_threshold_separates_io_and_corrupt_packets() {
+        assert!(!should_abort_on_error(true, 2));
+        assert!(should_abort_on_error(true, 3));
+        assert!(!should_abort_on_error(false, 15));
+        assert!(should_abort_on_error(false, 16));
     }
 
     #[test]

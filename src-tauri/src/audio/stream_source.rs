@@ -97,6 +97,7 @@ fn fetch_range(
         let resp = client
             .get(&url)
             .header(RANGE, range_header)
+            .timeout(std::time::Duration::from_secs(12))
             .send()
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("HTTP range error: {e}")))?;

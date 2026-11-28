@@ -62,6 +62,8 @@ pub fn run() {
 
             let http = reqwest::Client::builder()
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .expect("failed to build HTTP client");
 
@@ -71,10 +73,7 @@ pub fn run() {
                 .expect("failed to initialize RustyPipe");
 
             let rt_handle = tauri::async_runtime::handle().inner().clone();
-            let discord = {
-                let _guard = rt_handle.enter();
-                DiscordHandle::spawn(initial_config.discord.clone())
-            };
+            let discord = DiscordHandle::spawn(initial_config.discord.clone());
 
             let app_handle_audio = app.handle().clone();
             let shared_state_cell: Arc<Mutex<Option<SharedAppState>>> = Arc::new(Mutex::new(None));
@@ -97,7 +96,7 @@ pub fn run() {
                             is_playing,
                             is_buffering,
                         } => {
-                            let (track_opt, dur_final) = {
+                            let dur_final = {
                                 let mut ps = st.player_state.lock();
                                 ps.position_secs = position_secs;
                                 if duration_secs > 1.0 {
@@ -105,7 +104,7 @@ pub fn run() {
                                 }
                                 ps.is_playing = is_playing;
                                 ps.is_buffering = is_buffering;
-                                (ps.current_track.clone(), ps.duration_secs)
+                                ps.duration_secs
                             };
                             let _ = app_handle_audio.emit(
                                 "player:tick",
@@ -116,9 +115,6 @@ pub fn run() {
                                     "is_buffering": is_buffering
                                 }),
                             );
-                            if let Some(track) = track_opt {
-                                st.discord.update_track(track, is_playing, position_secs, dur_final);
-                            }
                         }
                         AudioEvent::TrackEnded => {
                             let snap = {

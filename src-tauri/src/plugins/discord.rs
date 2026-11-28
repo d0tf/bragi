@@ -1,12 +1,21 @@
 use crate::config::{DiscordConfig, DiscordStatusDisplay};
 use crate::models::TrackItem;
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use parking_lot::Mutex;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
 
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(15);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const HANGUL_FILLER: &str = "\u{3164}";
+
+fn can_attempt_connect(last_attempt: Option<Instant>, now: Instant, backoff: Duration) -> bool {
+    match last_attempt {
+        None => true,
+        Some(prev) => now.saturating_duration_since(prev) >= backoff,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum DiscordCommand {
@@ -23,18 +32,25 @@ pub enum DiscordCommand {
 
 #[derive(Clone)]
 pub struct DiscordHandle {
-    tx: mpsc::UnboundedSender<DiscordCommand>,
+    tx: Arc<Mutex<mpsc::Sender<DiscordCommand>>>,
 }
 
 impl DiscordHandle {
     pub fn spawn(initial_cfg: DiscordConfig) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_discord_worker(initial_cfg, rx));
-        Self { tx }
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("bragi-discord-rpc".into())
+            .spawn(move || {
+                run_discord_worker(initial_cfg, rx);
+            })
+            .expect("failed to spawn discord rpc thread");
+        Self {
+            tx: Arc::new(Mutex::new(tx)),
+        }
     }
 
     pub fn update_config(&self, cfg: DiscordConfig) {
-        let _ = self.tx.send(DiscordCommand::UpdateConfig(cfg));
+        let _ = self.tx.lock().send(DiscordCommand::UpdateConfig(cfg));
     }
 
     pub fn update_track(
@@ -44,7 +60,7 @@ impl DiscordHandle {
         position_secs: f64,
         duration_secs: f64,
     ) {
-        let _ = self.tx.send(DiscordCommand::UpdateTrack {
+        let _ = self.tx.lock().send(DiscordCommand::UpdateTrack {
             track,
             is_playing,
             position_secs,
@@ -53,99 +69,124 @@ impl DiscordHandle {
     }
 
     pub fn clear(&self) {
-        let _ = self.tx.send(DiscordCommand::Clear);
+        let _ = self.tx.lock().send(DiscordCommand::Clear);
     }
 }
 
-async fn run_discord_worker(
-    mut cfg: DiscordConfig,
-    mut rx: mpsc::UnboundedReceiver<DiscordCommand>,
-) {
+fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut connected = false;
     let mut active_client_id = String::new();
     let mut last_track: Option<(TrackItem, bool, f64, f64)> = None;
-    let mut last_sent = Instant::now() - PROGRESS_THROTTLE;
+    let mut last_sent = Instant::now()
+        .checked_sub(PROGRESS_THROTTLE)
+        .unwrap_or_else(Instant::now);
+    let mut last_connect_attempt: Option<Instant> = None;
     let mut paused_since: Option<Instant> = None;
-    let mut tick = tokio::time::interval(RECONNECT_BACKOFF);
 
     loop {
-        tokio::select! {
-            Some(cmd) = rx.recv() => {
-                match cmd {
-                    DiscordCommand::Shutdown => {
+        match rx.recv_timeout(RECONNECT_BACKOFF) {
+            Ok(cmd) => match cmd {
+                DiscordCommand::Shutdown => {
+                    disconnect(&mut client, &mut connected);
+                    break;
+                }
+                DiscordCommand::UpdateConfig(new_cfg) => {
+                    let id_changed = new_cfg.client_id != active_client_id;
+                    let was_enabled = cfg.enabled;
+                    cfg = new_cfg;
+                    if !cfg.enabled {
                         disconnect(&mut client, &mut connected);
-                        break;
-                    }
-                    DiscordCommand::UpdateConfig(new_cfg) => {
-                        let id_changed = new_cfg.client_id != active_client_id;
-                        cfg = new_cfg;
-                        if !cfg.enabled {
-                            disconnect(&mut client, &mut connected);
-                        } else if id_changed || !connected {
-                            disconnect(&mut client, &mut connected);
+                    } else if id_changed || !connected {
+                        disconnect(&mut client, &mut connected);
+                        let now = Instant::now();
+                        if id_changed
+                            || !was_enabled
+                            || can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF)
+                        {
+                            last_connect_attempt = Some(now);
                             try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
                         }
-                        if connected {
-                            if let Some((ref track, playing, pos, dur)) = last_track {
-                                if !send_presence(&mut client, &cfg, track, playing, pos, dur) {
-                                    disconnect(&mut client, &mut connected);
-                                }
-                                last_sent = Instant::now();
-                            }
-                        }
                     }
-                    DiscordCommand::Clear => {
-                        last_track = None;
-                        paused_since = None;
-                        if connected {
-                            if let Some(c) = client.as_mut() {
-                                let _ = c.clear_activity();
-                            }
-                        }
-                    }
-                    DiscordCommand::UpdateTrack { track, is_playing, position_secs, duration_secs } => {
-                        let changed = match &last_track {
-                            None => true,
-                            Some((prev, prev_playing, prev_pos, _)) => {
-                                prev.video_id != track.video_id
-                                    || *prev_playing != is_playing
-                                    || (position_secs - *prev_pos).abs() > 3.5
-                            }
-                        };
-
-                        if !is_playing {
-                            if paused_since.is_none() {
-                                paused_since = Some(Instant::now());
-                            }
-                        } else {
-                            paused_since = None;
-                        }
-
-                        last_track = Some((track.clone(), is_playing, position_secs, duration_secs));
-
-                        if !cfg.enabled {
-                            continue;
-                        }
-                        if !connected {
-                            try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
-                        }
-                        if connected && (changed || last_sent.elapsed() >= PROGRESS_THROTTLE) {
-                            if !send_presence(&mut client, &cfg, &track, is_playing, position_secs, duration_secs) {
+                    if connected {
+                        if let Some((ref track, playing, pos, dur)) = last_track {
+                            if !send_presence(&mut client, &cfg, track, playing, pos, dur) {
                                 disconnect(&mut client, &mut connected);
-                            } else {
-                                last_sent = Instant::now();
                             }
+                            last_sent = Instant::now();
                         }
                     }
                 }
-            }
-            _ = tick.tick() => {
+                DiscordCommand::Clear => {
+                    last_track = None;
+                    paused_since = None;
+                    if connected {
+                        if let Some(c) = client.as_mut() {
+                            let _ = c.clear_activity();
+                        }
+                    }
+                }
+                DiscordCommand::UpdateTrack {
+                    track,
+                    is_playing,
+                    position_secs,
+                    duration_secs,
+                } => {
+                    let changed = match &last_track {
+                        None => true,
+                        Some((prev, prev_playing, prev_pos, _)) => {
+                            prev.video_id != track.video_id
+                                || *prev_playing != is_playing
+                                || (position_secs - *prev_pos).abs() > 3.5
+                        }
+                    };
+
+                    if !is_playing {
+                        if paused_since.is_none() {
+                            paused_since = Some(Instant::now());
+                        }
+                    } else {
+                        paused_since = None;
+                    }
+
+                    last_track = Some((track.clone(), is_playing, position_secs, duration_secs));
+
+                    if !cfg.enabled {
+                        continue;
+                    }
+                    if !connected {
+                        let now = Instant::now();
+                        if can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF) {
+                            last_connect_attempt = Some(now);
+                            try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                        }
+                    }
+                    if connected && (changed || last_sent.elapsed() >= PROGRESS_THROTTLE) {
+                        if !send_presence(
+                            &mut client,
+                            &cfg,
+                            &track,
+                            is_playing,
+                            position_secs,
+                            duration_secs,
+                        ) {
+                            disconnect(&mut client, &mut connected);
+                        } else {
+                            last_sent = Instant::now();
+                        }
+                    }
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !cfg.enabled {
                     continue;
                 }
                 if !connected && cfg.auto_reconnect {
-                    try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                    let now = Instant::now();
+                    if can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF) {
+                        last_connect_attempt = Some(now);
+                        try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                    }
                     if connected {
                         if let Some((ref track, playing, pos, dur)) = last_track {
                             let _ = send_presence(&mut client, &cfg, track, playing, pos, dur);
@@ -164,6 +205,10 @@ async fn run_discord_worker(
                         }
                     }
                 }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                disconnect(&mut client, &mut connected);
+                break;
             }
         }
     }
@@ -289,5 +334,22 @@ mod tests {
         assert_eq!(padded.chars().count(), 128);
         assert!(padded.ends_with("..."));
         assert_eq!(padded, format!("{}...", "a".repeat(125)));
+    }
+
+    #[test]
+    fn reconnect_backoff_throttles_repeated_connect_attempts() {
+        let t0 = Instant::now();
+        let backoff = Duration::from_secs(5);
+        assert!(can_attempt_connect(None, t0, backoff));
+        assert!(!can_attempt_connect(
+            Some(t0),
+            t0 + Duration::from_millis(80),
+            backoff
+        ));
+        assert!(can_attempt_connect(
+            Some(t0),
+            t0 + Duration::from_secs(5),
+            backoff
+        ));
     }
 }
