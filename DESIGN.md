@@ -111,11 +111,11 @@ Scale (owned exclusively by `Heading`, `Text`, `Label`, `Badge`, `Display`, `Lyr
 
 ## 4. Brand & Icons
 
-- **App icon / mark**: the **Berkanan rune ᛒ** (Elder Futhark "B") drawn as one continuous round-capped stroke. Files in `src/assets/icons/`:
-  - `bragi-icon.svg` / `icon.ico` / `icon.png` / `32x32.png` / `128x128.png` / `128x128@2x.png` — white rune on `#e11d48` squircle. Generate all Tauri sizes with `npx tauri icon src/assets/icons/bragi-icon-1024.png`.
+- **App icon / mark**: the **Berkanan rune ᛒ** (Elder Futhark "B") drawn as one continuous round-capped stroke. Master source files live in `src/assets/brand/` and compiled runtime/installer icons live in `src-tauri/icons/`:
+  - `bragi-icon.svg` / `bragi-icon-1024.png` — white rune on `#e11d48` squircle. Regenerate Tauri sizes with `pnpm tauri icon src/assets/brand/bragi-icon-1024.png`.
   - `bragi-icon-dark.svg` — crimson rune on obsidian (alternative).
   - `bragi-mark.svg` — rune alone, `#f43f5e`; title bar at 18px next to the "Bragi" wordmark (Clash Display 600, 16px).
-  - `bragi-tray.svg` / `bragi-tray-16.png` — white single-ink tray icon (use `#09090b` stroke for light taskbars).
+  - `bragi-tray.svg` (compiled as `src-tauri/icons/bragi-tray-32.png`) — white single-ink tray icon (use `#09090b` stroke for light taskbars).
   - Never rotate, outline or circle the rune; min size 14px; clear space ½ rune width.
 - **UI icons**: Lucide, 24px grid, `strokeWidth={1.75}`, 18px in nav/toolbars, 20px in transport. Rest `ink-secondary` → hover `ink-primary` → active `accent`. Filled glyphs only for play/pause.
 
