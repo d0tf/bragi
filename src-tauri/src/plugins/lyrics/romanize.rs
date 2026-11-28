@@ -1,12 +1,24 @@
-use crate::config::DoNotTrackConfig;
 use crate::models::LyricsResult;
-use crate::plugins::do_not_track::DoNotTrackGuard;
-use reqwest::Client;
-use serde_json::Value;
-use std::time::Duration;
+use lindera::dictionary::load_dictionary;
+use lindera::mode::Mode;
+use lindera::segmenter::Segmenter;
+use pinyin::ToPinyin;
+use std::borrow::Cow;
+use std::sync::OnceLock;
 
-const TRANSLATE_RM_URL: &str = "https://translate.googleapis.com/translate_a/single";
-const MAX_CHUNK_CHARS: usize = 1350;
+static JP_SEGMENTER: OnceLock<Option<Segmenter>> = OnceLock::new();
+
+fn jp_segmenter() -> Option<&'static Segmenter> {
+    JP_SEGMENTER
+        .get_or_init(|| match load_dictionary("embedded://ipadic") {
+            Ok(dict) => Some(Segmenter::new(Mode::Normal, dict, None)),
+            Err(e) => {
+                tracing::warn!("Failed to load embedded IPADIC dictionary: {e}");
+                None
+            }
+        })
+        .as_ref()
+}
 
 /// Returns true if `text` contains non-Latin script characters that benefit from romanization
 /// (Japanese Kana/Kanji, CJK Ideographs, Korean Hangul, Cyrillic, Greek, Thai, Arabic, Devanagari).
@@ -35,172 +47,323 @@ fn is_non_latin_script_char(ch: char) -> bool {
     )
 }
 
-/// Post-process a fetched `LyricsResult` (from LRCLIB or YouTube Music) to attach
-/// contextual romanization (`Romaji`, Revised Romanization, Pinyin, etc.) with pure-Rust offline fallback.
-pub async fn romanize_lyrics_result(
-    http: &Client,
-    result: &mut LyricsResult,
-    dnt_cfg: &DoNotTrackConfig,
-    dnt_guard: &DoNotTrackGuard,
-) {
+fn is_kana(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(c, 0x3040..=0x309F | 0x30A0..=0x30FF | 0xFF66..=0xFF9F)
+}
+
+fn is_cjk_ideograph(ch: char) -> bool {
+    let c = ch as u32;
+    matches!(c, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+fn is_hangul(ch: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&ch)
+}
+
+/// 100% offline, zero-network morphological post-processor for fetched lyrics (LRCLIB / YouTube Music).
+/// - Japanese (Kanji + Kana): MeCab IPADIC (`lindera`) with accurate Kanji readings, particle rules, and natural word spacing.
+/// - Chinese (Hanzi without Kana): spaced Pinyin (`pinyin`).
+/// - Korean (Hangul): Revised Romanization with clean syllable boundaries.
+/// - Cyrillic & Greek: Latin transliteration.
+pub fn romanize_lyrics_result(result: &mut LyricsResult) {
     if result.instrumental {
         return;
     }
 
     if !result.lines.is_empty() {
-        let targets: Vec<(usize, String)> = result
+        let song_is_japanese = result
             .lines
             .iter()
-            .enumerate()
-            .filter(|(_, line)| needs_romanization(&line.text))
-            .map(|(idx, line)| (idx, line.text.clone()))
-            .collect();
+            .any(|l| l.text.chars().any(is_kana));
 
-        if targets.is_empty() {
-            return;
-        }
-
-        let texts: Vec<String> = targets.iter().map(|(_, t)| t.clone()).collect();
-        let romanized = romanize_lines_batch(http, &texts, dnt_cfg, dnt_guard).await;
-
-        for ((line_idx, orig), rom) in targets.into_iter().zip(romanized.into_iter()) {
+        for line in &mut result.lines {
+            if !needs_romanization(&line.text) {
+                continue;
+            }
+            let rom = romanize_line(&line.text, song_is_japanese);
             let trimmed = rom.trim();
-            if !trimmed.is_empty() && trimmed != orig.trim() {
-                result.lines[line_idx].romanized = Some(trimmed.to_string());
+            if !trimmed.is_empty() && trimmed != line.text.trim() {
+                line.romanized = Some(trimmed.to_string());
             }
         }
     } else if let Some(ref plain) = result.plain_text {
         if !needs_romanization(plain) {
             return;
         }
-        let raw_lines: Vec<String> = plain.lines().map(|l| l.to_string()).collect();
-        let targets: Vec<(usize, String)> = raw_lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| needs_romanization(l))
-            .map(|(i, l)| (i, l.clone()))
-            .collect();
+        let song_is_japanese = plain.chars().any(is_kana);
+        let mut out_lines = Vec::new();
+        let mut any_changed = false;
 
-        if targets.is_empty() {
-            return;
-        }
-
-        let texts: Vec<String> = targets.iter().map(|(_, t)| t.clone()).collect();
-        let romanized = romanize_lines_batch(http, &texts, dnt_cfg, dnt_guard).await;
-
-        let mut out_lines = vec![String::new(); raw_lines.len()];
-        for ((idx, orig), rom) in targets.into_iter().zip(romanized.into_iter()) {
-            let trimmed = rom.trim();
-            if !trimmed.is_empty() && trimmed != orig.trim() {
-                out_lines[idx] = trimmed.to_string();
+        for raw_line in plain.lines() {
+            if needs_romanization(raw_line) {
+                let rom = romanize_line(raw_line, song_is_japanese);
+                let trimmed = rom.trim();
+                if !trimmed.is_empty() && trimmed != raw_line.trim() {
+                    any_changed = true;
+                    out_lines.push(trimmed.to_string());
+                } else {
+                    out_lines.push(String::new());
+                }
+            } else {
+                out_lines.push(String::new());
             }
         }
-        if out_lines.iter().any(|l| !l.is_empty()) {
+
+        if any_changed {
             result.romanized_plain_text = Some(out_lines.join("\n"));
         }
     }
 }
 
-async fn romanize_lines_batch(
-    http: &Client,
-    lines: &[String],
-    dnt_cfg: &DoNotTrackConfig,
-    dnt_guard: &DoNotTrackGuard,
-) -> Vec<String> {
-    let mut results = Vec::with_capacity(lines.len());
-    let mut cursor = 0;
+/// Romanize a single lyric line offline into clean, spaced, readable Latin script.
+pub fn romanize_line(input: &str, song_is_japanese: bool) -> String {
+    let normalized = normalize_fullwidth_punctuation(input);
+    let has_kana = normalized.chars().any(is_kana);
+    let has_cjk = normalized.chars().any(is_cjk_ideograph);
 
-    while cursor < lines.len() {
-        let mut end = cursor;
-        let mut char_count = 0usize;
-        while end < lines.len() {
-            let next_len = lines[end].chars().count() + 1;
-            if end > cursor && char_count + next_len > MAX_CHUNK_CHARS {
-                break;
-            }
-            char_count += next_len;
-            end += 1;
-        }
-
-        let chunk = &lines[cursor..end];
-        match fetch_contextual_romanization(http, chunk, dnt_cfg, dnt_guard).await {
-            Some(rom_chunk) if rom_chunk.len() == chunk.len() => {
-                for (orig, rom) in chunk.iter().zip(rom_chunk.into_iter()) {
-                    if rom.trim().is_empty() || needs_romanization(&rom) {
-                        results.push(romanize_offline(orig));
-                    } else {
-                        results.push(rom);
-                    }
-                }
-            }
-            _ => {
-                for orig in chunk {
-                    results.push(romanize_offline(orig));
-                }
-            }
-        }
-
-        cursor = end;
-    }
-
-    results
-}
-
-async fn fetch_contextual_romanization(
-    http: &Client,
-    chunk: &[String],
-    dnt_cfg: &DoNotTrackConfig,
-    dnt_guard: &DoNotTrackGuard,
-) -> Option<Vec<String>> {
-    let joined = chunk.join("\n");
-    let headers = dnt_guard.privacy_headers(dnt_cfg);
-
-    let resp = http
-        .get(TRANSLATE_RM_URL)
-        .headers(headers)
-        .query(&[
-            ("client", "gtx"),
-            ("sl", "auto"),
-            ("tl", "en"),
-            ("dt", "rm"),
-            ("q", joined.as_str()),
-        ])
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-        .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
-    }
-
-    let val: Value = resp.json().await.ok()?;
-    parse_translate_rm_response(&val, chunk.len())
-}
-
-/// Extract line-aligned romanization strings from a `translate_a/single?dt=rm` JSON array.
-pub fn parse_translate_rm_response(val: &Value, expected_lines: usize) -> Option<Vec<String>> {
-    let segments = val.get(0)?.as_array()?;
-    let mut joined = String::new();
-    for seg in segments {
-        if let Some(rm) = seg.get(3).and_then(|v| v.as_str()) {
-            joined.push_str(rm);
-        }
-    }
-    if joined.trim().is_empty() {
-        return None;
-    }
-    let split: Vec<String> = joined.lines().map(|l| l.trim().to_string()).collect();
-    if split.len() == expected_lines {
-        Some(split)
+    let raw = if has_kana || (song_is_japanese && has_cjk) {
+        romanize_japanese(&normalized)
+    } else if has_cjk {
+        romanize_chinese(&normalized)
     } else {
-        None
-    }
+        romanize_non_cjk(&normalized)
+    };
+
+    polish_romanized_line(&raw)
 }
 
-/// Deterministic zero-dependency offline romanizer for Korean Hangul, Japanese Hiragana/Katakana,
-/// and Cyrillic (used automatically if offline or if contextual transliteration is unavailable).
-pub fn romanize_offline(input: &str) -> String {
+fn normalize_fullwidth_punctuation(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '　' => out.push(' '),
+            '（' => out.push('('),
+            '）' => out.push(')'),
+            '「' | '『' => out.push('"'),
+            '」' | '』' => out.push('"'),
+            '、' => out.push_str(", "),
+            '。' => out.push_str(". "),
+            '！' => out.push('!'),
+            '？' => out.push('?'),
+            '…' => out.push_str("..."),
+            '〜' | '～' => out.push('~'),
+            '・' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn romanize_japanese(text: &str) -> String {
+    let Some(segmenter) = jp_segmenter() else {
+        return romanize_non_cjk(text);
+    };
+
+    let Ok(mut tokens) = segmenter.segment(Cow::Borrowed(text)) else {
+        return romanize_non_cjk(text);
+    };
+
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut prev_was_jp = false;
+    let mut prev_was_open_punct = false;
+
+    for token in tokens.iter_mut() {
+        let surface = token.surface.to_string();
+        if surface.trim().is_empty() {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_was_jp = false;
+            prev_was_open_punct = false;
+            continue;
+        }
+
+        let details = token.details();
+        let pos = details.first().copied().unwrap_or("");
+        let sub_pos = details.get(1).copied().unwrap_or("");
+        let reading = details.get(7).copied().unwrap_or("*");
+        let pron = details.get(8).copied().unwrap_or("*");
+
+        let is_jp_token = surface.chars().any(|c| is_kana(c) || is_cjk_ideograph(c));
+        let is_closing_punct = matches!(
+            surface.as_str(),
+            ")" | "]" | "\"" | "," | "." | "!" | "?" | "..." | "~" | ":" | ";"
+        );
+        let is_opening_punct = matches!(surface.as_str(), "(" | "[");
+
+        // Determine whether this Japanese token attaches to the previous word without a space
+        // (verb/adjective inflections, auxiliaries, suffixes, conjunctive particles like て/で/ながら)
+        let attaches_to_prev = prev_was_jp
+            && is_jp_token
+            && (pos == "助動詞"
+                || sub_pos == "接尾"
+                || sub_pos == "非自立"
+                || (pos == "助詞" && sub_pos == "接続助詞"));
+
+        let piece = if !is_jp_token {
+            if surface.chars().any(|c| is_hangul(c) || cyrillic_romaji(c).is_some()) {
+                romanize_non_cjk(&surface)
+            } else {
+                surface.clone()
+            }
+        } else if pos == "助詞" && surface == "は" {
+            "wa".to_string()
+        } else if pos == "助詞" && surface == "へ" {
+            "e".to_string()
+        } else if pos == "助詞" && surface == "を" {
+            "o".to_string()
+        } else {
+            let kana_src = if !reading.is_empty() && reading != "*" {
+                reading
+            } else if !pron.is_empty() && pron != "*" {
+                pron
+            } else {
+                surface.as_str()
+            };
+            let converted = kana_to_hepburn(kana_src);
+            if converted.chars().any(is_cjk_ideograph) {
+                // Rare kanji absent from IPADIC: transliterate leftover ideographs cleanly
+                romanize_leftover_cjk(&converted)
+            } else {
+                converted
+            }
+        };
+
+        if piece.is_empty() {
+            continue;
+        }
+
+        let needs_space = !out.is_empty()
+            && !out.ends_with(' ')
+            && !prev_was_open_punct
+            && !is_closing_punct
+            && !attaches_to_prev;
+
+        // Avoid breaking contractions or ASCII punctuation like `don't` / `born...`
+        let is_ascii_continuation = !is_jp_token
+            && !prev_was_jp
+            && (piece.starts_with('\'') || piece.starts_with('.') || out.ends_with('\''));
+
+        if needs_space && !is_ascii_continuation {
+            out.push(' ');
+        }
+
+        out.push_str(&piece);
+        prev_was_jp = is_jp_token;
+        prev_was_open_punct = is_opening_punct;
+    }
+
+    out
+}
+
+fn romanize_chinese(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut prev_was_han = false;
+
+    for ch in text.chars() {
+        if let Some(py) = ch.to_pinyin() {
+            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('(') {
+                out.push(' ');
+            }
+            out.push_str(py.plain());
+            prev_was_han = true;
+        } else {
+            if prev_was_han && ch.is_alphanumeric() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            if is_hangul(ch) {
+                out.push_str(&romanize_hangul_syllable(ch));
+            } else if let Some(cyr) = cyrillic_romaji(ch) {
+                out.push_str(cyr);
+            } else {
+                out.push(ch);
+            }
+            prev_was_han = false;
+        }
+    }
+
+    out
+}
+
+fn romanize_leftover_cjk(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        if is_cjk_ideograph(ch) {
+            if let Some(py) = ch.to_pinyin() {
+                out.push_str(py.plain());
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn romanize_non_cjk(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() * 2);
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_hangul(ch) {
+            out.push_str(&romanize_hangul_syllable(ch));
+            i += 1;
+            continue;
+        }
+        if is_kana(ch) {
+            let start = i;
+            while i < chars.len() && (is_kana(chars[i]) || chars[i] == 'ー') {
+                i += 1;
+            }
+            let slice: String = chars[start..i].iter().collect();
+            out.push_str(&kana_to_hepburn(&slice));
+            continue;
+        }
+        if let Some(cyr) = cyrillic_romaji(ch) {
+            out.push_str(cyr);
+            i += 1;
+            continue;
+        }
+        if let Some(gr) = greek_romaji(ch) {
+            out.push_str(gr);
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+fn polish_romanized_line(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = collapsed
+        .replace(" ,", ",")
+        .replace(" .", ".")
+        .replace(" !", "!")
+        .replace(" ?", "?")
+        .replace("( ", "(")
+        .replace(" )", ")");
+
+    // Capitalize the first ASCII letter of the line for clean readability
+    let mut chars = cleaned.chars();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut capitalized = false;
+    while let Some(ch) = chars.next() {
+        if !capitalized && ch.is_ascii_alphabetic() {
+            out.push(ch.to_ascii_uppercase());
+            capitalized = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn kana_to_hepburn(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len() * 2);
     let mut i = 0;
@@ -208,14 +371,7 @@ pub fn romanize_offline(input: &str) -> String {
     while i < chars.len() {
         let ch = chars[i];
 
-        // Korean Hangul syllable block (U+AC00..=U+D7A3) -> Revised Romanization
-        if ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
-            out.push_str(&romanize_hangul_syllable(ch));
-            i += 1;
-            continue;
-        }
-
-        // Japanese small tsu gemination (っ / ッ)
+        // Small tsu gemination (っ / ッ)
         if ch == 'っ' || ch == 'ッ' {
             if let Some(&next) = chars.get(i + 1) {
                 if let Some(next_rom) = kana_single_romaji(next) {
@@ -230,7 +386,7 @@ pub fn romanize_offline(input: &str) -> String {
             continue;
         }
 
-        // Japanese katakana prolonged sound mark (ー)
+        // Prolonged sound mark (ー)
         if ch == 'ー' {
             if let Some(last_v) = out.chars().last() {
                 if matches!(last_v, 'a' | 'i' | 'u' | 'e' | 'o') {
@@ -241,7 +397,7 @@ pub fn romanize_offline(input: &str) -> String {
             continue;
         }
 
-        // Japanese Kana digraphs (きゃ, しゅ, ちょ, etc.)
+        // Digraphs (きゃ, しゅ, ちょ, イェ, etc.)
         if let Some(&next) = chars.get(i + 1) {
             if let Some(di) = kana_digraph_romaji(ch, next) {
                 out.push_str(di);
@@ -250,16 +406,9 @@ pub fn romanize_offline(input: &str) -> String {
             }
         }
 
-        // Japanese single Kana
+        // Single Kana
         if let Some(rom) = kana_single_romaji(ch) {
             out.push_str(rom);
-            i += 1;
-            continue;
-        }
-
-        // Cyrillic -> Latin
-        if let Some(cyr) = cyrillic_romaji(ch) {
-            out.push_str(cyr);
             i += 1;
             continue;
         }
@@ -310,9 +459,11 @@ fn kana_digraph_romaji(a: char, b: char) -> Option<&'static str> {
         ('し', 'ゃ') => Some("sha"),
         ('し', 'ゅ') => Some("shu"),
         ('し', 'ょ') => Some("sho"),
+        ('し', 'ぇ') => Some("she"),
         ('ち', 'ゃ') => Some("cha"),
         ('ち', 'ゅ') => Some("chu"),
         ('ち', 'ょ') => Some("cho"),
+        ('ち', 'ぇ') => Some("che"),
         ('に', 'ゃ') => Some("nya"),
         ('に', 'ゅ') => Some("nyu"),
         ('に', 'ょ') => Some("nyo"),
@@ -331,6 +482,7 @@ fn kana_digraph_romaji(a: char, b: char) -> Option<&'static str> {
         ('じ', 'ゃ') => Some("ja"),
         ('じ', 'ゅ') => Some("ju"),
         ('じ', 'ょ') => Some("jo"),
+        ('じ', 'ぇ') => Some("je"),
         ('び', 'ゃ') => Some("bya"),
         ('び', 'ゅ') => Some("byu"),
         ('び', 'ょ') => Some("byo"),
@@ -346,6 +498,11 @@ fn kana_digraph_romaji(a: char, b: char) -> Option<&'static str> {
         ('う', 'ぃ') => Some("wi"),
         ('う', 'ぇ') => Some("we"),
         ('う', 'ぉ') => Some("wo"),
+        ('い', 'ぇ') => Some("ye"),
+        ('ゔ', 'ぁ') => Some("va"),
+        ('ゔ', 'ぃ') => Some("vi"),
+        ('ゔ', 'ぇ') => Some("ve"),
+        ('ゔ', 'ぉ') => Some("vo"),
         _ => None,
     }
 }
@@ -396,7 +553,7 @@ fn kana_single_romaji(ch: char) -> Option<&'static str> {
         'れ' => Some("re"),
         'ろ' => Some("ro"),
         'わ' | 'ゎ' => Some("wa"),
-        'を' => Some("wo"),
+        'を' => Some("o"),
         'ん' => Some("n"),
         'が' => Some("ga"),
         'ぎ' => Some("gi"),
@@ -411,7 +568,7 @@ fn kana_single_romaji(ch: char) -> Option<&'static str> {
         'だ' => Some("da"),
         'ぢ' => Some("ji"),
         'づ' => Some("zu"),
-        'デ' | 'で' => Some("de"),
+        'で' => Some("de"),
         'ど' => Some("do"),
         'ば' => Some("ba"),
         'び' => Some("bi"),
@@ -423,7 +580,7 @@ fn kana_single_romaji(ch: char) -> Option<&'static str> {
         'ぷ' => Some("pu"),
         'ぺ' => Some("pe"),
         'ぽ' => Some("po"),
-        'ヴ' => Some("vu"),
+        'ゔ' => Some("vu"),
         _ => None,
     }
 }
@@ -497,10 +654,63 @@ fn cyrillic_romaji(ch: char) -> Option<&'static str> {
     }
 }
 
+fn greek_romaji(ch: char) -> Option<&'static str> {
+    match ch {
+        'Α' | 'Ά' => Some("A"),
+        'α' | 'ά' => Some("a"),
+        'Β' => Some("V"),
+        'β' => Some("v"),
+        'Γ' => Some("G"),
+        'γ' => Some("g"),
+        'Δ' => Some("D"),
+        'δ' => Some("d"),
+        'Ε' | 'Έ' => Some("E"),
+        'ε' | 'έ' => Some("e"),
+        'Ζ' => Some("Z"),
+        'ζ' => Some("z"),
+        'Η' | 'Ή' => Some("I"),
+        'η' | 'ή' => Some("i"),
+        'Θ' => Some("Th"),
+        'θ' => Some("th"),
+        'Ι' | 'Ί' => Some("I"),
+        'ι' | 'ί' => Some("i"),
+        'Κ' => Some("K"),
+        'κ' => Some("k"),
+        'Λ' => Some("L"),
+        'λ' => Some("l"),
+        'Μ' => Some("M"),
+        'μ' => Some("m"),
+        'Ν' => Some("N"),
+        'ν' => Some("n"),
+        'Ξ' => Some("X"),
+        'ξ' => Some("x"),
+        'Ο' | 'Ό' => Some("O"),
+        'ο' | 'ό' => Some("o"),
+        'Π' => Some("P"),
+        'π' => Some("p"),
+        'Ρ' => Some("R"),
+        'ρ' => Some("r"),
+        'Σ' => Some("S"),
+        'σ' | 'ς' => Some("s"),
+        'Τ' => Some("T"),
+        'τ' => Some("t"),
+        'Υ' | 'Ύ' => Some("Y"),
+        'υ' | 'ύ' => Some("y"),
+        'Φ' => Some("F"),
+        'φ' => Some("f"),
+        'Χ' => Some("Ch"),
+        'χ' => Some("ch"),
+        'Ψ' => Some("Ps"),
+        'ψ' => Some("ps"),
+        'Ω' | 'Ώ' => Some("O"),
+        'ω' | 'ώ' => Some("o"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn detects_non_latin_scripts_and_skips_latin() {
@@ -511,31 +721,46 @@ mod tests {
     }
 
     #[test]
-    fn offline_romanizer_handles_kana_hangul_and_cyrillic() {
-        assert_eq!(romanize_offline("さようなら"), "sayounara");
-        assert_eq!(romanize_offline("ノンユース"), "nonyuusu");
-        assert_eq!(romanize_offline("ちょっと"), "chotto");
-        assert_eq!(romanize_offline("안녕"), "annyeong");
-        assert_eq!(romanize_offline("Привет"), "Privet");
+    fn japanese_morphological_romaji_reads_kanji_particles_and_spaces_cleanly() {
+        let l1 = romanize_line("しょうもない音で掠れた生命", true);
+        assert!(!needs_romanization(&l1), "leftover non-latin in: {l1}");
+        assert!(l1.to_lowercase().contains("oto"), "expected 'oto' in: {l1}");
+        assert!(
+            l1.to_lowercase().contains("seimei"),
+            "expected 'seimei' in: {l1}"
+        );
+        assert!(l1.contains(' '), "expected word spacing in: {l1}");
+
+        let l2 = romanize_line("今後千年草も生えない砂の惑星さ", true);
+        assert!(!needs_romanization(&l2), "leftover non-latin in: {l2}");
+        assert!(l2.to_lowercase().contains("suna no wakusei"), "got: {l2}");
+
+        let l3 = romanize_line("一人ぼっちで昼休み", true);
+        assert!(!needs_romanization(&l3), "leftover non-latin in: {l3}");
+        assert!(l3.to_lowercase().contains("hiruyasumi"), "got: {l3}");
+
+        // Particle `は` must read as `wa`, not `ha`
+        let l4 = romanize_line("ぼくはここにいる", true);
+        assert!(
+            l4.to_lowercase().contains(" wa "),
+            "expected particle 'wa' in: {l4}"
+        );
+
+        // Mixed English + Katakana line preserves English cleanly
+        let l5 = romanize_line("back to the history and remember when i was born... （イェイ）", true);
+        assert!(!needs_romanization(&l5), "leftover non-latin in: {l5}");
+        assert!(l5.contains("(yei)") || l5.contains("(iei)"), "got: {l5}");
     }
 
     #[test]
-    fn parses_translate_dt_rm_response_aligned_by_line() {
-        let sample = json!([
-            [
-                [null, null, null, "Hitoribocchi de hiruyasumi\nYurushite ne kimi no yume mo"]
-            ],
-            null,
-            "ja"
-        ]);
-        let parsed = parse_translate_rm_response(&sample, 2).expect("2 lines");
-        assert_eq!(
-            parsed,
-            vec![
-                "Hitoribocchi de hiruyasumi",
-                "Yurushite ne kimi no yume mo"
-            ]
-        );
-        assert!(parse_translate_rm_response(&sample, 3).is_none());
+    fn handles_chinese_pinyin_korean_hangul_and_cyrillic() {
+        let zh = romanize_line("我爱你", false);
+        assert_eq!(zh, "Wo ai ni");
+
+        let ko = romanize_line("사랑해 안녕", false);
+        assert_eq!(ko, "Saranghae annyeong");
+
+        let ru = romanize_line("Привет мир", false);
+        assert_eq!(ru, "Privet mir");
     }
 }

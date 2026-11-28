@@ -38,6 +38,8 @@ discord-rich-presence = "1.1"
 souvlaki = "0.9"
 keyring = { version = "3", features = ["windows-native"] }
 strsim = "0.11"
+lindera = { version = "7.1", default-features = false, features = ["embed-ipadic"] }
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 sha1 = "0.10"
 sha2 = "0.10"
 hex = "0.4"

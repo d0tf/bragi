@@ -757,9 +757,10 @@ export function LyricsStage() {
                               line.romanized.trim() !== line.text.trim() && (
                                 <Text
                                   as="div"
-                                  size="md"
+                                  size={isActive ? 'lg' : 'md'}
+                                  weight={isActive ? 'medium' : 'normal'}
                                   tone={isActive ? 'secondary' : 'muted'}
-                                  className="mt-1"
+                                  className={isActive ? 'mt-1.5' : 'mt-1'}
                                 >
                                   {line.romanized}
                                 </Text>
