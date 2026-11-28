@@ -17,6 +17,8 @@ const RAMP = ' .,:-=+*#%@';
 const RAMP_LEN = RAMP.length;
 const CELL_W = 7.2;
 const CELL_H = 14;
+const MAX_COLS = 640;
+const MAX_ROWS = 64;
 const FRAME_INTERVAL_MS = 83; // ~12 fps (DESIGN.md §5)
 
 function hash(x: number, y: number): number {
@@ -36,11 +38,37 @@ function fieldValue(
   const v = y / rows;
 
   if (mode === 'wave') {
-    const amp =
-      0.28 *
-      (0.55 + 0.45 * Math.sin(u * 9 + t * 0.9)) *
-      (0.6 + 0.4 * Math.sin(u * 23 - t * 1.7));
-    return Math.max(0, 1 - Math.abs(v - 0.5) / (amp + 0.02)) * (0.75 + 0.25 * hash(x, y));
+    const px = (x + 0.5) * CELL_W;
+    const py = (y + 0.5) * CELL_H;
+    const heightPx = Math.max(CELL_H, rows * CELL_H);
+    const cyBase = heightPx * 0.56;
+
+    // Layer 1: primary slow-drifting rounded swells (no rigid horizontal spine)
+    const p1 = 260;
+    const s1 = px - t * 26;
+    const k1 = Math.floor(s1 / p1);
+    const dx1 = s1 - (k1 + 0.5) * p1;
+    const pulse1 = Math.pow(0.5 + 0.5 * Math.sin(k1 * 1.7 + t * 1.05), 1.35);
+    const cy1 = cyBase + Math.sin(k1 * 2.1 + t * 0.65) * heightPx * 0.14;
+    const rx1 = 48 + 34 * pulse1;
+    const ry1 = heightPx * (0.14 + 0.22 * pulse1);
+    const v1 = Math.exp(-((dx1 / rx1) ** 2 + ((py - cy1) / ry1) ** 2)) * (0.22 + 0.78 * pulse1);
+
+    // Layer 2: secondary counter-drifting smaller orbs
+    const p2 = 175;
+    const s2 = px + t * 18 + 85;
+    const k2 = Math.floor(s2 / p2);
+    const dx2 = s2 - (k2 + 0.5) * p2;
+    const pulse2 = Math.pow(0.5 + 0.5 * Math.sin(k2 * 2.3 - t * 1.3 + 1.1), 1.5);
+    const cy2 = cyBase + Math.cos(k2 * 2.7 - t * 0.8) * heightPx * 0.18;
+    const rx2 = 30 + 22 * pulse2;
+    const ry2 = heightPx * (0.11 + 0.16 * pulse2);
+    const v2 = Math.exp(-((dx2 / rx2) ** 2 + ((py - cy2) / ry2) ** 2)) * 0.72 * pulse2;
+
+    const combined = Math.min(0.95, Math.max(v1, v2) + Math.min(v1, v2) * 0.22);
+    if (combined < 0.09) return 0;
+    const shaped = (combined - 0.09) / 0.91;
+    return Math.min(0.94, shaped * (0.8 + 0.2 * hash(x, y)));
   }
 
   if (mode === 'fjord') {
@@ -76,8 +104,8 @@ export function computeAsciiLayers(
   t: number,
   accentRate = 0.018,
 ): { base: string; dense: string; accent: string } {
-  const safeCols = Math.max(1, Math.min(260, cols));
-  const safeRows = Math.max(1, Math.min(64, rows));
+  const safeCols = Math.max(1, Math.min(MAX_COLS, cols));
+  const safeRows = Math.max(1, Math.min(MAX_ROWS, rows));
   const baseRows = new Array<string>(safeRows);
   const denseRows = new Array<string>(safeRows);
   const accentRows = new Array<string>(safeRows);
@@ -142,6 +170,7 @@ export function AsciiField({
   className,
 }: AsciiFieldProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const probeRef = useRef<HTMLSpanElement>(null);
   const baseRef = useRef<HTMLPreElement>(null);
   const denseRef = useRef<HTMLPreElement>(null);
   const accentRef = useRef<HTMLPreElement>(null);
@@ -150,8 +179,25 @@ export function AsciiField({
     const container = containerRef.current;
     if (!container) return;
 
-    let cols = Math.max(1, Math.ceil(container.clientWidth / CELL_W));
-    let rows = Math.max(1, Math.ceil(container.clientHeight / CELL_H));
+    const measureCellW = () => {
+      const probe = probeRef.current;
+      if (!probe) return CELL_W;
+      const w = probe.getBoundingClientRect().width;
+      return w > 20 ? w / 10 : CELL_W;
+    };
+
+    const computeGrid = (width: number, height: number) => {
+      const cellW = measureCellW();
+      return {
+        nextCols: Math.max(1, Math.ceil(width / cellW) + 2),
+        nextRows: Math.max(1, Math.ceil(height / CELL_H)),
+      };
+    };
+
+    let { nextCols: cols, nextRows: rows } = computeGrid(
+      container.clientWidth,
+      container.clientHeight,
+    );
     let t = 0;
     let rafId = 0;
     let lastDraw = 0;
@@ -209,18 +255,30 @@ export function AsciiField({
     draw();
     syncLoop();
 
-    const ro = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      const nextCols = Math.max(1, Math.ceil(entry.contentRect.width / CELL_W));
-      const nextRows = Math.max(1, Math.ceil(entry.contentRect.height / CELL_H));
+    const refreshSize = (width: number, height: number) => {
+      const { nextCols, nextRows } = computeGrid(width, height);
       if (nextCols !== cols || nextRows !== rows) {
         cols = nextCols;
         rows = nextRows;
         draw();
       }
+    };
+
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      refreshSize(entry.contentRect.width, entry.contentRect.height);
     });
     ro.observe(container);
+
+    // Re-measure once Geist Mono webfont finishes loading so wide displays never show a right gap
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!disposed && containerRef.current) {
+          refreshSize(containerRef.current.clientWidth, containerRef.current.clientHeight);
+        }
+      });
+    }
 
     const onVisibility = () => syncLoop();
     document.addEventListener('visibilitychange', onVisibility);
@@ -303,6 +361,13 @@ export function AsciiField({
         className,
       )}
     >
+      <span
+        ref={probeRef}
+        aria-hidden="true"
+        className="invisible absolute top-0 left-0 font-mono text-[12px] leading-[14px] whitespace-pre pointer-events-none select-none"
+      >
+        MMMMMMMMMM
+      </span>
       <pre ref={baseRef} className={clsx(layerClass, 'text-ascii-ink')} />
       <pre ref={denseRef} className={clsx(layerClass, 'text-ascii-ink-strong')} />
       <pre ref={accentRef} className={clsx(layerClass, 'text-ascii-accent')} />

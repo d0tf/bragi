@@ -45,4 +45,38 @@ describe('AsciiField frame generator', () => {
     const avgMs = (performance.now() - start) / iterations;
     expect(avgMs).toBeLessThan(1.5);
   });
+
+  it('fills wide 1920px–2560px viewports without truncating at 260 columns', () => {
+    const { base, dense, accent } = computeAsciiLayers('wave', 360, 11, 1.0);
+    expect(base.split('\n')[0]).toHaveLength(360);
+    expect(dense.split('\n')[0]).toHaveLength(360);
+    expect(accent.split('\n')[0]).toHaveLength(360);
+  });
+
+  it('renders rounded wave swells without a solid straight horizontal centerline', () => {
+    const { base, dense, accent } = computeAsciiLayers('wave', 220, 11, 0.8, 0.018);
+    const bRows = base.split('\n');
+    const dRows = dense.split('\n');
+    const aRows = accent.split('\n');
+    const mid = Math.floor(bRows.length / 2);
+
+    let emptyMidCols = 0;
+    let filledTotal = 0;
+    for (let x = 0; x < 220; x++) {
+      const midChar = bRows[mid][x] !== ' ' || dRows[mid][x] !== ' ' || aRows[mid][x] !== ' ';
+      if (!midChar) emptyMidCols++;
+    }
+    for (let y = 0; y < bRows.length; y++) {
+      for (let x = 0; x < 220; x++) {
+        if (bRows[y][x] !== ' ' || dRows[y][x] !== ' ' || aRows[y][x] !== ' ') {
+          filledTotal++;
+        }
+      }
+    }
+
+    // Genuine empty troughs exist along the middle row (no solid horizontal bar)
+    expect(emptyMidCols).toBeGreaterThan(20);
+    // Visible rounded wave glyphs still populate the band
+    expect(filledTotal).toBeGreaterThan(80);
+  });
 });

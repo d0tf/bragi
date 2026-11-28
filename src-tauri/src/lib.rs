@@ -26,24 +26,37 @@ use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 fn parse_byte_range(header: Option<&str>, total_len: u64) -> (u64, u64) {
-    const MAX_CHUNK: u64 = 1_048_576; // 1 MiB per HTTP range slice
+    const MAX_CHUNK: u64 = 2_097_152; // 2 MiB per HTTP range slice (fewer upstream round-trips)
+    let has_total = total_len > 0;
     let last_byte = total_len.saturating_sub(1);
+    let default_end = if has_total {
+        (MAX_CHUNK - 1).min(last_byte)
+    } else {
+        MAX_CHUNK - 1
+    };
+
     let Some(raw) = header.and_then(|s| s.trim().strip_prefix("bytes=")) else {
-        return (0, (MAX_CHUNK - 1).min(last_byte));
+        return (0, default_end);
     };
     let first_range = raw.split(',').next().unwrap_or("").trim();
     let Some((start_str, end_str)) = first_range.split_once('-') else {
-        return (0, (MAX_CHUNK - 1).min(last_byte));
+        return (0, default_end);
     };
-    let start = start_str.trim().parse::<u64>().unwrap_or(0).min(last_byte);
+    let parsed_start = start_str.trim().parse::<u64>().unwrap_or(0);
+    let start = if has_total {
+        parsed_start.min(last_byte)
+    } else {
+        parsed_start
+    };
     let requested_end = end_str
         .trim()
         .parse::<u64>()
         .ok()
         .unwrap_or_else(|| start.saturating_add(MAX_CHUNK - 1));
-    let capped_end = requested_end
-        .min(start.saturating_add(MAX_CHUNK - 1))
-        .min(last_byte);
+    let mut capped_end = requested_end.min(start.saturating_add(MAX_CHUNK - 1));
+    if has_total {
+        capped_end = capped_end.min(last_byte);
+    }
     (start, capped_end.max(start))
 }
 
@@ -99,11 +112,7 @@ pub fn run() {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
 
-                let (start, end) = if stream.content_length > 0 {
-                    parse_byte_range(range_hdr.as_deref(), stream.content_length)
-                } else {
-                    (0, 1_048_575)
-                };
+                let (start, end) = parse_byte_range(range_hdr.as_deref(), stream.content_length);
 
                 let mut req = state
                     .http
@@ -136,6 +145,7 @@ pub fn run() {
                                     .status(206)
                                     .header("Content-Type", stream.mime_type.as_str())
                                     .header("Accept-Ranges", "bytes")
+                                    .header("Cache-Control", "private, max-age=300")
                                     .header("Content-Range", content_range)
                                     .header("Content-Length", len.to_string())
                                     .body(bytes.to_vec())
@@ -411,4 +421,19 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bragi");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_byte_range;
+
+    #[test]
+    fn parse_byte_range_respects_open_ranges_and_unknown_total_length() {
+        assert_eq!(parse_byte_range(Some("bytes=0-"), 10_000_000), (0, 2_097_151));
+        assert_eq!(parse_byte_range(Some("bytes=3000000-3004095"), 10_000_000), (3_000_000, 3_004_095));
+        assert_eq!(parse_byte_range(Some("bytes=9500000-"), 10_000_000), (9_500_000, 9_999_999));
+        // When content_length is 0 (unknown), seeking to an arbitrary start offset must still be preserved
+        assert_eq!(parse_byte_range(Some("bytes=4500000-"), 0), (4_500_000, 6_597_151));
+        assert_eq!(parse_byte_range(None, 0), (0, 2_097_151));
+    }
 }
