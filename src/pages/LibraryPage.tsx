@@ -7,7 +7,7 @@ import {
   AlertCircle,
   Library as LibraryIcon,
 } from 'lucide-react';
-import { Button, Card, Heading, Text } from '@/components/ui';
+import { Button, Card, Heading, MediaCover, Text } from '@/components/ui';
 import { bragiApi, formatTime, type LibraryData } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { TrackItem } from '@/types/bragi';
@@ -164,17 +164,13 @@ export function LibraryPage() {
                     className="group bragi-pressable rounded-xl bg-bg-card bragi-surface p-2 text-left hover:bg-bg-raised cursor-pointer"
                   >
                     <div className="relative aspect-square w-full rounded-sm overflow-hidden bg-bg-deep mb-2">
-                      {pl.thumbnail_url ? (
-                        <img
-                          src={pl.thumbnail_url}
-                          alt={pl.title}
-                          className="bragi-media-card-img h-full w-full object-cover"
-                        />
-                      ) : (
-                        <div className="h-full w-full flex items-center justify-center text-ink-muted">
-                          <LibraryIcon size={24} strokeWidth={1.5} />
-                        </div>
-                      )}
+                      <MediaCover
+                        src={pl.thumbnail_url}
+                        alt={pl.title}
+                        iconSize={24}
+                        className="h-full w-full"
+                        imgClassName="bragi-media-card-img"
+                      />
                       <span className="bragi-media-card-play absolute bottom-2 right-2 h-8 w-8 rounded-full bg-accent text-accent-ink flex items-center justify-center shadow-lg">
                         <Play size={13} strokeWidth={2} className="translate-x-[1px]" />
                       </span>
@@ -305,10 +301,11 @@ function TrackListCard({
               isCurrent ? 'bg-accent-subtle' : 'hover:bg-bg-raised'
             }`}
           >
-            <img
+            <MediaCover
               src={t.thumbnail_url}
               alt={t.title}
-              className="h-8 w-8 rounded-sm object-cover bg-bg-deep shrink-0"
+              iconSize={14}
+              className="h-8 w-8 rounded-sm shrink-0"
             />
             <div className="min-w-0 flex-1">
               <Text

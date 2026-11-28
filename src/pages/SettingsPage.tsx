@@ -471,19 +471,18 @@ export function SettingsPage() {
         </div>
 
         <SettingRow
-          title="Discord Application ID (Optional)"
-          description="Paste your own Bragi Discord App ID anytime to display 'Listening to Bragi', or keep the default."
+          title="Auto-Reconnect to Discord"
+          description="Automatically retry connecting to the local Discord client every 5 seconds when disconnected."
           control={
-            <Input
-              mono
-              value={config.discord.client_id}
-              onChange={(e) =>
+            <Switch
+              label="Auto-Reconnect to Discord"
+              checked={config.discord.auto_reconnect}
+              onChange={(v) =>
                 patch((d) => {
-                  d.discord.client_id = e.target.value;
+                  d.discord.auto_reconnect = v;
                   return d;
                 })
               }
-              className="w-56"
             />
           }
         />
@@ -505,7 +504,7 @@ export function SettingsPage() {
             >
               <option value="title">Listening to Song Title</option>
               <option value="artist">Listening to Artist</option>
-              <option value="app">Listening to App Name</option>
+              <option value="app">Listening to Bragi</option>
             </select>
           }
         />
@@ -541,6 +540,47 @@ export function SettingsPage() {
                 })
               }
             />
+          }
+        />
+
+        <SettingRow
+          title="Clear Presence When Paused"
+          description="Automatically clear your Discord activity after music stays paused for the configured timeout."
+          control={
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <Input
+                  type="number"
+                  mono
+                  min={1}
+                  max={120}
+                  step={1}
+                  disabled={!config.discord.activity_timeout_enabled}
+                  value={Math.max(1, Math.round(config.discord.clear_on_pause_timeout_secs / 60))}
+                  onChange={(e) =>
+                    patch((d) => {
+                      const mins = Math.max(1, Math.min(120, Number(e.target.value) || 10));
+                      d.discord.clear_on_pause_timeout_secs = mins * 60;
+                      return d;
+                    })
+                  }
+                  className="w-20 text-right"
+                />
+                <Text as="span" size="xs" tone="muted">
+                  min
+                </Text>
+              </div>
+              <Switch
+                label="Clear Presence When Paused"
+                checked={config.discord.activity_timeout_enabled}
+                onChange={(v) =>
+                  patch((d) => {
+                    d.discord.activity_timeout_enabled = v;
+                    return d;
+                  })
+                }
+              />
+            </div>
           }
         />
       </Card>

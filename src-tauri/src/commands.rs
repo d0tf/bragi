@@ -185,10 +185,12 @@ pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<
 pub async fn get_home_feed(state: State<'_, SharedAppState>) -> Result<Vec<HomeShelf>, String> {
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let dnt_cfg = state.config.lock().do_not_track.clone();
+    let local_recent = state.local_recent.lock().clone();
     Ok(ytm::fetch_home_shelves(
         &state.http,
         &state.rustypipe,
         is_logged_in,
+        &local_recent,
         &dnt_cfg,
         &state.dnt,
     )
@@ -282,7 +284,13 @@ pub async fn play_track(
 
     // Resolve adaptive audio streams + SponsorBlock segments in parallel
     let (stream_res, segments) = tokio::join!(
-        ytm::resolve_audio_streams(&state.rustypipe, &track.video_id, &quality_cfg, is_logged_in),
+        ytm::resolve_audio_streams(
+            &state.http,
+            &state.rustypipe,
+            &track.video_id,
+            &quality_cfg,
+            is_logged_in
+        ),
         sponsorblock::fetch_segments(&state.http, &track.video_id, &sb_cfg, &dnt_cfg, &state.dnt)
     );
 
@@ -496,6 +504,7 @@ pub async fn switch_audio_quality(
         let is_logged_in = state.auth.get_state().await.is_logged_in;
         let q_cfg = state.config.lock().quality_changer.clone();
         let stream_res = ytm::resolve_audio_streams(
+            &state.http,
             &state.rustypipe,
             &track.video_id,
             &q_cfg,

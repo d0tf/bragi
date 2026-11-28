@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Search as SearchIcon, Play } from 'lucide-react';
-import { Button, Card, Heading, Input, Text } from '@/components/ui';
+import { Button, Card, Heading, Input, MediaCover, Text } from '@/components/ui';
 import { bragiApi, formatTime } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { ShelfItem, TrackItem } from '@/types/bragi';
@@ -101,10 +101,11 @@ export function SearchPage() {
                       }`}
                     >
                       <div className="relative h-9 w-9 rounded-sm overflow-hidden bg-bg-deep shrink-0">
-                        <img
+                        <MediaCover
                           src={track.thumbnail_url}
                           alt={track.title}
-                          className="h-full w-full object-cover"
+                          iconSize={15}
+                          className="h-full w-full"
                         />
                         {isCurrent && (
                           <span className="absolute inset-0 bg-black/55 flex items-center justify-center text-accent">
@@ -152,10 +153,12 @@ export function SearchPage() {
                     className="group bragi-pressable rounded-xl bg-bg-card bragi-surface p-2 text-left hover:bg-bg-raised cursor-pointer"
                   >
                     <div className="relative aspect-square w-full rounded-sm overflow-hidden bg-bg-deep mb-2">
-                      <img
+                      <MediaCover
                         src={item.thumbnail_url}
                         alt={item.title}
-                        className="bragi-media-card-img h-full w-full object-cover"
+                        iconSize={24}
+                        className="h-full w-full"
+                        imgClassName="bragi-media-card-img"
                       />
                     </div>
                     <Text as="div" size="sm" weight="medium" tone="primary" truncate>

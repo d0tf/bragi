@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { clsx } from 'clsx';
+import { Music } from 'lucide-react';
 
 /**
  * Local Bragi Design System primitives.
@@ -430,3 +431,53 @@ export function SettingRow({ title, description, control }: SettingRowProps) {
   );
 }
 SettingRow.displayName = 'SettingRow';
+
+export interface MediaCoverProps {
+  src?: string | null;
+  alt: string;
+  className?: string;
+  imgClassName?: string;
+  iconSize?: number;
+  loading?: 'lazy' | 'eager';
+}
+
+export function MediaCover({
+  src,
+  alt,
+  className,
+  imgClassName,
+  iconSize = 18,
+  loading = 'lazy',
+}: MediaCoverProps) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  const cleanSrc = src?.trim() ?? '';
+  if (!cleanSrc || failed) {
+    return (
+      <div
+        aria-label={alt}
+        className={clsx(
+          'flex items-center justify-center bg-bg-deep text-ink-muted',
+          className,
+        )}
+      >
+        <Music size={iconSize} strokeWidth={1.65} />
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={cleanSrc}
+      alt={alt}
+      loading={loading}
+      onError={() => setFailed(true)}
+      className={clsx('object-cover bg-bg-deep', className, imgClassName)}
+    />
+  );
+}
+MediaCover.displayName = 'MediaCover';

@@ -147,10 +147,10 @@ function makeConfig(theme: 'skald-dark' | 'vellum-light' = 'skald-dark'): AppCon
     },
     discord: {
       enabled: false,
-      client_id: '',
       auto_reconnect: true,
       hide_duration_left: false,
-      clear_on_pause_timeout_secs: 0,
+      activity_timeout_enabled: true,
+      clear_on_pause_timeout_secs: 600,
       status_display_type: 'title',
       show_listen_button: true,
     },

@@ -1,0 +1,62 @@
+# AGENTS.md — Bragi Engineering & Contributor Guide
+
+This file is the authoritative quick-reference for human contributors and AI coding agents working on **Bragi**.
+
+## Project Overview
+
+Bragi is a lightweight, Windows-first desktop YouTube Music client built with **Rust (edition 2024) + Tauri v2** and a **React 19 + TypeScript + Tailwind CSS v4** frontend.
+
+Read [SPEC.md](SPEC.md) for product/technical architecture and [DESIGN.md](DESIGN.md) for visual tokens, UI primitives, and motion rules.
+
+## Verification Commands (Run Before Finishing Any Change)
+
+| Check | Command | Expected |
+|---|---|---|
+| Rust unit & integration tests | `cargo test --manifest-path src-tauri/Cargo.toml` | Exit 0, 0 warnings |
+| Frontend unit tests | `pnpm test` | Exit 0, all Vitest suites pass |
+| Typecheck + production bundle | `pnpm build` | Exit 0, 0 errors & 0 Rollup warnings |
+| Dev desktop window | `pnpm tauri dev` | Opens Bragi desktop window |
+
+## Repository Layout
+
+```text
+src/
+├── components/
+│   ├── ui/               # Design-system primitives (Button, Card, MediaCover, Switch, etc.)
+│   ├── layout/           # Window chrome & navigation (TitleBar, Sidebar)
+│   ├── player/           # PlayerBar, QueueDrawer, VolumeHud, SponsorBlockToast
+│   └── overlays/         # Full-stage overlays & modals (LyricsStage, AuthModal)
+├── pages/                # 5 top-level routes (HomePage, SearchPage, LibraryPage, EqualizerPage, SettingsPage)
+├── stores/               # Zustand app store + Vitest tests
+├── lib/                  # Typed Tauri IPC wrappers + helpers + tests
+└── types/                # TypeScript interfaces mirroring src-tauri/src/{models,config}.rs
+
+src-tauri/src/
+├── audio/                # Pure-Rust audio engine, HTTP range MediaSource, 64-bit Biquad EQ DSP
+├── auth/                 # Default-browser Google Device OAuth + Windows Credential Manager cache
+├── platform/             # Windows SMTC (souvlaki) & System Tray integration
+├── plugins/              # 7 curated plugins (discord, do_not_track, lyrics/, precise_volume, sponsorblock)
+├── ytm/                  # 4-tier audio stream resolver, InnerTube browse/search, OAuth library sync
+├── commands.rs           # Tauri IPC command handlers + validation boundaries
+├── config.rs             # Persistent JSON configuration schema & built-in EQ presets
+├── models.rs             # Shared serializable structs
+├── state.rs              # SharedAppState & PlaybackGeneration guards
+└── lib.rs                # App bootstrap, event wiring, window/tray lifecycle
+```
+
+## Non-Negotiable Architecture & Security Invariants
+
+1. **Zero In-App Browser Login**: Authentication MUST use Google OAuth Device Flow opened in the user's system browser via `tauri-plugin-opener`. Never embed a WebView login page or ask for passwords.
+2. **OAuth Credential Isolation**: `SecureCacheStorage` (`src-tauri/src/auth/mod.rs`) MUST store `oauth_token` and `auth_cookie` exclusively in Windows Credential Manager (`keyring`), never plaintext in `rustypipe-cache.json`. Unit tests must use `MockSecretStore`, never the live OS keyring.
+3. **Pure-Rust Audio Pipeline**: Stream resolution uses the 4-tier cascade (`ANDROID_VR` → `IOS` → `rustypipe` unauth/auth → optional `yt-dlp`). Decoding runs in `symphonia 0.6` + `symphonia-opus` + `cpal 0.18` on a dedicated OS thread with bounded error thresholds and HTTP range timeouts.
+4. **Async Generation Guards**: Any async command that mutates playback or login state after an `.await` MUST check `PlaybackGeneration` (`state.rs`) or `login_generation` (`auth/mod.rs`). Note: `src-tauri/Cargo.toml` uses **Rust edition 2024**, where `gen` is a reserved keyword — always name variables `generation`.
+5. **Strict IPC & WebView Security**: Maintain the explicit CSP in `src-tauri/tauri.conf.json`. Validate all external URLs (`validate_sponsorblock_url`), binary paths (`validate_yt_dlp_path`), and YouTube IDs (`is_valid_youtube_id`), and always use structured `.query(&[...])` for HTTP query params.
+6. **Strictly 2 Lyrics Providers**: `src-tauri/src/plugins/lyrics/` supports **LRClib** and **YouTube Music** only. Do not add scraping providers.
+7. **Locked Discord Application ID**: `BRAGI_DISCORD_CLIENT_ID` is locked in `src-tauri/src/plugins/discord.rs` (compile-time overridable via `BRAGI_DISCORD_CLIENT_ID` env var). Never expose a user-editable Discord Client ID input in Settings. Discord IPC MUST run on its dedicated `std::thread` with `RECONNECT_BACKOFF`.
+8. **RustyPipe Reporter Disabled**: Keep `.no_reporter()` on `RustyPipe::builder()` in `lib.rs` so no debug dumps are written to disk.
+
+## Coding Conventions
+
+- **Rust**: Keep unit tests inline in `#[cfg(test)] mod tests` at the bottom of each module. Use `tracing::warn!` / `tracing::error!` for diagnostics, `parking_lot::Mutex` for fast sync locks, and return `Result<T, String>` from fallible Tauri commands.
+- **TypeScript / React**: Strict TS (`noUnusedLocals`, `noUnusedParameters`). Keep all IPC calls typed in `src/lib/tauri.ts`. Use design-system primitives from `src/components/ui/index.tsx` (including `MediaCover` for artwork) without overriding primitive typography classes at call sites.
+- **Commits**: Conventional commits (`feat:`, `fix:`, `test:`, `docs:`, `chore:`, `refactor:`).

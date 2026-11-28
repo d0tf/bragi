@@ -16,7 +16,7 @@ import {
   Gauge,
   Music,
 } from 'lucide-react';
-import { IconButton, Text, Badge } from '@/components/ui';
+import { IconButton, MediaCover, Text, Badge } from '@/components/ui';
 import { formatTime } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { QualityPreference } from '@/types/bragi';
@@ -213,10 +213,12 @@ export function PlayerBar() {
         <div className="w-[310px] min-w-0 flex items-center gap-3">
           {track ? (
             <>
-              <img
+              <MediaCover
                 src={track.thumbnail_url}
                 alt={track.title}
-                className="h-11 w-11 rounded-lg object-cover bg-bg-raised border border-border-hairline shrink-0"
+                iconSize={18}
+                loading="eager"
+                className="h-11 w-11 rounded-lg border border-border-hairline shrink-0"
               />
               <div className="min-w-0 flex-1">
                 <Text as="div" size="sm" weight="medium" tone="primary" truncate>

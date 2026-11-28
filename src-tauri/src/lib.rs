@@ -30,7 +30,6 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -69,6 +68,7 @@ pub fn run() {
 
             let rustypipe = RustyPipe::builder()
                 .storage(Box::new(SecureCacheStorage::new(rp_cache_path.clone())))
+                .no_reporter()
                 .build()
                 .expect("failed to initialize RustyPipe");
 

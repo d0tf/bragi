@@ -6,6 +6,10 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+const BRAGI_DISCORD_CLIENT_ID: &str = match option_env!("BRAGI_DISCORD_CLIENT_ID") {
+    Some(id) => id,
+    None => "1576166951779049622",
+};
 const PROGRESS_THROTTLE: Duration = Duration::from_secs(15);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const HANGUL_FILLER: &str = "\u{3164}";
@@ -76,7 +80,6 @@ impl DiscordHandle {
 fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut connected = false;
-    let mut active_client_id = String::new();
     let mut last_track: Option<(TrackItem, bool, f64, f64)> = None;
     let mut last_sent = Instant::now()
         .checked_sub(PROGRESS_THROTTLE)
@@ -92,20 +95,17 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
                     break;
                 }
                 DiscordCommand::UpdateConfig(new_cfg) => {
-                    let id_changed = new_cfg.client_id != active_client_id;
                     let was_enabled = cfg.enabled;
                     cfg = new_cfg;
                     if !cfg.enabled {
                         disconnect(&mut client, &mut connected);
-                    } else if id_changed || !connected {
-                        disconnect(&mut client, &mut connected);
+                    } else if !connected {
                         let now = Instant::now();
-                        if id_changed
-                            || !was_enabled
+                        if !was_enabled
                             || can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF)
                         {
                             last_connect_attempt = Some(now);
-                            try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                            try_connect(&mut client, &mut connected);
                         }
                     }
                     if connected {
@@ -158,7 +158,7 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
                         let now = Instant::now();
                         if can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF) {
                             last_connect_attempt = Some(now);
-                            try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                            try_connect(&mut client, &mut connected);
                         }
                     }
                     if connected && (changed || last_sent.elapsed() >= PROGRESS_THROTTLE) {
@@ -185,7 +185,7 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
                     let now = Instant::now();
                     if can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF) {
                         last_connect_attempt = Some(now);
-                        try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                        try_connect(&mut client, &mut connected);
                     }
                     if connected {
                         if let Some((ref track, playing, pos, dur)) = last_track {
@@ -195,7 +195,8 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
                     }
                 }
                 // Auto-clear presence after pause inactivity timeout
-                if connected && cfg.clear_on_pause_timeout_secs > 0 {
+                if connected && cfg.activity_timeout_enabled && cfg.clear_on_pause_timeout_secs > 0
+                {
                     if let Some(since) = paused_since {
                         if since.elapsed() >= Duration::from_secs(cfg.clear_on_pause_timeout_secs) {
                             if let Some(c) = client.as_mut() {
@@ -214,13 +215,8 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
     }
 }
 
-fn try_connect(
-    cfg: &DiscordConfig,
-    client: &mut Option<DiscordIpcClient>,
-    connected: &mut bool,
-    active_id: &mut String,
-) {
-    let cid = cfg.client_id.trim();
+fn try_connect(client: &mut Option<DiscordIpcClient>, connected: &mut bool) {
+    let cid = BRAGI_DISCORD_CLIENT_ID.trim();
     if cid.is_empty() {
         return;
     }
@@ -228,7 +224,6 @@ fn try_connect(
     if ipc.connect().is_ok() {
         *client = Some(ipc);
         *connected = true;
-        *active_id = cid.to_string();
     }
 }
 
@@ -280,6 +275,8 @@ fn send_presence(
     let mut assets = activity::Assets::new().large_text(&large_text);
     if !track.thumbnail_url.is_empty() {
         assets = assets.large_image(&track.thumbnail_url);
+    } else {
+        assets = assets.large_image("bragi_logo");
     }
 
     let status_type = match cfg.status_display_type {

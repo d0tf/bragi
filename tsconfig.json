@@ -20,5 +20,5 @@
       "@/*": ["src/*"]
     }
   },
-  "include": ["src", "retouche.config.ts"]
+  "include": ["src"]
 }

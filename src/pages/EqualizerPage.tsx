@@ -93,7 +93,7 @@ function formatFreq(hz: number): string {
   return hz >= 1000 ? `${(hz / 1000).toFixed(hz % 1000 === 0 ? 0 : 1)}k` : `${Math.round(hz)}`;
 }
 
-export function EqualizerView() {
+export function EqualizerPage() {
   const config = useAppStore((s) => s.config);
   const builtinPresets = useAppStore((s) => s.builtinPresets);
   const updateEqualizer = useAppStore((s) => s.updateEqualizer);
