@@ -338,7 +338,7 @@ export function SettingsPage() {
                     }
                     className={SELECT_CLASS}
                   >
-                    <option value="auto">Auto (Best)</option>
+                    <option value="auto">Auto (best)</option>
                     <option value="best">Best available</option>
                     <option value="high">High (160 kbps)</option>
                     <option value="medium">Medium (128 kbps)</option>

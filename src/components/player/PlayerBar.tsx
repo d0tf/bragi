@@ -27,7 +27,7 @@ import { useAppStore } from '@/stores/appStore';
 import type { QualityPreference } from '@/types/bragi';
 
 const QUALITY_OPTIONS: { id: QualityPreference; label: string; desc: string }[] = [
-  { id: 'auto', label: 'Auto (Best)', desc: 'Highest adaptive bitrate available' },
+  { id: 'auto', label: 'Auto (best)', desc: 'Highest adaptive bitrate available' },
   { id: 'best', label: 'Best', desc: 'Up to 256 kbps AAC / 160 kbps Opus' },
   { id: 'high', label: 'High', desc: 'Balanced 128–160 kbps' },
   { id: 'medium', label: 'Medium', desc: 'Standard 128 kbps' },
@@ -356,7 +356,7 @@ export function PlayerBar() {
                       <Text as="span" size="sm" weight="medium" tone="primary">
                         {opt.label}
                       </Text>
-                      {selected && <Mono tone="accent">Active</Mono>}
+                      {selected && <Mono tone="primary">Active</Mono>}
                     </div>
                     <Text as="div" size="xs" tone="secondary">
                       {opt.desc}

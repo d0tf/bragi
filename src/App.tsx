@@ -128,7 +128,7 @@ export default function App() {
           aria-live="polite"
           className="bragi-toast-enter bragi-floating fixed top-14 right-5 z-50 rounded-lg bg-bg-card px-3.5 py-2 flex items-center gap-2 pointer-events-none"
         >
-          <Search size={13} strokeWidth={1.75} className="text-accent" />
+          <Search size={13} strokeWidth={1.75} className="text-ink-secondary" />
           <Mono tone="primary">Zoom {zoomHudValue}%</Mono>
         </div>
       )}

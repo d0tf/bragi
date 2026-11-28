@@ -185,12 +185,12 @@ export function AuthModal() {
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
             <Heading level={2}>
-              {auth.is_logged_in ? 'Connected Account' : 'Sign in to YouTube Music'}
+              {auth.is_logged_in ? 'Connected account' : 'Sign in to YouTube Music'}
             </Heading>
-            <Text size="xs" tone="secondary">
+            <Text size="sm" tone="secondary">
               {auth.is_logged_in
-                ? 'Your YouTube Music session is stored securely in Windows Credential Manager.'
-                : 'Sync your real Liked Songs, playlists, history, and personalized Home directly via music.youtube.com API.'}
+                ? 'Your session is saved in Windows Credential Manager.'
+                : 'Sync your liked songs, playlists, history, and home recommendations.'}
             </Text>
           </div>
           <IconButton label="Close" size="sm" onClick={handleClose}>
@@ -277,7 +277,7 @@ export function AuthModal() {
 
             <div className="flex items-center justify-end gap-2">
               <Button variant="ghost" onClick={handleClose}>
-                {waitingPopup ? 'Cancel' : 'Continue as Guest'}
+                {waitingPopup ? 'Cancel' : 'Continue as guest'}
               </Button>
               {!waitingPopup && (
                 <Button variant="primary" loading={loading} onClick={handleStartPopupLogin}>
@@ -287,17 +287,17 @@ export function AuthModal() {
               )}
             </div>
 
-            {/* Beginner-Friendly Guided Cookie Fallback */}
-            <div className="border-t border-border-hairline pt-3.5 space-y-3">
+            {/* Guided cookie fallback */}
+            <div className="border-t border-hairline pt-3.5 space-y-3">
               <button
                 type="button"
                 onClick={() => setShowCookieFallback((v) => !v)}
                 className="w-full flex items-center justify-between text-left text-ink-secondary hover:text-ink-primary cursor-pointer"
               >
                 <span className="flex items-center gap-2">
-                  <KeyRound size={13} strokeWidth={1.75} className="text-ink-muted" />
-                  <Text as="span" size="xs" weight="medium" tone="secondary">
-                    Alternative: Sign in using Browser Cookie (Step-by-Step Guide)
+                  <KeyRound size={14} strokeWidth={1.75} className="text-ink-muted" />
+                  <Text as="span" size="sm" weight="medium" tone="secondary">
+                    Sign in with a browser cookie
                   </Text>
                 </span>
                 {showCookieFallback ? (
