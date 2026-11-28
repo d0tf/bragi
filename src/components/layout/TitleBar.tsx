@@ -158,8 +158,19 @@ export function TitleBar() {
             )}
           </IconButton>
         )}
-        <BragiMark size={18} />
-        <Wordmark>Bragi</Wordmark>
+        <button
+          type="button"
+          aria-label="Go to Home"
+          title="Go to Home"
+          onClick={() => {
+            setLyricsOpen(false);
+            setActiveTab('home');
+          }}
+          className="bragi-pressable inline-flex items-center gap-2 rounded-sm px-1 py-0.5 cursor-pointer hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        >
+          <BragiMark size={18} />
+          <Wordmark>Bragi</Wordmark>
+        </button>
         {dntEnabled && (
           <Badge variant="moss">
             <ShieldCheck size={12} strokeWidth={1.75} />

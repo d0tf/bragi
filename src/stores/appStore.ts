@@ -18,11 +18,13 @@ import type {
 } from '@/types/bragi';
 
 export type NavTab = 'home' | 'search' | 'library' | 'equalizer' | 'settings';
+export type StageMode = 'cover' | 'lyrics';
 
 interface AppStore {
   initialized: boolean;
   activeTab: NavTab;
   lyricsOpen: boolean;
+  stageMode: StageMode;
   queueOpen: boolean;
   authModalOpen: boolean;
   sidebarCollapsed: boolean;
@@ -56,6 +58,7 @@ interface AppStore {
   init: () => Promise<void>;
   setActiveTab: (tab: NavTab) => void;
   setLyricsOpen: (open: boolean) => void;
+  openStage: (mode: StageMode) => void;
   setQueueOpen: (open: boolean) => void;
   setAuthModalOpen: (open: boolean) => void;
   toggleSidebar: () => void;
@@ -75,6 +78,7 @@ interface AppStore {
 
   playTrack: (track: TrackItem, queue?: TrackItem[], queueIndex?: number) => Promise<void>;
   loadMoreRadio: () => Promise<void>;
+  toggleLikeTrack: (track: TrackItem) => Promise<void>;
   playNext: () => Promise<void>;
   playPrev: () => Promise<void>;
   togglePlayPause: () => Promise<void>;
@@ -177,6 +181,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
   activeTab: 'home',
   lyricsOpen: false,
+  stageMode: 'lyrics',
   queueOpen: false,
   authModalOpen: false,
   sidebarCollapsed: readStoredSidebarCollapsed(),
@@ -305,8 +310,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setActiveTab: (tab) => set({ activeTab: tab, activeCollection: null }),
   setLyricsOpen: (open) => {
-    set({ lyricsOpen: open });
+    set({ lyricsOpen: open, ...(open ? { stageMode: 'lyrics' as StageMode } : {}) });
     if (open && !get().lyrics && get().player.current_track) {
+      void get().loadLyrics();
+    }
+  },
+  openStage: (mode) => {
+    set({ lyricsOpen: true, stageMode: mode });
+    if (mode === 'lyrics' && !get().lyrics && get().player.current_track) {
       void get().loadLyrics();
     }
   },
@@ -420,6 +431,50 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ player: snap });
     } catch (err) {
       console.error('Failed to discover more radio tracks:', err);
+    }
+  },
+
+  toggleLikeTrack: async (track) => {
+    const { auth, libraryData } = get();
+    if (!auth.is_logged_in) {
+      set({ authModalOpen: true });
+      return;
+    }
+
+    const prevLiked = libraryData?.liked_tracks ?? [];
+    const currentlyLiked = prevLiked.some((t) => t.video_id === track.video_id);
+    const nextLiked = !currentlyLiked;
+
+    const nextLikedTracks = nextLiked
+      ? [track, ...prevLiked.filter((t) => t.video_id !== track.video_id)]
+      : prevLiked.filter((t) => t.video_id !== track.video_id);
+
+    const prevLibrary = libraryData;
+    set({
+      libraryData: prevLibrary
+        ? { ...prevLibrary, liked_tracks: nextLikedTracks }
+        : {
+            liked_tracks: nextLikedTracks,
+            playlists: [],
+            history: [],
+            local_recent: [],
+            sync_notice: null,
+          },
+    });
+
+    try {
+      await bragiApi.setTrackLike(track.video_id, nextLiked);
+    } catch (err) {
+      // Roll back optimistic state on backend failure
+      set({
+        libraryData: prevLibrary,
+        homeSyncError:
+          err instanceof Error
+            ? err.message
+            : typeof err === 'string'
+              ? err
+              : 'Could not update liked song on YouTube Music.',
+      });
     }
   },
 

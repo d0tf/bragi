@@ -57,6 +57,8 @@ export const bragiApi = {
       queueIndex: queueIndex ?? null,
     }),
   loadMoreRadio: () => invoke<PlayerStateSnapshot>('load_more_radio'),
+  setTrackLike: (videoId: string, liked: boolean) =>
+    invoke<boolean>('set_track_like', { videoId, liked }),
   togglePlayPause: () => invoke<PlayerStateSnapshot>('toggle_play_pause'),
   seekTo: (seconds: number) => invoke<PlayerStateSnapshot>('seek_to', { seconds }),
   setVolume: (volumePercent: number, muted?: boolean) =>

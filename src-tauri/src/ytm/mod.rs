@@ -15,6 +15,9 @@ use tokio::sync::RwLock;
 
 const YTM_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const YTM_NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+const YTM_LIKE_URL: &str = "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false";
+const YTM_REMOVE_LIKE_URL: &str =
+    "https://music.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
 const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const YT_PLAYER_GAPIS_URL: &str =
     "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false";
@@ -706,6 +709,80 @@ async fn web_remix_browse(
     }
 
     Ok(val)
+}
+
+/// Build the validated InnerTube `WEB_REMIX` JSON payload for `/like/like` and `/like/removelike`.
+pub fn build_like_request_body(video_id: &str) -> Result<Value, String> {
+    if !is_valid_youtube_id(video_id) {
+        return Err("Invalid YouTube track ID.".into());
+    }
+    Ok(json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": YTM_WEB_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "target": {
+            "videoId": video_id
+        }
+    }))
+}
+
+/// Like or unlike a track directly on `music.youtube.com` using the authenticated `SAPISIDHASH` cookie session.
+pub async fn set_track_like(
+    http: &Client,
+    cookie: &str,
+    video_id: &str,
+    liked: bool,
+    dnt_cfg: &DoNotTrackConfig,
+    dnt_guard: &DoNotTrackGuard,
+) -> Result<(), String> {
+    let body = build_like_request_body(video_id)?;
+    let url = if liked {
+        YTM_LIKE_URL
+    } else {
+        YTM_REMOVE_LIKE_URL
+    };
+    let auth_headers = build_web_remix_auth_headers(cookie)?;
+    let resp = http
+        .post(url)
+        .headers(dnt_guard.privacy_headers(dnt_cfg))
+        .headers(auth_headers)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach YouTube Music: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("YouTube Music returned HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+fn normalize_track_key(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .replace('\u{2019}', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Deduplicate queue/radio tracks by `video_id` OR normalized `(title, artist)`
+/// so audio-only (`ATV`) and music-video (`OMV`) variants of the same song never appear twice.
+pub fn is_duplicate_track(existing: &[TrackItem], cand: &TrackItem) -> bool {
+    let cand_title = normalize_track_key(&cand.title);
+    let cand_artist = normalize_track_key(&cand.artist);
+    existing.iter().any(|q| {
+        q.video_id == cand.video_id
+            || (!cand_title.is_empty()
+                && !cand_artist.is_empty()
+                && normalize_track_key(&q.title) == cand_title
+                && normalize_track_key(&q.artist) == cand_artist)
+    })
 }
 
 /// Recursively extract `musicResponsiveListItemRenderer` tracks from any `WEB_REMIX` browse / continuation JSON.
@@ -2862,5 +2939,52 @@ mod tests {
             "https://i.ytimg.com/vi/abc/hqdefault.jpg"
         );
         assert_eq!(normalize_thumbnail_url("   "), "");
+    }
+
+    #[test]
+    fn builds_like_request_body_and_rejects_invalid_video_id() {
+        let body = build_like_request_body("dQw4w9WgXcQ").expect("valid ID should succeed");
+        assert_eq!(body.pointer("/target/videoId").and_then(|v| v.as_str()), Some("dQw4w9WgXcQ"));
+        assert_eq!(
+            body.pointer("/context/client/clientName").and_then(|v| v.as_str()),
+            Some("WEB_REMIX")
+        );
+        assert!(build_like_request_body("bad/id?x=1").is_err());
+    }
+
+    #[test]
+    fn deduplicates_tracks_by_video_id_and_normalized_title_artist() {
+        let existing = vec![TrackItem {
+            video_id: "vid_atv".into(),
+            title: "SLOW DANCING IN THE DARK".into(),
+            artist: "Joji".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: 210,
+            thumbnail_url: String::new(),
+        }];
+        let omv_dup = TrackItem {
+            video_id: "vid_omv".into(),
+            title: "slow dancing in the dark ".into(),
+            artist: "  joji".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: 218,
+            thumbnail_url: String::new(),
+        };
+        let distinct = TrackItem {
+            video_id: "vid_other".into(),
+            title: "Glimpse of Us".into(),
+            artist: "Joji".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: 234,
+            thumbnail_url: String::new(),
+        };
+        assert!(is_duplicate_track(&existing, &omv_dup));
+        assert!(!is_duplicate_track(&existing, &distinct));
     }
 }
