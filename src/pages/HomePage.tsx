@@ -18,20 +18,14 @@ import { cleanArtistName } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { HomeShelf, ShelfItem, TrackItem } from '@/types/bragi';
 
-function getGreeting(): string {
-  const h = new Date().getHours();
-  if (h < 12) return 'Good morning';
-  if (h < 18) return 'Good afternoon';
-  return 'Good evening';
-}
-
-function getTimeEyebrow(): string {
-  const now = new Date();
+export function getTimeOfDay(now = new Date()): { greeting: string; eyebrow: string } {
   const weekday = now.toLocaleDateString('en-US', { weekday: 'long' });
   const h = now.getHours();
-  const part =
-    h < 5 ? 'late night' : h < 12 ? 'morning' : h < 17 ? 'afternoon' : h < 21 ? 'evening' : 'night';
-  return `${weekday} ${part}`;
+  if (h < 5) return { greeting: 'Late night', eyebrow: `${weekday} late night` };
+  if (h < 12) return { greeting: 'Good morning', eyebrow: `${weekday} morning` };
+  if (h < 17) return { greeting: 'Good afternoon', eyebrow: `${weekday} afternoon` };
+  if (h < 21) return { greeting: 'Good evening', eyebrow: `${weekday} evening` };
+  return { greeting: 'Good evening', eyebrow: `${weekday} night` };
 }
 
 function shelfItemToTrack(item: ShelfItem): TrackItem {
@@ -92,10 +86,11 @@ export function HomePage() {
 
   const showEmpty = !homeLoading && homeShelves.length === 0;
   const likedCount = libraryData?.liked_tracks.length ?? 0;
+  const { greeting: baseGreeting, eyebrow } = getTimeOfDay();
   const greeting =
     auth.is_logged_in && auth.account_name && auth.account_name !== 'Google Account'
-      ? `${getGreeting()}, ${auth.account_name}`
-      : getGreeting();
+      ? `${baseGreeting}, ${auth.account_name}`
+      : baseGreeting;
 
   const isResumeCurrent =
     Boolean(resumeTrack) && player.current_track?.video_id === resumeTrack?.video_id;
@@ -110,7 +105,7 @@ export function HomePage() {
           </div>
 
           <div className="relative z-10 flex items-start justify-between gap-4">
-            <Label>{getTimeEyebrow()}</Label>
+            <Label>{eyebrow}</Label>
             <div className="relative" ref={menuRef}>
               <IconButton
                 label="More options"
