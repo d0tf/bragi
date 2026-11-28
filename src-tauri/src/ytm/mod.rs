@@ -1251,7 +1251,8 @@ pub async fn resolve_audio_streams(
 
     let available_infos: Vec<AudioStreamInfo> =
         candidates.iter().map(|c| c.info.clone()).collect();
-    let chosen = pick_preferred_stream(&candidates, quality_cfg);
+    let chosen = pick_preferred_stream(&candidates, quality_cfg)
+        .ok_or_else(|| "Unable to select audio stream from available candidates".to_string())?;
 
     Ok((chosen, available_infos))
 }
@@ -1259,7 +1260,11 @@ pub async fn resolve_audio_streams(
 pub fn pick_preferred_stream(
     candidates: &[ResolvedAudioStream],
     cfg: &QualityChangerConfig,
-) -> ResolvedAudioStream {
+) -> Option<ResolvedAudioStream> {
+    if candidates.is_empty() {
+        return None;
+    }
+
     let codec_filtered: Vec<&ResolvedAudioStream> = match cfg.codec_preference {
         CodecPreference::Opus => candidates
             .iter()
@@ -1292,9 +1297,7 @@ pub fn pick_preferred_stream(
         QualityPreference::Low => pool.last().copied(),
     };
 
-    selected
-        .cloned()
-        .unwrap_or_else(|| candidates[0].clone())
+    selected.cloned().or_else(|| candidates.first().cloned())
 }
 
 async fn resolve_via_yt_dlp(
@@ -1481,5 +1484,114 @@ mod tests {
         assert!(!is_valid_youtube_id("../etc"));
         assert!(!is_valid_youtube_id("id with spaces"));
         assert!(!is_valid_youtube_id(&"a".repeat(65)));
+    }
+
+    fn make_stream(itag: u32, codec: &str, bitrate_kbps: u32) -> ResolvedAudioStream {
+        ResolvedAudioStream {
+            info: AudioStreamInfo {
+                itag,
+                codec: codec.into(),
+                bitrate_kbps,
+                sample_rate: if codec == "OPUS" { 48_000 } else { 44_100 },
+                quality_label: format!("{codec} • {bitrate_kbps} kbps"),
+                source: "rustypipe".into(),
+            },
+            url: format!("https://example.invalid/{itag}"),
+            content_length: 1_000_000,
+            mime_type: if codec == "OPUS" {
+                "audio/webm".into()
+            } else {
+                "audio/mp4".into()
+            },
+        }
+    }
+
+    #[test]
+    fn pick_preferred_stream_respects_codec_and_quality_tiers() {
+        // Sorted descending by bitrate_kbps, matching resolve_audio_stream's invariant.
+        let candidates = vec![
+            make_stream(251, "OPUS", 256),
+            make_stream(141, "AAC", 256),
+            make_stream(250, "OPUS", 160),
+            make_stream(140, "AAC", 128),
+            make_stream(249, "OPUS", 64),
+        ];
+
+        let cfg = |preference, codec_preference| QualityChangerConfig {
+            preference,
+            codec_preference,
+            ..QualityChangerConfig::default()
+        };
+
+        assert_eq!(
+            pick_preferred_stream(&candidates, &cfg(QualityPreference::Best, CodecPreference::Auto))
+                .unwrap()
+                .info
+                .itag,
+            251
+        );
+        assert_eq!(
+            pick_preferred_stream(&candidates, &cfg(QualityPreference::High, CodecPreference::Auto))
+                .unwrap()
+                .info
+                .itag,
+            250
+        );
+        assert_eq!(
+            pick_preferred_stream(
+                &candidates,
+                &cfg(QualityPreference::Medium, CodecPreference::Auto)
+            )
+            .unwrap()
+            .info
+            .itag,
+            140
+        );
+        assert_eq!(
+            pick_preferred_stream(&candidates, &cfg(QualityPreference::Low, CodecPreference::Auto))
+                .unwrap()
+                .info
+                .itag,
+            249
+        );
+
+        assert_eq!(
+            pick_preferred_stream(&candidates, &cfg(QualityPreference::Best, CodecPreference::Opus))
+                .unwrap()
+                .info
+                .itag,
+            251
+        );
+        assert_eq!(
+            pick_preferred_stream(&candidates, &cfg(QualityPreference::Best, CodecPreference::Aac))
+                .unwrap()
+                .info
+                .itag,
+            141
+        );
+        assert_eq!(
+            pick_preferred_stream(&candidates, &cfg(QualityPreference::Low, CodecPreference::Aac))
+                .unwrap()
+                .info
+                .itag,
+            140
+        );
+
+        // Falls back to remaining candidates when preferred codec is absent.
+        let opus_only = vec![make_stream(251, "OPUS", 256), make_stream(249, "OPUS", 64)];
+        assert_eq!(
+            pick_preferred_stream(&opus_only, &cfg(QualityPreference::Best, CodecPreference::Aac))
+                .unwrap()
+                .info
+                .itag,
+            251
+        );
+
+        // Empty slice returns None rather than panicking.
+        assert!(pick_preferred_stream(
+            &[],
+            &cfg(QualityPreference::Best, CodecPreference::Auto)
+        )
+        .is_none());
     }
 }

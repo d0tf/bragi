@@ -1,0 +1,423 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AppConfig,
+  AuthState,
+  LyricsResult,
+  PlayerStateSnapshot,
+  PrivacyStats,
+  TrackItem,
+} from '@/types/bragi';
+
+type EventHandler<T = unknown> = (event: { payload: T }) => void;
+
+const eventHandlers = new Map<string, EventHandler>();
+const unlistenSpy = vi.fn();
+
+const mockListen = vi.fn(async (eventName: string, handler: EventHandler) => {
+  eventHandlers.set(eventName, handler);
+  return unlistenSpy;
+});
+
+const mockBragiApi = {
+  getConfig: vi.fn(),
+  getBuiltinEqPresets: vi.fn(),
+  updateConfig: vi.fn(),
+  updateEqualizer: vi.fn(),
+  getAuthState: vi.fn(),
+  getHomeFeed: vi.fn(),
+  getCollectionDetail: vi.fn(),
+  getPlayerState: vi.fn(),
+  playTrack: vi.fn(),
+  togglePlayPause: vi.fn(),
+  seekTo: vi.fn(),
+  setVolume: vi.fn(),
+  stepPreciseVolume: vi.fn(),
+  undoSponsorSkip: vi.fn(),
+  switchAudioQuality: vi.fn(),
+  setRepeatShuffle: vi.fn(),
+  getSyncedLyrics: vi.fn(),
+  getPrivacyStats: vi.fn(),
+};
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: mockListen,
+}));
+
+vi.mock('@/lib/tauri', () => ({
+  bragiApi: mockBragiApi,
+}));
+
+const { useAppStore } = await import('@/stores/appStore');
+
+const TRACK_A: TrackItem = {
+  video_id: 'vid-a',
+  title: 'Track A',
+  artist: 'Artist A',
+  album: 'Album A',
+  duration_secs: 200,
+  thumbnail_url: 'https://img.example/a.jpg',
+};
+
+const TRACK_B: TrackItem = {
+  video_id: 'vid-b',
+  title: 'Track B',
+  artist: 'Artist B',
+  album: 'Album B',
+  duration_secs: 210,
+  thumbnail_url: 'https://img.example/b.jpg',
+};
+
+const TRACK_C: TrackItem = {
+  video_id: 'vid-c',
+  title: 'Track C',
+  artist: 'Artist C',
+  album: 'Album C',
+  duration_secs: 220,
+  thumbnail_url: 'https://img.example/c.jpg',
+};
+
+function makePlayer(overrides: Partial<PlayerStateSnapshot> = {}): PlayerStateSnapshot {
+  return {
+    current_track: null,
+    is_playing: false,
+    is_buffering: false,
+    position_secs: 0,
+    duration_secs: 0,
+    volume_percent: 65,
+    is_muted: false,
+    repeat_mode: 'off',
+    shuffle: false,
+    active_stream: null,
+    available_streams: [],
+    queue: [],
+    queue_index: 0,
+    sponsor_segments: [],
+    error_message: null,
+    ...overrides,
+  };
+}
+
+function makeConfig(theme: 'skald-dark' | 'vellum-light' = 'skald-dark'): AppConfig {
+  return {
+    general: {
+      minimize_to_tray: false,
+      close_to_tray: false,
+      start_at_login: false,
+      resume_last_session: true,
+    },
+    appearance: { theme },
+    equalizer: {
+      enabled: false,
+      bypass: false,
+      pro_mode: false,
+      preamp_db: 0,
+      limiter_enabled: true,
+      auto_preamp: false,
+      active_preset: 'Flat',
+      bands: [],
+      custom_presets: [],
+    },
+    precise_volume: {
+      enabled: true,
+      step_percent: 2,
+      exponential_curve: true,
+      arrows_shortcut: true,
+      global_volume_up: '',
+      global_volume_down: '',
+      saved_volume: 65,
+    },
+    quality_changer: {
+      preference: 'auto',
+      codec_preference: 'auto',
+      yt_dlp_fallback: true,
+      yt_dlp_path: '',
+    },
+    sponsorblock: {
+      enabled: true,
+      api_url: 'https://sponsor.ajay.app',
+      categories: ['sponsor'],
+      show_skip_toast: true,
+    },
+    synced_lyrics: {
+      enabled: true,
+      preferred_provider: 'lrclib',
+      show_time_codes: false,
+      show_inexact: true,
+      ambient_backdrop: true,
+    },
+    discord: {
+      enabled: false,
+      client_id: '',
+      auto_reconnect: true,
+      hide_duration_left: false,
+      clear_on_pause_timeout_secs: 0,
+      status_display_type: 'title',
+      show_listen_button: true,
+    },
+    do_not_track: {
+      enabled: true,
+      send_dnt_headers: true,
+      strip_tracking_params: true,
+      use_sponsorblock_hash_prefix: true,
+    },
+  };
+}
+
+const DEFAULT_AUTH: AuthState = {
+  is_logged_in: false,
+  account_name: null,
+  account_handle: null,
+  avatar_url: null,
+};
+
+const DEFAULT_PRIVACY: PrivacyStats = {
+  telemetry_blocked: 0,
+  params_stripped: 0,
+  ads_pruned: 0,
+};
+
+const documentStub = {
+  documentElement: {
+    dataset: {} as Record<string, string | undefined>,
+  },
+};
+
+describe('useAppStore', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    eventHandlers.clear();
+    documentStub.documentElement.dataset = {};
+    Object.defineProperty(globalThis, 'document', {
+      value: documentStub,
+      configurable: true,
+      writable: true,
+    });
+
+    useAppStore.setState({
+      initialized: false,
+      activeTab: 'home',
+      lyricsOpen: false,
+      queueOpen: false,
+      authModalOpen: false,
+      config: null,
+      builtinPresets: [],
+      auth: DEFAULT_AUTH,
+      player: makePlayer(),
+      privacyStats: DEFAULT_PRIVACY,
+      homeShelves: [],
+      homeLoading: false,
+      activeCollection: null,
+      collectionLoading: false,
+      lyrics: null,
+      lyricsLoading: false,
+      volumeHudValue: null,
+      sponsorToast: null,
+    });
+
+    mockBragiApi.getConfig.mockResolvedValue(makeConfig());
+    mockBragiApi.getBuiltinEqPresets.mockResolvedValue([]);
+    mockBragiApi.getAuthState.mockResolvedValue(DEFAULT_AUTH);
+    mockBragiApi.getPlayerState.mockResolvedValue(makePlayer());
+    mockBragiApi.getPrivacyStats.mockResolvedValue(DEFAULT_PRIVACY);
+    mockBragiApi.getHomeFeed.mockResolvedValue([]);
+    mockBragiApi.getSyncedLyrics.mockResolvedValue(null);
+    mockBragiApi.playTrack.mockImplementation(
+      async (track: TrackItem, queue?: TrackItem[], queueIndex?: number) =>
+        makePlayer({
+          ...useAppStore.getState().player,
+          current_track: track,
+          is_playing: true,
+          queue: queue ?? [track],
+          queue_index: queueIndex ?? 0,
+        }),
+    );
+    mockBragiApi.seekTo.mockImplementation(async (seconds: number) =>
+      makePlayer({
+        ...useAppStore.getState().player,
+        position_secs: seconds,
+      }),
+    );
+    mockBragiApi.setRepeatShuffle.mockImplementation(
+      async (repeatMode?: 'off' | 'all' | 'one', shuffle?: boolean) =>
+        makePlayer({
+          ...useAppStore.getState().player,
+          repeat_mode: repeatMode ?? useAppStore.getState().player.repeat_mode,
+          shuffle: shuffle ?? useAppStore.getState().player.shuffle,
+        }),
+    );
+    mockBragiApi.updateConfig.mockImplementation(async (next: AppConfig) => next);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('bootstraps config theme and subscribes to backend events in init()', async () => {
+    mockBragiApi.getConfig.mockResolvedValue(makeConfig('vellum-light'));
+
+    await useAppStore.getState().init();
+
+    expect(documentStub.documentElement.dataset.theme).toBe('vellum-light');
+    expect(mockListen).toHaveBeenCalled();
+    expect(eventHandlers.has('player:tick')).toBe(true);
+
+    eventHandlers.get('player:tick')?.({
+      payload: {
+        position_secs: 42,
+        duration_secs: 200,
+        is_playing: true,
+        is_buffering: false,
+      },
+    });
+    expect(useAppStore.getState().player.position_secs).toBe(42);
+    expect(useAppStore.getState().player.is_playing).toBe(true);
+  });
+
+  it('playNext advances sequentially, wraps on repeat all, stops at end on repeat off, and avoids same index when shuffling 2 tracks', async () => {
+    const queue = [TRACK_A, TRACK_B, TRACK_C];
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_A,
+        queue,
+        queue_index: 0,
+        repeat_mode: 'off',
+        shuffle: false,
+      }),
+    });
+
+    await useAppStore.getState().playNext();
+    expect(mockBragiApi.playTrack).toHaveBeenLastCalledWith(TRACK_B, queue, 1);
+    expect(useAppStore.getState().player.queue_index).toBe(1);
+
+    await useAppStore.getState().playNext();
+    expect(mockBragiApi.playTrack).toHaveBeenLastCalledWith(TRACK_C, queue, 2);
+    expect(useAppStore.getState().player.queue_index).toBe(2);
+
+    // At end of queue with repeat_mode === 'off': stops and does not call playTrack again.
+    mockBragiApi.playTrack.mockClear();
+    await useAppStore.getState().playNext();
+    expect(mockBragiApi.playTrack).not.toHaveBeenCalled();
+    expect(useAppStore.getState().player.queue_index).toBe(2);
+
+    // At end of queue with repeat_mode === 'all': wraps to 0.
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_C,
+        queue,
+        queue_index: 2,
+        repeat_mode: 'all',
+        shuffle: false,
+      }),
+    });
+    await useAppStore.getState().playNext();
+    expect(mockBragiApi.playTrack).toHaveBeenLastCalledWith(TRACK_A, queue, 0);
+    expect(useAppStore.getState().player.queue_index).toBe(0);
+
+    // Shuffle on a 2-track queue never picks the current index even if Math.random() lands on it.
+    const twoQueue = [TRACK_A, TRACK_B];
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_A,
+        queue: twoQueue,
+        queue_index: 0,
+        shuffle: true,
+      }),
+    });
+    const randomSpy = vi.spyOn(Math, 'random');
+    randomSpy.mockReturnValueOnce(0.0); // floor(0 * 2) === 0 -> bumped to 1
+    await useAppStore.getState().playNext();
+    expect(useAppStore.getState().player.queue_index).toBe(1);
+
+    randomSpy.mockReturnValueOnce(0.99); // floor(0.99 * 2) === 1 -> bumped to 0
+    await useAppStore.getState().playNext();
+    expect(useAppStore.getState().player.queue_index).toBe(0);
+  });
+
+  it('playPrev seeks to 0 when position_secs > 3.5 and otherwise moves to queue_index - 1', async () => {
+    const queue = [TRACK_A, TRACK_B];
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_B,
+        queue,
+        queue_index: 1,
+        position_secs: 12.4,
+      }),
+    });
+
+    await useAppStore.getState().playPrev();
+    expect(mockBragiApi.seekTo).toHaveBeenCalledWith(0);
+    expect(mockBragiApi.playTrack).not.toHaveBeenCalled();
+    expect(useAppStore.getState().player.position_secs).toBe(0);
+
+    mockBragiApi.seekTo.mockClear();
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_B,
+        queue,
+        queue_index: 1,
+        position_secs: 2.0,
+      }),
+    });
+
+    await useAppStore.getState().playPrev();
+    expect(mockBragiApi.seekTo).not.toHaveBeenCalled();
+    expect(mockBragiApi.playTrack).toHaveBeenCalledWith(TRACK_A, queue, 0);
+    expect(useAppStore.getState().player.queue_index).toBe(0);
+  });
+
+  it('cycleRepeat cycles off -> all -> one -> off', async () => {
+    useAppStore.setState({
+      player: makePlayer({ repeat_mode: 'off' }),
+    });
+
+    await useAppStore.getState().cycleRepeat();
+    expect(mockBragiApi.setRepeatShuffle).toHaveBeenLastCalledWith('all', undefined);
+    expect(useAppStore.getState().player.repeat_mode).toBe('all');
+
+    await useAppStore.getState().cycleRepeat();
+    expect(mockBragiApi.setRepeatShuffle).toHaveBeenLastCalledWith('one', undefined);
+    expect(useAppStore.getState().player.repeat_mode).toBe('one');
+
+    await useAppStore.getState().cycleRepeat();
+    expect(mockBragiApi.setRepeatShuffle).toHaveBeenLastCalledWith('off', undefined);
+    expect(useAppStore.getState().player.repeat_mode).toBe('off');
+  });
+
+  it('loadLyrics ignores a stale track response when current_track changes mid-flight', async () => {
+    let resolveLyrics!: (value: LyricsResult | null) => void;
+    mockBragiApi.getSyncedLyrics.mockImplementationOnce(
+      () =>
+        new Promise<LyricsResult | null>((resolve) => {
+          resolveLyrics = resolve;
+        }),
+    );
+
+    useAppStore.setState({
+      player: makePlayer({ current_track: TRACK_A }),
+      lyrics: null,
+    });
+
+    const pending = useAppStore.getState().loadLyrics();
+    expect(useAppStore.getState().lyricsLoading).toBe(true);
+
+    // Track changes before Track A lyrics resolve.
+    useAppStore.setState({
+      player: makePlayer({ current_track: TRACK_B }),
+    });
+
+    resolveLyrics({
+      provider: 'lrclib',
+      title: TRACK_A.title,
+      artist: TRACK_A.artist,
+      synced: true,
+      inexact: false,
+      instrumental: false,
+      lines: [{ time_ms: 0, duration_ms: 1000, text: 'Old lyric', words: [] }],
+      plain_text: 'Old lyric',
+    });
+
+    await pending;
+    expect(useAppStore.getState().lyrics).toBeNull();
+    expect(useAppStore.getState().lyricsLoading).toBe(false);
+  });
+});

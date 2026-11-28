@@ -199,7 +199,7 @@ fn pad_discord_text(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() < 2 {
         format!("{trimmed}{HANGUL_FILLER}")
-    } else if trimmed.len() > 128 {
+    } else if trimmed.chars().count() > 128 {
         trimmed.chars().take(125).collect::<String>() + "..."
     } else {
         trimmed.to_string()
@@ -266,4 +266,28 @@ fn send_presence(
     }
 
     ipc.set_activity(payload).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_discord_text_handles_short_ascii_and_multibyte_utf8() {
+        assert_eq!(pad_discord_text("A"), format!("A{HANGUL_FILLER}"));
+        assert_eq!(pad_discord_text("  X  "), format!("X{HANGUL_FILLER}"));
+
+        // 60 CJK chars = 180 UTF-8 bytes (>128 bytes), but <128 chars — must NOT be truncated.
+        let cjk_60 = "歌".repeat(60);
+        assert!(cjk_60.len() > 128);
+        assert_eq!(cjk_60.chars().count(), 60);
+        assert_eq!(pad_discord_text(&cjk_60), cjk_60);
+
+        // 140 chars must be truncated to 128 chars ending in "...".
+        let long_140 = "a".repeat(140);
+        let padded = pad_discord_text(&long_140);
+        assert_eq!(padded.chars().count(), 128);
+        assert!(padded.ends_with("..."));
+        assert_eq!(padded, format!("{}...", "a".repeat(125)));
+    }
 }

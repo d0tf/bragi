@@ -183,3 +183,204 @@ impl MediaSource for HttpRangeMediaSource {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio test runtime")
+    }
+
+    fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build reqwest client")
+    }
+
+    fn synthetic_buffer(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8).wrapping_mul(17) ^ (i >> 16).wrapping_mul(7)) & 0xFF) as u8)
+            .collect()
+    }
+
+    fn spawn_range_server(rt: &tokio::runtime::Runtime, data: Arc<Vec<u8>>) -> SocketAddr {
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let addr = listener.local_addr().expect("local addr");
+
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let data = Arc::clone(&data);
+                    tokio::spawn(async move {
+                        let mut req_buf = Vec::with_capacity(1024);
+                        let mut chunk = [0u8; 512];
+                        loop {
+                            let n = match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 8192
+                            {
+                                break;
+                            }
+                        }
+
+                        let req_str = String::from_utf8_lossy(&req_buf);
+                        let mut range_bounds: Option<(usize, usize)> = None;
+                        for line in req_str.lines() {
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.trim().eq_ignore_ascii_case("range") {
+                                    if let Some(spec) = value.trim().strip_prefix("bytes=") {
+                                        if let Some((s, e)) = spec.split_once('-') {
+                                            if let (Ok(start), Ok(end)) =
+                                                (s.parse::<usize>(), e.parse::<usize>())
+                                            {
+                                                range_bounds = Some((start, end));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let total = data.len();
+                        let (start, end) = range_bounds.unwrap_or((0, total.saturating_sub(1)));
+                        let clamped_end = end.min(total.saturating_sub(1));
+                        if start >= total || start > clamped_end {
+                            let resp = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            let _ = socket.shutdown().await;
+                            return;
+                        }
+
+                        let slice = &data[start..=clamped_end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+
+            addr
+        })
+    }
+
+    fn spawn_status_server(rt: &tokio::runtime::Runtime, status_line: &'static str) -> SocketAddr {
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let addr = listener.local_addr().expect("local addr");
+
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let _ = socket.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+
+            addr
+        })
+    }
+
+    #[test]
+    fn opens_reads_across_chunk_boundary_and_seeks() {
+        let rt = test_runtime();
+        let total = 1_200_000usize; // ~1.2 MB spanning 3 chunks of 512 KB
+        let expected = Arc::new(synthetic_buffer(total));
+        let addr = spawn_range_server(&rt, Arc::clone(&expected));
+        let url = format!("http://{addr}/audio.webm");
+
+        let mut source =
+            HttpRangeMediaSource::open(url, 0, loopback_client(), rt.handle().clone())
+                .expect("open range source");
+
+        assert!(source.is_seekable());
+        assert_eq!(source.byte_len(), Some(total as u64));
+
+        // Read across the 512 KB chunk boundary (chunk 0 -> chunk 1).
+        let boundary_start = (CHUNK_SIZE - 32) as usize;
+        assert_eq!(
+            source.seek(SeekFrom::Start(boundary_start as u64)).unwrap(),
+            boundary_start as u64
+        );
+        let mut cross = [0u8; 64];
+        source.read_exact(&mut cross).unwrap();
+        assert_eq!(&cross[..], &expected[boundary_start..boundary_start + 64]);
+
+        // SeekFrom::Start into chunk 1.
+        assert_eq!(source.seek(SeekFrom::Start(600_000)).unwrap(), 600_000);
+        let mut mid = [0u8; 32];
+        source.read_exact(&mut mid).unwrap();
+        assert_eq!(&mid[..], &expected[600_000..600_032]);
+
+        // SeekFrom::End into chunk 2.
+        assert_eq!(
+            source.seek(SeekFrom::End(-16)).unwrap(),
+            (total - 16) as u64
+        );
+        let mut tail = [0u8; 16];
+        source.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail[..], &expected[total - 16..total]);
+
+        // SeekFrom::Current backwards from EOF.
+        assert_eq!(
+            source.seek(SeekFrom::Current(-4)).unwrap(),
+            (total - 4) as u64
+        );
+        let mut last4 = [0u8; 4];
+        source.read_exact(&mut last4).unwrap();
+        assert_eq!(&last4[..], &expected[total - 4..total]);
+    }
+
+    #[test]
+    fn rejects_negative_seek() {
+        let rt = test_runtime();
+        let expected = Arc::new(synthetic_buffer(4096));
+        let addr = spawn_range_server(&rt, expected);
+        let url = format!("http://{addr}/audio.webm");
+
+        let mut source =
+            HttpRangeMediaSource::open(url, 4096, loopback_client(), rt.handle().clone())
+                .expect("open range source");
+
+        let err = source.seek(SeekFrom::Current(-1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn handles_http_error_status() {
+        let rt = test_runtime();
+        let addr = spawn_status_server(&rt, "403 Forbidden");
+        let url = format!("http://{addr}/forbidden.webm");
+
+        let res = HttpRangeMediaSource::open(url, 0, loopback_client(), rt.handle().clone());
+        assert!(res.is_err());
+    }
+}

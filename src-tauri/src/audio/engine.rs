@@ -641,3 +641,40 @@ fn convert_and_resample_to_stereo(
 
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secs_to_time_clamps_negative_and_splits_nanos() {
+        assert_eq!(secs_to_time(-5.0).parts(), (0, 0));
+        assert_eq!(secs_to_time(12.5).parts(), (12, 500_000_000));
+    }
+
+    #[test]
+    fn convert_and_resample_mono_to_stereo_duplicates_channel() {
+        let out = convert_and_resample_to_stereo(&[0.25, -0.5], 1, 48_000, 48_000);
+        assert_eq!(out, vec![0.25, 0.25, -0.5, -0.5]);
+    }
+
+    #[test]
+    fn convert_and_resample_44100_to_48000_preserves_length_ratio() {
+        let input: Vec<f32> = (0..441)
+            .flat_map(|i| {
+                let sample = (i as f32 / 441.0).sin();
+                [sample, -sample]
+            })
+            .collect();
+        assert_eq!(input.len(), 882);
+
+        let out = convert_and_resample_to_stereo(&input, 2, 44_100, 48_000);
+        assert_eq!(out.len() % 2, 0);
+        let out_frames = out.len() / 2;
+        assert!(
+            (478..=482).contains(&out_frames),
+            "expected output frames in 478..=482, got {out_frames}"
+        );
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+}
