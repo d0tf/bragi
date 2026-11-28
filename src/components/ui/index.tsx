@@ -1,12 +1,62 @@
 import React, { useEffect, useState } from 'react';
 import { clsx } from 'clsx';
-import { Music } from 'lucide-react';
+import { Music, Pause, Play, Search, X } from 'lucide-react';
+import { formatTime } from '@/lib/tauri';
 
 /**
- * Local Bragi Design System primitives.
- * All typographic styles live strictly inside these components (Retouche clean),
- * combined with Emil Kowalski's tactile press physics & shadow-ring elevation.
+ * Bragi Design System v2 UI primitives (DESIGN.md §2 & §7).
+ * All typographic styles, tokens, and motion hooks live exclusively here.
+ * Zero hardcoded hex values; crimson (`accent` / `accent-fill`) reserved for playback & primary actions.
  */
+
+export function BragiMark({
+  size = 18,
+  className,
+}: {
+  size?: number;
+  className?: string;
+}) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      aria-hidden="true"
+      className={clsx('shrink-0 text-accent', className)}
+    >
+      <path
+        d="M8.5 3.5V20.5M8.5 3.5L15.5 7.75L8.5 12L15.5 16.25L8.5 20.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.25"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+BragiMark.displayName = 'BragiMark';
+
+export interface DisplayProps extends React.HTMLAttributes<HTMLHeadingElement> {
+  tone?: 'primary' | 'secondary';
+}
+
+export function Display({ tone = 'primary', className, children, ...rest }: DisplayProps) {
+  return (
+    <h1
+      className={clsx(
+        'text-[40px] leading-[44px] font-semibold tracking-[-0.035em]',
+        tone === 'primary' ? 'text-ink-primary' : 'text-ink-secondary',
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </h1>
+  );
+}
+Display.displayName = 'Display';
 
 export interface HeadingProps extends React.HTMLAttributes<HTMLHeadingElement> {
   level?: 1 | 2 | 3 | 4;
@@ -25,7 +75,7 @@ export function Heading({
     1: 'text-[26px] leading-[1.2] font-semibold tracking-[-0.025em]',
     2: 'text-[18px] leading-[1.25] font-semibold tracking-[-0.02em]',
     3: 'text-[15px] leading-[1.3] font-semibold tracking-[-0.01em]',
-    4: 'text-[13px] leading-[1.35] font-semibold',
+    4: 'text-[14px] leading-[1.35] font-medium',
   };
   const toneStyles = {
     primary: 'text-ink-primary',
@@ -65,10 +115,10 @@ export function Text({
 }: TextProps) {
   const Tag = as;
   const sizeStyles = {
-    xs: 'text-[11px] leading-[1.4]',
-    sm: 'text-[13px] leading-[1.45]',
-    md: 'text-[14px] leading-[1.5]',
-    lg: 'text-[16px] leading-[1.5]',
+    xs: 'text-[11px] leading-[14px]',
+    sm: 'text-[13px] leading-[18px]',
+    md: 'text-[14px] leading-[20px]',
+    lg: 'text-[16px] leading-[24px]',
   };
   const toneStyles = {
     primary: 'text-ink-primary',
@@ -108,38 +158,145 @@ export function Text({
 }
 Text.displayName = 'Text';
 
-export interface LabelProps extends React.LabelHTMLAttributes<HTMLLabelElement> {
-  tone?: 'secondary' | 'muted' | 'primary';
-  mono?: boolean;
+export interface LabelProps extends React.HTMLAttributes<HTMLElement> {
+  as?: 'label' | 'span' | 'div';
+  htmlFor?: string;
+  tone?: 'muted' | 'secondary' | 'primary';
 }
 
 export function Label({
-  tone = 'secondary',
-  mono = false,
+  as = 'span',
+  tone = 'muted',
   className,
   children,
   ...rest
 }: LabelProps) {
+  const Tag = as;
+  const toneStyles = {
+    muted: 'text-ink-muted',
+    secondary: 'text-ink-secondary',
+    primary: 'text-ink-primary',
+  };
+  return (
+    <Tag
+      className={clsx(
+        'text-[11px] leading-[14px] font-medium tracking-[0.08em] uppercase block',
+        toneStyles[tone],
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </Tag>
+  );
+}
+Label.displayName = 'Label';
+
+export interface MonoProps extends React.HTMLAttributes<HTMLSpanElement> {
+  as?: 'span' | 'div';
+  tone?: 'primary' | 'secondary' | 'muted' | 'accent';
+  align?: 'left' | 'center' | 'right';
+}
+
+export function Mono({
+  as = 'span',
+  tone = 'muted',
+  align,
+  className,
+  children,
+  ...rest
+}: MonoProps) {
+  const Tag = as;
+  const toneStyles = {
+    primary: 'text-ink-primary',
+    secondary: 'text-ink-secondary',
+    muted: 'text-ink-muted',
+    accent: 'text-accent',
+  };
+  const alignStyles = {
+    left: 'text-left',
+    center: 'text-center',
+    right: 'text-right',
+  };
+  return (
+    <Tag
+      className={clsx(
+        'font-mono tabular-nums text-[12px] leading-[16px]',
+        toneStyles[tone],
+        align && alignStyles[align],
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </Tag>
+  );
+}
+Mono.displayName = 'Mono';
+
+export interface LyricProps extends React.HTMLAttributes<HTMLSpanElement> {
+  tone?: 'primary' | 'secondary' | 'muted';
+}
+
+export function Lyric({ tone = 'secondary', className, children, ...rest }: LyricProps) {
   const toneStyles = {
     primary: 'text-ink-primary',
     secondary: 'text-ink-secondary',
     muted: 'text-ink-muted',
   };
   return (
-    <label
+    <span
       className={clsx(
-        'text-[12px] leading-[1.35] font-medium block',
+        'text-[28px] leading-[38px] font-semibold tracking-[-0.02em]',
         toneStyles[tone],
-        mono && 'font-mono tabular-nums',
         className,
       )}
       {...rest}
     >
       {children}
-    </label>
+    </span>
   );
 }
-Label.displayName = 'Label';
+Lyric.displayName = 'Lyric';
+
+export function LyricActive({
+  className,
+  children,
+  ...rest
+}: React.HTMLAttributes<HTMLSpanElement>) {
+  return (
+    <span
+      className={clsx(
+        'text-[34px] leading-[42px] font-bold tracking-[-0.025em] text-ink-primary',
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </span>
+  );
+}
+LyricActive.displayName = 'LyricActive';
+
+export function Kbd({
+  className,
+  children,
+  ...rest
+}: React.HTMLAttributes<HTMLElement>) {
+  return (
+    <kbd
+      className={clsx(
+        'inline-flex items-center justify-center h-5 px-1.5 rounded-sm bg-bg-deep bragi-inset-strong',
+        'font-mono text-[11px] leading-[14px] font-medium text-ink-muted shrink-0',
+        className,
+      )}
+      {...rest}
+    >
+      {children}
+    </kbd>
+  );
+}
+Kbd.displayName = 'Kbd';
 
 export interface BadgeProps extends React.HTMLAttributes<HTMLSpanElement> {
   variant?: 'neutral' | 'accent' | 'moss' | 'ember';
@@ -154,15 +311,15 @@ export function Badge({
   ...rest
 }: BadgeProps) {
   const styles = {
-    neutral: 'bg-bg-raised text-ink-secondary border-border-hairline',
-    accent: 'bg-accent-subtle text-accent border-accent/25',
-    moss: 'bg-moss-subtle text-moss border-moss/25',
-    ember: 'bg-ember-subtle text-ember border-ember/25',
+    neutral: 'bg-bg-hover text-ink-secondary',
+    accent: 'bg-accent-soft text-accent',
+    moss: 'bg-moss-soft text-moss',
+    ember: 'bg-ember-soft text-ember',
   };
   return (
     <span
       className={clsx(
-        'inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] leading-[1.3] font-medium',
+        'inline-flex items-center gap-1.5 h-[22px] rounded-sm px-2 text-[11px] leading-[14px] font-medium whitespace-nowrap',
         styles[variant],
         mono && 'font-mono tabular-nums',
         className,
@@ -174,6 +331,49 @@ export function Badge({
   );
 }
 Badge.displayName = 'Badge';
+
+export interface ChipProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
+  selected?: boolean;
+  count?: number;
+}
+
+export function Chip({
+  selected = false,
+  count,
+  className,
+  children,
+  ...rest
+}: ChipProps) {
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      className={clsx(
+        'bragi-pressable inline-flex items-center justify-center gap-1.5 h-8 px-3.5 rounded-full text-[13px] leading-[18px] font-medium cursor-pointer whitespace-nowrap',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+        'disabled:opacity-45 disabled:pointer-events-none',
+        selected
+          ? 'bg-ink-primary text-bg-canvas'
+          : 'bg-bg-raised text-ink-secondary hover:bg-bg-hover hover:text-ink-primary',
+        className,
+      )}
+      {...rest}
+    >
+      <span>{children}</span>
+      {typeof count === 'number' && (
+        <span
+          className={clsx(
+            'font-mono tabular-nums text-[11px] leading-[14px]',
+            selected ? 'text-bg-canvas/75' : 'text-ink-muted',
+          )}
+        >
+          {count}
+        </span>
+      )}
+    </button>
+  );
+}
+Chip.displayName = 'Chip';
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -191,22 +391,20 @@ export function Button({
   ...rest
 }: ButtonProps) {
   const variantStyles = {
-    primary:
-      'bg-accent-fill text-on-accent hover:bg-accent-fill-hover',
-    secondary:
-      'bg-bg-raised text-ink-primary bragi-inset-strong hover:bg-bg-hover',
+    primary: 'bg-accent-fill text-on-accent hover:bg-accent-fill-hover',
+    secondary: 'bg-bg-raised text-ink-primary bragi-inset-strong hover:bg-bg-hover',
     ghost:
       'bg-transparent text-ink-secondary hover:bg-bg-raised hover:text-ink-primary active:bg-bg-hover',
-    danger:
-      'bg-ember-soft text-ember border border-ember/25 hover:bg-ember hover:text-on-accent',
+    danger: 'bg-ember-soft text-ember hover:bg-ember hover:text-on-accent',
   };
   const sizeStyles = {
-    sm: 'h-8 px-3 rounded-md text-[12px] font-medium gap-1.5',
-    md: 'h-9 px-4 rounded-lg text-[13px] font-medium gap-2',
+    sm: 'h-[30px] px-3 rounded-md text-[13px] leading-[18px] font-medium gap-1.5',
+    md: 'h-9 px-4 rounded-md text-[14px] leading-[20px] font-medium gap-2',
   };
 
   return (
     <button
+      type="button"
       disabled={disabled || loading}
       className={clsx(
         'bragi-pressable inline-flex items-center justify-center whitespace-nowrap cursor-pointer',
@@ -233,6 +431,8 @@ Button.displayName = 'Button';
 export interface IconButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'ghost' | 'raised' | 'accent' | 'danger';
   size?: 'sm' | 'md' | 'lg';
+  pressed?: boolean;
+  /** Legacy alias for `pressed` */
   active?: boolean;
   label: string;
 }
@@ -240,34 +440,35 @@ export interface IconButtonProps extends React.ButtonHTMLAttributes<HTMLButtonEl
 export function IconButton({
   variant = 'ghost',
   size = 'md',
-  active = false,
+  pressed,
+  active,
   label,
   className,
   children,
   ...rest
 }: IconButtonProps) {
+  const isPressed = pressed ?? active;
   const variantStyles = {
-    ghost: active
-      ? 'bg-accent-subtle text-accent hover:bg-accent-subtle'
+    ghost: isPressed
+      ? 'bg-accent-soft text-accent hover:bg-accent-soft'
       : 'bg-transparent text-ink-secondary hover:bg-bg-raised hover:text-ink-primary active:bg-bg-hover',
-    raised: active
-      ? 'bg-accent text-accent-ink hover:bg-accent-hover'
-      : 'bg-bg-raised text-ink-primary border border-border-hairline hover:bg-bg-hover',
-    accent:
-      'bg-accent-fill text-on-accent hover:bg-accent-fill-hover',
-    danger:
-      'bg-transparent text-ink-secondary hover:bg-ember hover:text-on-accent active:bg-ember',
+    raised: isPressed
+      ? 'bg-accent-soft text-accent'
+      : 'bg-bg-raised text-ink-secondary bragi-inset-strong hover:bg-bg-hover hover:text-ink-primary',
+    accent: 'bg-accent-fill text-on-accent hover:bg-accent-fill-hover',
+    danger: 'bg-transparent text-ink-secondary hover:bg-ember hover:text-on-accent active:bg-ember',
   };
   const sizeStyles = {
-    sm: 'h-7 w-7 rounded-md',
-    md: 'h-9 w-9 rounded-lg',
-    lg: 'h-10 w-10 rounded-full',
+    sm: 'h-[30px] w-[30px] rounded-md',
+    md: 'h-9 w-9 rounded-md',
+    lg: 'h-11 w-11 rounded-full',
   };
 
   return (
     <button
       type="button"
       aria-label={label}
+      aria-pressed={typeof isPressed === 'boolean' ? isPressed : undefined}
       title={label}
       className={clsx(
         'bragi-pressable inline-flex items-center justify-center cursor-pointer shrink-0',
@@ -285,6 +486,70 @@ export function IconButton({
 }
 IconButton.displayName = 'IconButton';
 
+export interface PlayButtonProps
+  extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'children'> {
+  size?: 'md' | 'sm';
+  playing?: boolean;
+  loading?: boolean;
+  label?: string;
+  /** Render as a decorative span inside a parent button (e.g. MediaCard) to avoid nested interactive elements. */
+  decorative?: boolean;
+}
+
+export function PlayButton({
+  size = 'md',
+  playing = false,
+  loading = false,
+  label,
+  decorative = false,
+  className,
+  ...rest
+}: PlayButtonProps) {
+  const iconSize = size === 'sm' ? 15 : 18;
+  const dims = size === 'sm' ? 'h-9 w-9' : 'h-11 w-11';
+  const content = loading ? (
+    <span className="h-4 w-4 rounded-full border-2 border-on-accent border-t-transparent animate-spin" />
+  ) : playing ? (
+    <Pause size={iconSize} fill="currentColor" strokeWidth={0} />
+  ) : (
+    <Play size={iconSize} fill="currentColor" strokeWidth={0} className="translate-x-[1px]" />
+  );
+
+  if (decorative) {
+    return (
+      <span
+        aria-hidden="true"
+        className={clsx(
+          'inline-flex items-center justify-center rounded-full bg-accent-fill text-on-accent bragi-floating shrink-0',
+          dims,
+          className,
+        )}
+      >
+        {content}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      aria-label={label ?? (playing ? 'Pause' : 'Play')}
+      title={label ?? (playing ? 'Pause' : 'Play')}
+      className={clsx(
+        'bragi-pressable inline-flex items-center justify-center rounded-full bg-accent-fill hover:bg-accent-fill-hover text-on-accent cursor-pointer shrink-0',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+        'disabled:opacity-40 disabled:pointer-events-none',
+        dims,
+        className,
+      )}
+      {...rest}
+    >
+      {content}
+    </button>
+  );
+}
+PlayButton.displayName = 'PlayButton';
+
 export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
   mono?: boolean;
 }
@@ -293,10 +558,10 @@ export function Input({ mono = false, className, ...rest }: InputProps) {
   return (
     <input
       className={clsx(
-        'h-9 w-full rounded-lg bg-bg-raised border border-border-hairline px-3',
-        'text-[13px] leading-[1.4] text-ink-primary placeholder:text-ink-muted',
-        'hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-accent focus-visible:border-accent',
-        'disabled:opacity-50 transition-[border-color,background-color] duration-150',
+        'h-9 w-full rounded-md bg-bg-raised bragi-inset-strong px-3',
+        'text-[13px] leading-[18px] text-ink-primary placeholder:text-ink-muted',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+        'disabled:opacity-50 transition-[background-color,box-shadow] duration-150',
         mono && 'font-mono tabular-nums',
         className,
       )}
@@ -305,6 +570,58 @@ export function Input({ mono = false, className, ...rest }: InputProps) {
   );
 }
 Input.displayName = 'Input';
+
+export interface SearchFieldProps
+  extends Omit<React.InputHTMLAttributes<HTMLInputElement>, 'size'> {
+  compact?: boolean;
+  shortcut?: string;
+  onClear?: () => void;
+  containerClassName?: string;
+}
+
+export const SearchField = React.forwardRef<HTMLInputElement, SearchFieldProps>(
+  function SearchField(
+    { compact = false, shortcut, value, onClear, containerClassName, className, ...rest },
+    ref,
+  ) {
+    const hasValue = typeof value === 'string' ? value.length > 0 : Boolean(value);
+    return (
+      <div
+        className={clsx(
+          'bragi-search-field relative flex items-center gap-2 rounded-md bragi-inset-strong transition-[background-color,box-shadow] duration-150',
+          compact ? 'h-8 bg-bg-card px-2.5' : 'h-10 bg-bg-raised px-3',
+          containerClassName,
+        )}
+      >
+        <Search size={compact ? 14 : 16} strokeWidth={1.75} className="text-ink-muted shrink-0" />
+        <input
+          ref={ref}
+          type="text"
+          value={value}
+          className={clsx(
+            'min-w-0 flex-1 bg-transparent text-ink-primary placeholder:text-ink-muted outline-none',
+            compact ? 'text-[13px] leading-[18px]' : 'text-[14px] leading-[20px]',
+            className,
+          )}
+          {...rest}
+        />
+        {hasValue && onClear ? (
+          <button
+            type="button"
+            aria-label="Clear search"
+            onClick={onClear}
+            className="h-5 w-5 rounded-sm flex items-center justify-center text-ink-muted hover:text-ink-primary hover:bg-bg-hover cursor-pointer shrink-0"
+          >
+            <X size={12} strokeWidth={1.75} />
+          </button>
+        ) : shortcut ? (
+          <Kbd>{shortcut}</Kbd>
+        ) : null}
+      </div>
+    );
+  },
+);
+SearchField.displayName = 'SearchField';
 
 export interface NavItemProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   active?: boolean;
@@ -323,22 +640,28 @@ export function NavItem({
   return (
     <button
       type="button"
+      aria-current={active ? 'page' : undefined}
       className={clsx(
-        'bragi-pressable w-full h-9 px-3 rounded-lg flex items-center gap-2.5 text-[13px] leading-[1.35] font-medium cursor-pointer',
-        'focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent',
+        'bragi-pressable w-full h-[38px] px-3 rounded-md flex items-center gap-3 text-[14px] leading-[20px] font-medium cursor-pointer',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
         active
-          ? 'bg-bg-raised text-ink-primary bragi-surface'
+          ? 'bg-bg-raised text-ink-primary'
           : 'text-ink-secondary hover:bg-bg-card hover:text-ink-primary',
         className,
       )}
       {...rest}
     >
-      <span className={clsx('shrink-0 transition-colors duration-150', active ? 'text-accent' : 'text-ink-muted')}>
+      <span
+        className={clsx(
+          'shrink-0 transition-colors duration-150',
+          active ? 'text-accent' : 'text-ink-secondary',
+        )}
+      >
         {icon}
       </span>
       <span className="truncate flex-1 text-left">{children}</span>
       {badge && (
-        <span className="text-[10px] font-mono tabular-nums text-ink-muted bg-bg-deep px-1.5 py-0.5 rounded-sm border border-border-hairline">
+        <span className="font-mono tabular-nums text-[11px] leading-[14px] text-ink-muted bg-bg-deep px-1.5 py-0.5 rounded-sm bragi-inset-strong shrink-0">
           {badge}
         </span>
       )}
@@ -347,14 +670,14 @@ export function NavItem({
 }
 NavItem.displayName = 'NavItem';
 
-export interface SwitchProps {
+export interface ToggleProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
   label: string;
 }
 
-export function Switch({ checked, onChange, disabled, label }: SwitchProps) {
+export function Toggle({ checked, onChange, disabled, label }: ToggleProps) {
   return (
     <button
       type="button"
@@ -364,26 +687,27 @@ export function Switch({ checked, onChange, disabled, label }: SwitchProps) {
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={clsx(
-        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-[background-color,border-color] duration-150 cursor-pointer',
+        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-[background-color,box-shadow] duration-150 cursor-pointer',
         'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
         'disabled:opacity-45 disabled:pointer-events-none',
-        checked
-          ? 'bg-accent border-accent'
-          : 'bg-bg-raised border-border-strong hover:border-ink-muted',
+        checked ? 'bg-accent-fill' : 'bg-bg-hover bragi-inset-strong',
       )}
     >
       <span
         className={clsx(
           'pointer-events-none inline-block h-3.5 w-3.5 rounded-full transition-transform duration-150 ease-[var(--ease-out)]',
           checked
-            ? 'translate-x-[18px] bg-accent-ink'
+            ? 'translate-x-[19px] bg-on-accent'
             : 'translate-x-[3px] bg-ink-secondary',
         )}
       />
     </button>
   );
 }
-Switch.displayName = 'Switch';
+Toggle.displayName = 'Toggle';
+
+/** Backwards-compatible alias for Toggle */
+export const Switch = Toggle;
 
 export interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
   padding?: 'none' | 'sm' | 'md' | 'lg';
@@ -394,12 +718,12 @@ export function Card({ padding = 'md', className, children, ...rest }: CardProps
     none: '',
     sm: 'p-2',
     md: 'p-4',
-    lg: 'p-5',
+    lg: 'p-6',
   };
   return (
     <div
       className={clsx(
-        'rounded-xl bg-bg-card bragi-surface',
+        'rounded-lg bg-bg-card bragi-surface',
         padStyles[padding],
         className,
       )}
@@ -419,11 +743,15 @@ export interface SettingRowProps {
 
 export function SettingRow({ title, description, control }: SettingRowProps) {
   return (
-    <div className="flex items-center justify-between gap-6 py-3 border-b border-border-hairline last:border-b-0">
-      <div className="min-w-0 flex-1">
-        <div className="text-[13px] leading-[1.4] font-medium text-ink-primary">{title}</div>
+    <div className="flex items-center justify-between gap-6 py-4 px-5 border-b border-hairline last:border-b-0">
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <Text as="div" size="md" weight="medium" tone="primary">
+          {title}
+        </Text>
         {description && (
-          <div className="text-[12px] leading-[1.45] text-ink-muted mt-0.5 max-w-[65ch]">{description}</div>
+          <Text as="div" size="sm" tone="secondary" className="max-w-[60ch]">
+            {description}
+          </Text>
         )}
       </div>
       <div className="shrink-0">{control}</div>
@@ -431,6 +759,38 @@ export function SettingRow({ title, description, control }: SettingRowProps) {
   );
 }
 SettingRow.displayName = 'SettingRow';
+
+export function NowPlayingBars({
+  paused = false,
+  className,
+}: {
+  paused?: boolean;
+  className?: string;
+}) {
+  return (
+    <span
+      aria-label="Playing"
+      className={clsx('inline-flex items-end gap-[2px] h-3.5 shrink-0', className)}
+    >
+      {[
+        { delay: '0ms', height: '100%' },
+        { delay: '260ms', height: '78%' },
+        { delay: '520ms', height: '92%' },
+      ].map((bar, idx) => (
+        <span
+          key={idx}
+          style={{
+            height: bar.height,
+            animationDelay: bar.delay,
+            animationPlayState: paused ? 'paused' : 'running',
+          }}
+          className="bragi-now-playing-bar w-[2.5px] rounded-full bg-accent"
+        />
+      ))}
+    </span>
+  );
+}
+NowPlayingBars.displayName = 'NowPlayingBars';
 
 export interface MediaCoverProps {
   src?: string | null;
@@ -461,7 +821,7 @@ export function MediaCover({
       <div
         aria-label={alt}
         className={clsx(
-          'flex items-center justify-center bg-bg-deep text-ink-muted',
+          'flex items-center justify-center bg-bg-raised text-ink-muted',
           className,
         )}
       >
@@ -476,8 +836,290 @@ export function MediaCover({
       alt={alt}
       loading={loading}
       onError={() => setFailed(true)}
-      className={clsx('object-cover bg-bg-deep', className, imgClassName)}
+      className={clsx('object-cover bg-bg-raised', className, imgClassName)}
     />
   );
 }
 MediaCover.displayName = 'MediaCover';
+
+export interface MediaCardProps {
+  title: string;
+  subtitle?: string;
+  thumbnailUrl?: string | null;
+  playing?: boolean;
+  paused?: boolean;
+  rounded?: 'square' | 'circle';
+  onClick: () => void;
+}
+
+export function MediaCard({
+  title,
+  subtitle,
+  thumbnailUrl,
+  playing = false,
+  paused = false,
+  rounded = 'square',
+  onClick,
+}: MediaCardProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={clsx(
+        'group bragi-pressable w-full text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-lg',
+      )}
+    >
+      <div
+        className={clsx(
+          'relative aspect-square w-full overflow-hidden bg-bg-raised bragi-surface mb-2.5',
+          rounded === 'circle' ? 'rounded-full' : 'rounded-lg',
+        )}
+      >
+        <MediaCover
+          src={thumbnailUrl}
+          alt={title}
+          iconSize={28}
+          className="h-full w-full"
+          imgClassName="bragi-media-card-img"
+        />
+        <span className="bragi-media-card-play absolute bottom-2.5 right-2.5">
+          <PlayButton size="sm" playing={playing && !paused} decorative />
+        </span>
+      </div>
+      <div className="flex items-center gap-1.5 min-w-0">
+        {playing && <NowPlayingBars paused={paused} />}
+        <Text
+          as="div"
+          size="md"
+          weight="medium"
+          tone={playing ? 'accent' : 'primary'}
+          truncate
+          className="flex-1 min-w-0"
+        >
+          {title}
+        </Text>
+      </div>
+      {subtitle && (
+        <Text as="div" size="sm" tone="secondary" truncate className="mt-0.5">
+          {subtitle}
+        </Text>
+      )}
+    </button>
+  );
+}
+MediaCard.displayName = 'MediaCard';
+
+export function TrackListHeader({ showAlbum = true }: { showAlbum?: boolean }) {
+  return (
+    <div
+      className={clsx(
+        'grid items-center gap-3 px-3 pb-2 border-b border-hairline',
+        showAlbum
+          ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
+          : 'grid-cols-[28px_40px_minmax(0,1fr)_52px]',
+      )}
+    >
+      <Label className="text-right">#</Label>
+      <span aria-hidden="true" />
+      <Label>Title</Label>
+      {showAlbum && <Label className="hidden md:block">Album</Label>}
+      <Label className="text-right">Time</Label>
+    </div>
+  );
+}
+TrackListHeader.displayName = 'TrackListHeader';
+
+export interface TrackRowProps {
+  index?: number;
+  title: string;
+  artist: string;
+  album?: string | null;
+  durationSecs?: number;
+  thumbnailUrl?: string | null;
+  playing?: boolean;
+  paused?: boolean;
+  compact?: boolean;
+  showAlbum?: boolean;
+  onClick: () => void;
+  style?: React.CSSProperties;
+}
+
+export function TrackRow({
+  index,
+  title,
+  artist,
+  album,
+  durationSecs = 0,
+  thumbnailUrl,
+  playing = false,
+  paused = false,
+  compact = false,
+  showAlbum = true,
+  onClick,
+  style,
+}: TrackRowProps) {
+  if (compact) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        style={style}
+        className={clsx(
+          'group bragi-pressable w-full h-14 px-2.5 rounded-md flex items-center gap-3 text-left cursor-pointer',
+          'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+          playing ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+        )}
+      >
+        <div className="relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
+          <MediaCover
+            src={thumbnailUrl}
+            alt={title}
+            iconSize={16}
+            className="h-full w-full"
+            imgClassName="bragi-media-card-img"
+          />
+          {playing && (
+            <span className="absolute inset-0 bg-bg-deep/70 flex items-center justify-center">
+              <NowPlayingBars paused={paused} />
+            </span>
+          )}
+        </div>
+        <div className="min-w-0 flex-1">
+          <Text
+            as="div"
+            size="md"
+            weight="medium"
+            tone={playing ? 'accent' : 'primary'}
+            truncate
+          >
+            {title}
+          </Text>
+          <Text as="div" size="sm" tone="secondary" truncate>
+            {artist}
+          </Text>
+        </div>
+        {durationSecs > 0 && (
+          <Mono tone="muted" align="right" className="shrink-0">
+            {formatTime(durationSecs)}
+          </Mono>
+        )}
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      style={style}
+      className={clsx(
+        'group bragi-pressable w-full h-14 px-3 rounded-md grid items-center gap-3 text-left cursor-pointer',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+        showAlbum
+          ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
+          : 'grid-cols-[28px_40px_minmax(0,1fr)_52px]',
+        playing ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+      )}
+    >
+      <div className="flex items-center justify-end">
+        {playing ? (
+          <NowPlayingBars paused={paused} />
+        ) : (
+          <Mono tone="muted" align="right">
+            {typeof index === 'number' ? index + 1 : ''}
+          </Mono>
+        )}
+      </div>
+      <MediaCover
+        src={thumbnailUrl}
+        alt={title}
+        iconSize={15}
+        className="h-10 w-10 rounded-sm shrink-0"
+      />
+      <div className="min-w-0">
+        <Text
+          as="div"
+          size="md"
+          weight="medium"
+          tone={playing ? 'accent' : 'primary'}
+          truncate
+        >
+          {title}
+        </Text>
+        <Text as="div" size="sm" tone="secondary" truncate>
+          {artist}
+        </Text>
+      </div>
+      {showAlbum && (
+        <Text as="div" size="sm" tone="secondary" truncate className="hidden md:block">
+          {album || ''}
+        </Text>
+      )}
+      <Mono tone="muted" align="right">
+        {durationSecs > 0 ? formatTime(durationSecs) : ''}
+      </Mono>
+    </button>
+  );
+}
+TrackRow.displayName = 'TrackRow';
+
+export interface QueueItemProps {
+  title: string;
+  artist: string;
+  durationSecs?: number;
+  thumbnailUrl?: string | null;
+  current?: boolean;
+  paused?: boolean;
+  onClick: () => void;
+}
+
+export function QueueItem({
+  title,
+  artist,
+  durationSecs = 0,
+  thumbnailUrl,
+  current = false,
+  paused = false,
+  onClick,
+}: QueueItemProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={clsx(
+        'bragi-pressable w-full flex items-center gap-3 p-2 rounded-md text-left cursor-pointer',
+        'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+        current ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+      )}
+    >
+      <div className="relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
+        <MediaCover src={thumbnailUrl} alt={title} iconSize={15} className="h-full w-full" />
+        {current && (
+          <span className="absolute inset-0 bg-bg-deep/70 flex items-center justify-center">
+            <NowPlayingBars paused={paused} />
+          </span>
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        <Text
+          as="div"
+          size="md"
+          weight="medium"
+          tone={current ? 'accent' : 'primary'}
+          truncate
+        >
+          {title}
+        </Text>
+        <Text as="div" size="sm" tone="secondary" truncate>
+          {artist}
+        </Text>
+      </div>
+      {durationSecs > 0 && (
+        <Mono tone="muted" align="right" className="shrink-0">
+          {formatTime(durationSecs)}
+        </Mono>
+      )}
+    </button>
+  );
+}
+QueueItem.displayName = 'QueueItem';
