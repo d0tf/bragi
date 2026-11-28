@@ -107,6 +107,17 @@ pub struct SponsorSegment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastSessionSnapshot {
+    pub current_track: TrackItem,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub queue: Vec<TrackItem>,
+    pub queue_index: usize,
+    pub repeat_mode: String,
+    pub shuffle: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerStateSnapshot {
     pub current_track: Option<TrackItem>,
     pub is_playing: bool,

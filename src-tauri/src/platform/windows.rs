@@ -48,13 +48,28 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
 
     if let Err(err) = controls.attach(move |event: MediaControlEvent| match event {
         MediaControlEvent::Play => {
-            let (snap, pos) = {
+            let needs_cold_load = state.current_streams.lock().is_empty();
+            let (has_track, snap, pos) = {
                 let mut ps = state.player_state.lock();
+                if ps.current_track.is_none() {
+                    return;
+                }
                 ps.is_playing = true;
-                (ps.clone(), ps.position_secs)
+                if needs_cold_load {
+                    ps.is_buffering = true;
+                }
+                (true, ps.clone(), ps.position_secs)
             };
-            state.audio.send(AudioCommand::Play);
-            sync_smtc_and_discord(&state, true, pos);
+            if has_track && needs_cold_load {
+                let app_h = app_handle.clone();
+                let st = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::commands::resume_restored_track(app_h, st).await;
+                });
+            } else {
+                state.audio.send(AudioCommand::Play);
+                sync_smtc_and_discord(&state, true, pos);
+            }
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Pause => {
@@ -65,20 +80,39 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             };
             state.audio.send(AudioCommand::Pause);
             sync_smtc_and_discord(&state, false, pos);
+            state.persist_session();
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Toggle => {
+            let needs_cold_load = state.current_streams.lock().is_empty();
             let (next_playing, snap, pos) = {
                 let mut ps = state.player_state.lock();
+                if ps.current_track.is_none() {
+                    return;
+                }
                 ps.is_playing = !ps.is_playing;
+                if ps.is_playing && needs_cold_load {
+                    ps.is_buffering = true;
+                }
                 (ps.is_playing, ps.clone(), ps.position_secs)
             };
-            state.audio.send(if next_playing {
-                AudioCommand::Play
+            if next_playing && needs_cold_load {
+                let app_h = app_handle.clone();
+                let st = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::commands::resume_restored_track(app_h, st).await;
+                });
             } else {
-                AudioCommand::Pause
-            });
-            sync_smtc_and_discord(&state, next_playing, pos);
+                state.audio.send(if next_playing {
+                    AudioCommand::Play
+                } else {
+                    AudioCommand::Pause
+                });
+                sync_smtc_and_discord(&state, next_playing, pos);
+                if !next_playing {
+                    state.persist_session();
+                }
+            }
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Next => {
@@ -182,17 +216,35 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "tray_show" => toggle_main_window(app),
             "tray_play_pause" => {
+                let needs_cold_load = state_menu.current_streams.lock().is_empty();
                 let (next_playing, pos, snap) = {
                     let mut ps = state_menu.player_state.lock();
+                    if ps.current_track.is_none() {
+                        return;
+                    }
                     ps.is_playing = !ps.is_playing;
+                    if ps.is_playing && needs_cold_load {
+                        ps.is_buffering = true;
+                    }
                     (ps.is_playing, ps.position_secs, ps.clone())
                 };
-                state_menu.audio.send(if next_playing {
-                    AudioCommand::Play
+                if next_playing && needs_cold_load {
+                    let app_h = app.clone();
+                    let st = state_menu.clone();
+                    tauri::async_runtime::spawn(async move {
+                        crate::commands::resume_restored_track(app_h, st).await;
+                    });
                 } else {
-                    AudioCommand::Pause
-                });
-                sync_smtc_and_discord(&state_menu, next_playing, pos);
+                    state_menu.audio.send(if next_playing {
+                        AudioCommand::Play
+                    } else {
+                        AudioCommand::Pause
+                    });
+                    sync_smtc_and_discord(&state_menu, next_playing, pos);
+                    if !next_playing {
+                        state_menu.persist_session();
+                    }
+                }
                 let _ = app.emit("player:state", snap);
             }
             "tray_next" => {
@@ -202,6 +254,7 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
                 let _ = app.emit("player:media-key", "previous");
             }
             "tray_quit" => {
+                state_menu.persist_session();
                 state_menu.discord.clear();
                 app.exit(0);
             }

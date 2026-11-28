@@ -2,8 +2,8 @@ use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
 use crate::config::AppConfig;
 use crate::models::{
-    CollectionDetail, PlayerStateSnapshot, ResolvedAudioStream, ResolvedVideoStream, ShelfItem,
-    TrackItem,
+    CollectionDetail, LastSessionSnapshot, PlayerStateSnapshot, ResolvedAudioStream,
+    ResolvedVideoStream, ShelfItem, TrackItem,
 };
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -107,6 +107,7 @@ pub struct AppState {
     pub app_data_dir: PathBuf,
     pub config_path: PathBuf,
     pub recent_path: PathBuf,
+    pub session_path: PathBuf,
     pub http: Client,
     pub rustypipe: RustyPipe,
     pub auth: AuthManager,
@@ -160,6 +161,27 @@ impl AppState {
         let cfg = self.config.lock().clone();
         if let Err(e) = cfg.save_to_file(&self.config_path) {
             tracing::warn!("Failed to persist config: {e}");
+        }
+    }
+
+    pub fn persist_session(&self) {
+        let resume_enabled = self.config.lock().general.resume_last_session;
+        if !resume_enabled {
+            let _ = std::fs::remove_file(&self.session_path);
+            return;
+        }
+        let session_opt = {
+            let ps = self.player_state.lock();
+            build_last_session_snapshot(&ps)
+        };
+        let Some(session) = session_opt else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&session) {
+            if let Some(parent) = self.session_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&self.session_path, json);
         }
     }
 
@@ -261,9 +283,100 @@ impl AppState {
 
 pub type SharedAppState = Arc<AppState>;
 
+const MAX_SESSION_QUEUE_ITEMS: usize = 50;
+
+pub fn build_last_session_snapshot(ps: &PlayerStateSnapshot) -> Option<LastSessionSnapshot> {
+    let current = ps.current_track.clone()?;
+    let dur = ps.duration_secs.max(current.duration_secs as f64);
+    let pos = if !ps.position_secs.is_finite() || ps.position_secs < 0.0 {
+        0.0
+    } else if dur > 3.0 && ps.position_secs >= dur - 2.5 {
+        0.0
+    } else {
+        ps.position_secs
+    };
+
+    let (queue, queue_index) = if ps.queue.is_empty() {
+        (vec![current.clone()], 0)
+    } else if ps.queue.len() <= MAX_SESSION_QUEUE_ITEMS {
+        let idx = ps.queue_index.min(ps.queue.len().saturating_sub(1));
+        (ps.queue.clone(), idx)
+    } else {
+        let idx = ps.queue_index.min(ps.queue.len().saturating_sub(1));
+        let half = MAX_SESSION_QUEUE_ITEMS / 2;
+        let start = idx
+            .saturating_sub(half)
+            .min(ps.queue.len().saturating_sub(MAX_SESSION_QUEUE_ITEMS));
+        let end = (start + MAX_SESSION_QUEUE_ITEMS).min(ps.queue.len());
+        (ps.queue[start..end].to_vec(), idx - start)
+    };
+
+    Some(LastSessionSnapshot {
+        current_track: current,
+        position_secs: pos,
+        duration_secs: dur,
+        queue,
+        queue_index,
+        repeat_mode: ps.repeat_mode.clone(),
+        shuffle: ps.shuffle,
+    })
+}
+
+pub fn load_last_session(path: &Path) -> Option<LastSessionSnapshot> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<LastSessionSnapshot>(&raw).ok()
+}
+
+pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnapshot) {
+    let dur = session
+        .duration_secs
+        .max(session.current_track.duration_secs as f64);
+    let pos = if !session.position_secs.is_finite() || session.position_secs < 0.0 {
+        0.0
+    } else if dur > 3.0 && session.position_secs >= dur - 2.5 {
+        0.0
+    } else {
+        session.position_secs
+    };
+
+    let queue = if session.queue.is_empty() {
+        vec![session.current_track.clone()]
+    } else {
+        session.queue
+    };
+    let queue_index = session.queue_index.min(queue.len().saturating_sub(1));
+
+    ps.current_track = Some(session.current_track);
+    ps.is_playing = false;
+    ps.is_buffering = false;
+    ps.position_secs = pos;
+    ps.duration_secs = dur;
+    ps.queue = queue;
+    ps.queue_index = queue_index;
+    ps.repeat_mode = match session.repeat_mode.as_str() {
+        "all" | "one" => session.repeat_mode,
+        _ => "off".into(),
+    };
+    ps.shuffle = session.shuffle;
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PlaybackGeneration;
+    use super::{apply_last_session, build_last_session_snapshot, PlaybackGeneration};
+    use crate::models::{PlayerStateSnapshot, TrackItem};
+
+    fn make_track(i: usize) -> TrackItem {
+        TrackItem {
+            video_id: format!("vid_{i:04}"),
+            title: format!("Song {i}"),
+            artist: "Artist".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: 200,
+            thumbnail_url: String::new(),
+        }
+    }
 
     #[test]
     fn playback_generation_is_monotonic_and_invalidates_previous() {
@@ -282,5 +395,40 @@ mod tests {
         assert_eq!(second, 2);
         assert!(tracker.is_current(second));
         assert!(!tracker.is_current(first));
+    }
+
+    #[test]
+    fn last_session_snapshot_windows_large_queue_and_restores_paused() {
+        let queue: Vec<TrackItem> = (0..80).map(make_track).collect();
+        let mut ps = PlayerStateSnapshot::default();
+        ps.current_track = Some(queue[60].clone());
+        ps.is_playing = true;
+        ps.position_secs = 84.5;
+        ps.duration_secs = 200.0;
+        ps.queue = queue;
+        ps.queue_index = 60;
+        ps.repeat_mode = "all".into();
+        ps.shuffle = true;
+
+        let snap = build_last_session_snapshot(&ps).expect("session snapshot");
+        assert_eq!(snap.queue.len(), 50);
+        assert_eq!(snap.queue[snap.queue_index].video_id, "vid_0060");
+        assert!((snap.position_secs - 84.5).abs() < 0.01);
+
+        let mut restored = PlayerStateSnapshot::default();
+        apply_last_session(&mut restored, snap);
+        assert!(!restored.is_playing);
+        assert_eq!(
+            restored.current_track.as_ref().map(|t| t.video_id.as_str()),
+            Some("vid_0060")
+        );
+        assert!((restored.position_secs - 84.5).abs() < 0.01);
+        assert_eq!(restored.repeat_mode, "all");
+        assert!(restored.shuffle);
+
+        // Near-EOF positions rewind to 0 so pressing Play starts cleanly from the beginning
+        ps.position_secs = 199.0;
+        let eof_snap = build_last_session_snapshot(&ps).expect("eof snap");
+        assert_eq!(eof_snap.position_secs, 0.0);
     }
 }

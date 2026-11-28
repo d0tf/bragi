@@ -1,6 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Search } from 'lucide-react';
+import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { TitleBar } from '@/components/layout/TitleBar';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { PlayerBar } from '@/components/player/PlayerBar';
@@ -35,6 +36,36 @@ export default function App() {
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const stepUiZoom = useAppStore((s) => s.stepUiZoom);
   const resetUiZoom = useAppStore((s) => s.resetUiZoom);
+
+  const pageOutletRef = useRef<HTMLDivElement>(null);
+  const firstViewRenderRef = useRef(true);
+  const viewKey =
+    activeCollection || collectionLoading
+      ? `collection:${activeCollection?.id ?? 'loading'}`
+      : `tab:${activeTab}`;
+
+  useGSAP(
+    () => {
+      if (firstViewRenderRef.current) {
+        firstViewRenderRef.current = false;
+        return;
+      }
+      if (!pageOutletRef.current || prefersReducedMotion()) return;
+      gsap.fromTo(
+        pageOutletRef.current,
+        { opacity: 0, y: 8 },
+        {
+          opacity: 1,
+          y: 0,
+          duration: 0.22,
+          ease: 'power2.out',
+          overwrite: 'auto',
+          clearProps: 'transform,opacity',
+        },
+      );
+    },
+    { dependencies: [viewKey], scope: pageOutletRef },
+  );
 
   useEffect(() => {
     void init();
@@ -157,17 +188,19 @@ export default function App() {
             </div>
           )}
 
-          {activeCollection || collectionLoading ? (
-            <CollectionPage />
-          ) : (
-            <>
-              {activeTab === 'home' && <HomePage />}
-              {activeTab === 'search' && <SearchPage />}
-              {activeTab === 'library' && <LibraryPage />}
-              {activeTab === 'equalizer' && <EqualizerPage />}
-              {activeTab === 'settings' && <SettingsPage />}
-            </>
-          )}
+          <div ref={pageOutletRef} className="min-h-full">
+            {activeCollection || collectionLoading ? (
+              <CollectionPage />
+            ) : (
+              <>
+                {activeTab === 'home' && <HomePage />}
+                {activeTab === 'search' && <SearchPage />}
+                {activeTab === 'library' && <LibraryPage />}
+                {activeTab === 'equalizer' && <EqualizerPage />}
+                {activeTab === 'settings' && <SettingsPage />}
+              </>
+            )}
+          </div>
         </main>
 
         <QueueDrawer />

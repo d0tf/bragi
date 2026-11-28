@@ -124,12 +124,27 @@
 
   --bragi-backdrop-video-opacity: 0.28;
   --bragi-backdrop-art-opacity: 0.16;
+  --bragi-backdrop-lyrics-video-opacity: 0.19;
+  --bragi-backdrop-lyrics-art-opacity: 0.11;
   --bragi-stage-veil: radial-gradient(
     ellipse 76% 72% at 50% 44%,
     rgba(10, 10, 12, 0.34) 0%,
     rgba(10, 10, 12, 0.78) 64%,
     rgba(10, 10, 12, 0.96) 100%
   );
+  --bragi-stage-lyrics-veil: linear-gradient(
+      90deg,
+      rgba(10, 10, 12, 0.92) 0%,
+      rgba(10, 10, 12, 0.56) 20%,
+      rgba(10, 10, 12, 0.58) 84%,
+      rgba(10, 10, 12, 0.88) 100%
+    ),
+    radial-gradient(
+      ellipse 84% 72% at 52% 48%,
+      rgba(10, 10, 12, 0.24) 0%,
+      rgba(10, 10, 12, 0.72) 70%,
+      rgba(10, 10, 12, 0.94) 100%
+    );
 }
 
 /* Pure Light (DESIGN.md §1) */
@@ -171,12 +186,27 @@
 
   --bragi-backdrop-video-opacity: 0.17;
   --bragi-backdrop-art-opacity: 0.12;
+  --bragi-backdrop-lyrics-video-opacity: 0.11;
+  --bragi-backdrop-lyrics-art-opacity: 0.08;
   --bragi-stage-veil: radial-gradient(
     ellipse 76% 72% at 50% 44%,
     rgba(255, 255, 255, 0.42) 0%,
     rgba(255, 255, 255, 0.82) 64%,
     rgba(255, 255, 255, 0.97) 100%
   );
+  --bragi-stage-lyrics-veil: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.94) 0%,
+      rgba(255, 255, 255, 0.66) 20%,
+      rgba(255, 255, 255, 0.68) 84%,
+      rgba(255, 255, 255, 0.92) 100%
+    ),
+    radial-gradient(
+      ellipse 84% 72% at 52% 48%,
+      rgba(255, 255, 255, 0.28) 0%,
+      rgba(255, 255, 255, 0.76) 70%,
+      rgba(255, 255, 255, 0.96) 100%
+    );
 }
 
 * {
@@ -252,17 +282,29 @@ input[type="range"].bragi-range:focus-visible {
   box-shadow: var(--bragi-focus-halo);
 }
 
-/* Apple Music-style translucent Cover Stage backdrop (strictly theme-matched) */
+/* Apple Music-style translucent Cover & Lyrics Stage backdrop (strictly theme-matched) */
 .bragi-stage-video {
   opacity: var(--bragi-backdrop-video-opacity);
+}
+
+.bragi-stage-video-lyrics {
+  opacity: var(--bragi-backdrop-lyrics-video-opacity);
 }
 
 .bragi-stage-art-glow {
   opacity: var(--bragi-backdrop-art-opacity);
 }
 
+.bragi-stage-art-glow-lyrics {
+  opacity: var(--bragi-backdrop-lyrics-art-opacity);
+}
+
 .bragi-stage-veil {
   background: var(--bragi-stage-veil);
+}
+
+.bragi-stage-lyrics-veil {
+  background: var(--bragi-stage-lyrics-veil);
 }
 
 /* Origin-aware @starting-style transitions (DESIGN.md §6) */

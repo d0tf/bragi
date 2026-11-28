@@ -15,7 +15,9 @@ use crate::models::{PlayerStateSnapshot, TrackItem};
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::LyricsService;
-use crate::state::{AppState, FetchCache, PlaybackGeneration, SharedAppState};
+use crate::state::{
+    apply_last_session, load_last_session, AppState, FetchCache, PlaybackGeneration, SharedAppState,
+};
 use parking_lot::Mutex;
 use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
@@ -183,6 +185,7 @@ pub fn run() {
 
             let config_path = app_data_dir.join("bragi-settings.json");
             let recent_path = app_data_dir.join("recent-tracks.json");
+            let session_path = app_data_dir.join("last-session.json");
             let rp_cache_path = app_data_dir.join("rustypipe-cache.json");
             let webview_profile_dir = app_data_dir.join("ytm-auth-webview");
 
@@ -287,12 +290,22 @@ pub fn run() {
 
             let mut initial_player = PlayerStateSnapshot::default();
             initial_player.volume_percent = initial_config.precise_volume.saved_volume;
+            if initial_config.general.resume_last_session {
+                if let Some(last_session) = load_last_session(&session_path) {
+                    apply_last_session(&mut initial_player, last_session);
+                }
+            }
+            let restored_track_meta = initial_player
+                .current_track
+                .clone()
+                .map(|t| (t, initial_player.position_secs));
 
             let state: SharedAppState = Arc::new(AppState {
                 config: Mutex::new(initial_config.clone()),
                 app_data_dir,
                 config_path,
                 recent_path,
+                session_path,
                 http,
                 rustypipe,
                 auth: AuthManager::new(rp_cache_path, webview_profile_dir),
@@ -314,6 +327,10 @@ pub fn run() {
             // Initialize Windows SMTC & System Tray
             if let Some(smtc) = platform::windows::init_windows_smtc(app.handle(), state.clone()) {
                 *state.smtc.lock() = Some(smtc);
+                if let Some((track, pos)) = restored_track_meta {
+                    state.update_smtc_metadata(&track);
+                    state.update_smtc_playback(false, pos);
+                }
             }
             let _ = platform::windows::init_system_tray(app.handle(), state.clone());
 
@@ -326,6 +343,7 @@ pub fn run() {
                 let win_clone = win.clone();
                 win.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
+                        state_win.persist_session();
                         let close_to_tray = state_win.config.lock().general.close_to_tray;
                         if close_to_tray {
                             api.prevent_close();

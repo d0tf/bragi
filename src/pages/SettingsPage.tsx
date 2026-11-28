@@ -222,6 +222,23 @@ export function SettingsPage() {
             <Heading level={3}>Playback</Heading>
             <Card padding="none">
               <SettingRow
+                title="Resume last session"
+                description="Restore your last track, timestamp, and queue ready to play when Bragi opens."
+                control={
+                  <Toggle
+                    label="Resume last session"
+                    checked={config.general.resume_last_session}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.general.resume_last_session = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
                 title="Auto-discover similar songs"
                 description="When the queue ends, keep playing similar songs."
                 control={
