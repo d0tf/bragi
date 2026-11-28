@@ -1,0 +1,53 @@
+/// Convert UI volume percentage (0.0..=100.0) into linear DSP gain (0.0..=1.0).
+/// When `exponential_curve` is enabled, applies a perceptual quadratic/log-like curve
+/// so low volumes (1%–20%) have fine, comfortable control at night.
+pub fn volume_percent_to_gain(percent: f32, exponential_curve: bool) -> f32 {
+    let clamped = (percent / 100.0).clamp(0.0, 1.0);
+    if clamped <= 0.0001 {
+        return 0.0;
+    }
+    if exponential_curve {
+        // Perceptual loudness curve: smooth power law (x^2.1) gives ~-38dB at 15% and 0dB at 100%
+        clamped.powf(2.1)
+    } else {
+        clamped
+    }
+}
+
+/// Adjust volume by `delta_steps * step_percent`, clamped to 0..=100 and rounded to 1 decimal place.
+pub fn step_volume(current_percent: f32, step_percent: f32, increase: bool) -> f32 {
+    let step = step_percent.clamp(0.5, 25.0);
+    let next = if increase {
+        current_percent + step
+    } else {
+        current_percent - step
+    };
+    (next.clamp(0.0, 100.0) * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perceptual_curve_bounds_and_monotonicity() {
+        assert_eq!(volume_percent_to_gain(0.0, true), 0.0);
+        assert!((volume_percent_to_gain(100.0, true) - 1.0).abs() < 1e-6);
+
+        let mut prev = 0.0;
+        for p in 1..=100 {
+            let g = volume_percent_to_gain(p as f32, true);
+            assert!(g > prev, "gain must strictly increase at {p}%");
+            prev = g;
+        }
+        // Low volume should be quieter than linear
+        assert!(volume_percent_to_gain(20.0, true) < volume_percent_to_gain(20.0, false));
+    }
+
+    #[test]
+    fn step_volume_clamps_properly() {
+        assert_eq!(step_volume(99.0, 2.5, true), 100.0);
+        assert_eq!(step_volume(1.0, 2.5, false), 0.0);
+        assert_eq!(step_volume(50.0, 1.0, true), 51.0);
+    }
+}

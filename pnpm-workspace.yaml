@@ -1,0 +1,5 @@
+minimumReleaseAgeExclude:
+  - retouche-dev@0.1.2
+
+allowBuilds:
+  esbuild: true

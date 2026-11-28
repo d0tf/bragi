@@ -1,0 +1,269 @@
+use crate::config::{DiscordConfig, DiscordStatusDisplay};
+use crate::models::TrackItem;
+use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc;
+
+const PROGRESS_THROTTLE: Duration = Duration::from_secs(15);
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+const HANGUL_FILLER: &str = "\u{3164}";
+
+#[derive(Debug, Clone)]
+pub enum DiscordCommand {
+    UpdateConfig(DiscordConfig),
+    UpdateTrack {
+        track: TrackItem,
+        is_playing: bool,
+        position_secs: f64,
+        duration_secs: f64,
+    },
+    Clear,
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct DiscordHandle {
+    tx: mpsc::UnboundedSender<DiscordCommand>,
+}
+
+impl DiscordHandle {
+    pub fn spawn(initial_cfg: DiscordConfig) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_discord_worker(initial_cfg, rx));
+        Self { tx }
+    }
+
+    pub fn update_config(&self, cfg: DiscordConfig) {
+        let _ = self.tx.send(DiscordCommand::UpdateConfig(cfg));
+    }
+
+    pub fn update_track(
+        &self,
+        track: TrackItem,
+        is_playing: bool,
+        position_secs: f64,
+        duration_secs: f64,
+    ) {
+        let _ = self.tx.send(DiscordCommand::UpdateTrack {
+            track,
+            is_playing,
+            position_secs,
+            duration_secs,
+        });
+    }
+
+    pub fn clear(&self) {
+        let _ = self.tx.send(DiscordCommand::Clear);
+    }
+}
+
+async fn run_discord_worker(
+    mut cfg: DiscordConfig,
+    mut rx: mpsc::UnboundedReceiver<DiscordCommand>,
+) {
+    let mut client: Option<DiscordIpcClient> = None;
+    let mut connected = false;
+    let mut active_client_id = String::new();
+    let mut last_track: Option<(TrackItem, bool, f64, f64)> = None;
+    let mut last_sent = Instant::now() - PROGRESS_THROTTLE;
+    let mut paused_since: Option<Instant> = None;
+    let mut tick = tokio::time::interval(RECONNECT_BACKOFF);
+
+    loop {
+        tokio::select! {
+            Some(cmd) = rx.recv() => {
+                match cmd {
+                    DiscordCommand::Shutdown => {
+                        disconnect(&mut client, &mut connected);
+                        break;
+                    }
+                    DiscordCommand::UpdateConfig(new_cfg) => {
+                        let id_changed = new_cfg.client_id != active_client_id;
+                        cfg = new_cfg;
+                        if !cfg.enabled {
+                            disconnect(&mut client, &mut connected);
+                        } else if id_changed || !connected {
+                            disconnect(&mut client, &mut connected);
+                            try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                        }
+                        if connected {
+                            if let Some((ref track, playing, pos, dur)) = last_track {
+                                if !send_presence(&mut client, &cfg, track, playing, pos, dur) {
+                                    disconnect(&mut client, &mut connected);
+                                }
+                                last_sent = Instant::now();
+                            }
+                        }
+                    }
+                    DiscordCommand::Clear => {
+                        last_track = None;
+                        paused_since = None;
+                        if connected {
+                            if let Some(c) = client.as_mut() {
+                                let _ = c.clear_activity();
+                            }
+                        }
+                    }
+                    DiscordCommand::UpdateTrack { track, is_playing, position_secs, duration_secs } => {
+                        let changed = match &last_track {
+                            None => true,
+                            Some((prev, prev_playing, prev_pos, _)) => {
+                                prev.video_id != track.video_id
+                                    || *prev_playing != is_playing
+                                    || (position_secs - *prev_pos).abs() > 3.5
+                            }
+                        };
+
+                        if !is_playing {
+                            if paused_since.is_none() {
+                                paused_since = Some(Instant::now());
+                            }
+                        } else {
+                            paused_since = None;
+                        }
+
+                        last_track = Some((track.clone(), is_playing, position_secs, duration_secs));
+
+                        if !cfg.enabled {
+                            continue;
+                        }
+                        if !connected {
+                            try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                        }
+                        if connected && (changed || last_sent.elapsed() >= PROGRESS_THROTTLE) {
+                            if !send_presence(&mut client, &cfg, &track, is_playing, position_secs, duration_secs) {
+                                disconnect(&mut client, &mut connected);
+                            } else {
+                                last_sent = Instant::now();
+                            }
+                        }
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if !cfg.enabled {
+                    continue;
+                }
+                if !connected && cfg.auto_reconnect {
+                    try_connect(&cfg, &mut client, &mut connected, &mut active_client_id);
+                    if connected {
+                        if let Some((ref track, playing, pos, dur)) = last_track {
+                            let _ = send_presence(&mut client, &cfg, track, playing, pos, dur);
+                            last_sent = Instant::now();
+                        }
+                    }
+                }
+                // Auto-clear presence after pause inactivity timeout
+                if connected && cfg.clear_on_pause_timeout_secs > 0 {
+                    if let Some(since) = paused_since {
+                        if since.elapsed() >= Duration::from_secs(cfg.clear_on_pause_timeout_secs) {
+                            if let Some(c) = client.as_mut() {
+                                let _ = c.clear_activity();
+                            }
+                            paused_since = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn try_connect(
+    cfg: &DiscordConfig,
+    client: &mut Option<DiscordIpcClient>,
+    connected: &mut bool,
+    active_id: &mut String,
+) {
+    let cid = cfg.client_id.trim();
+    if cid.is_empty() {
+        return;
+    }
+    let mut ipc = DiscordIpcClient::new(cid);
+    if ipc.connect().is_ok() {
+        *client = Some(ipc);
+        *connected = true;
+        *active_id = cid.to_string();
+    }
+}
+
+fn disconnect(client: &mut Option<DiscordIpcClient>, connected: &mut bool) {
+    if let Some(mut c) = client.take() {
+        let _ = c.clear_activity();
+        let _ = c.close();
+    }
+    *connected = false;
+}
+
+fn pad_discord_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 2 {
+        format!("{trimmed}{HANGUL_FILLER}")
+    } else if trimmed.len() > 128 {
+        trimmed.chars().take(125).collect::<String>() + "..."
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn send_presence(
+    client: &mut Option<DiscordIpcClient>,
+    cfg: &DiscordConfig,
+    track: &TrackItem,
+    is_playing: bool,
+    position_secs: f64,
+    duration_secs: f64,
+) -> bool {
+    let Some(ipc) = client.as_mut() else {
+        return false;
+    };
+
+    let details = pad_discord_text(&track.title);
+    let state = pad_discord_text(&track.artist);
+    let watch_url = format!("https://music.youtube.com/watch?v={}", track.video_id);
+    let large_text = if !is_playing {
+        "Paused".to_string()
+    } else {
+        track
+            .album
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(pad_discord_text)
+            .unwrap_or_else(|| "Bragi".to_string())
+    };
+
+    let mut assets = activity::Assets::new().large_text(&large_text);
+    if !track.thumbnail_url.is_empty() {
+        assets = assets.large_image(&track.thumbnail_url);
+    }
+
+    let status_type = match cfg.status_display_type {
+        DiscordStatusDisplay::App => activity::StatusDisplayType::Name,
+        DiscordStatusDisplay::Artist => activity::StatusDisplayType::State,
+        DiscordStatusDisplay::Title => activity::StatusDisplayType::Details,
+    };
+
+    let mut payload = activity::Activity::new()
+        .activity_type(activity::ActivityType::Listening)
+        .status_display_type(status_type)
+        .details(&details)
+        .details_url(&watch_url)
+        .state(&state)
+        .assets(assets);
+
+    if is_playing && !cfg.hide_duration_left && duration_secs > 1.0 {
+        if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            let now_secs = now.as_secs_f64();
+            let start = (now_secs - position_secs).max(0.0) as i64;
+            let end = (start as f64 + duration_secs) as i64;
+            payload = payload.timestamps(activity::Timestamps::new().start(start).end(end));
+        }
+    }
+
+    let buttons = vec![activity::Button::new("Listen on YouTube Music", &watch_url)];
+    if cfg.show_listen_button {
+        payload = payload.buttons(buttons);
+    }
+
+    ipc.set_activity(payload).is_ok()
+}
