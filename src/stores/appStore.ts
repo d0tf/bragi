@@ -20,9 +20,16 @@ import type {
 export type NavTab = 'home' | 'search' | 'library' | 'equalizer' | 'settings';
 export type StageMode = 'cover' | 'lyrics';
 
+export interface NavEntry {
+  activeTab: NavTab;
+  activeCollection: CollectionDetail | null;
+}
+
 interface AppStore {
   initialized: boolean;
   activeTab: NavTab;
+  navHistory: NavEntry[];
+  navIndex: number;
   lyricsOpen: boolean;
   stageMode: StageMode;
   queueOpen: boolean;
@@ -57,6 +64,8 @@ interface AppStore {
 
   init: () => Promise<void>;
   setActiveTab: (tab: NavTab) => void;
+  navigateBack: () => void;
+  navigateForward: () => void;
   setLyricsOpen: (open: boolean) => void;
   openStage: (mode: StageMode) => void;
   setQueueOpen: (open: boolean) => void;
@@ -177,9 +186,34 @@ let hudTimer: ReturnType<typeof setTimeout> | null = null;
 let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
 
+const MAX_NAV_HISTORY = 50;
+
+function pushNavEntry(
+  history: NavEntry[],
+  index: number,
+  entry: NavEntry,
+): { navHistory: NavEntry[]; navIndex: number } {
+  const current = history[index];
+  if (
+    current &&
+    current.activeTab === entry.activeTab &&
+    current.activeCollection?.id === entry.activeCollection?.id
+  ) {
+    return { navHistory: history, navIndex: index };
+  }
+  const truncated = history.slice(0, index + 1);
+  truncated.push(entry);
+  if (truncated.length > MAX_NAV_HISTORY) {
+    truncated.shift();
+  }
+  return { navHistory: truncated, navIndex: truncated.length - 1 };
+}
+
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
   activeTab: 'home',
+  navHistory: [{ activeTab: 'home', activeCollection: null }],
+  navIndex: 0,
   lyricsOpen: false,
   stageMode: 'lyrics',
   queueOpen: false,
@@ -308,7 +342,53 @@ export const useAppStore = create<AppStore>((set, get) => ({
     void get().loadLibrary();
   },
 
-  setActiveTab: (tab) => set({ activeTab: tab, activeCollection: null }),
+  setActiveTab: (tab) => {
+    const { navHistory, navIndex } = get();
+    const next = pushNavEntry(navHistory, navIndex, { activeTab: tab, activeCollection: null });
+    set({ activeTab: tab, activeCollection: null, ...next });
+  },
+  navigateBack: () => {
+    const { authModalOpen, lyricsOpen, navHistory, navIndex, activeCollection, activeTab } = get();
+    if (authModalOpen) {
+      set({ authModalOpen: false });
+      return;
+    }
+    if (lyricsOpen) {
+      set({ lyricsOpen: false });
+      return;
+    }
+    if (navIndex > 0) {
+      const targetIndex = navIndex - 1;
+      const target = navHistory[targetIndex];
+      set({
+        activeTab: target.activeTab,
+        activeCollection: target.activeCollection,
+        navIndex: targetIndex,
+      });
+      return;
+    }
+    if (activeCollection) {
+      set({ activeCollection: null });
+      return;
+    }
+    if (activeTab !== 'home') {
+      set({ activeTab: 'home', activeCollection: null });
+    }
+  },
+  navigateForward: () => {
+    const { navHistory, navIndex } = get();
+    if (navIndex < navHistory.length - 1) {
+      const targetIndex = navIndex + 1;
+      const target = navHistory[targetIndex];
+      set({
+        authModalOpen: false,
+        lyricsOpen: false,
+        activeTab: target.activeTab,
+        activeCollection: target.activeCollection,
+        navIndex: targetIndex,
+      });
+    }
+  },
   setLyricsOpen: (open) => {
     set({ lyricsOpen: open, ...(open ? { stageMode: 'lyrics' as StageMode } : {}) });
     if (open && !get().lyrics && get().player.current_track) {
@@ -406,12 +486,24 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ collectionLoading: true });
     try {
       const detail = await bragiApi.getCollectionDetail(id, kind);
-      set({ activeCollection: detail });
+      const { activeTab, navHistory, navIndex } = get();
+      const next = pushNavEntry(navHistory, navIndex, {
+        activeTab,
+        activeCollection: detail,
+      });
+      set({ activeCollection: detail, ...next });
     } finally {
       set({ collectionLoading: false });
     }
   },
-  closeCollection: () => set({ activeCollection: null }),
+  closeCollection: () => {
+    const { activeTab, navHistory, navIndex } = get();
+    const next = pushNavEntry(navHistory, navIndex, {
+      activeTab,
+      activeCollection: null,
+    });
+    set({ activeCollection: null, ...next });
+  },
 
   playTrack: async (track, queue, queueIndex) => {
     set({ lyrics: null });

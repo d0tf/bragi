@@ -198,6 +198,8 @@ describe('useAppStore', () => {
     useAppStore.setState({
       initialized: false,
       activeTab: 'home',
+      navHistory: [{ activeTab: 'home', activeCollection: null }],
+      navIndex: 0,
       lyricsOpen: false,
       stageMode: 'lyrics',
       queueOpen: false,
@@ -595,5 +597,25 @@ describe('useAppStore', () => {
     expect(useAppStore.getState().stageMode).toBe('cover');
     useAppStore.getState().openStage('lyrics');
     expect(useAppStore.getState().stageMode).toBe('lyrics');
+
+    // Navigation history: overlays close first on navigateBack, then tabs traverse back/forward
+    useAppStore.getState().navigateBack();
+    expect(useAppStore.getState().lyricsOpen).toBe(false);
+
+    useAppStore.getState().setActiveTab('search');
+    useAppStore.getState().setActiveTab('library');
+    expect(useAppStore.getState().activeTab).toBe('library');
+
+    useAppStore.getState().navigateBack();
+    expect(useAppStore.getState().activeTab).toBe('search');
+
+    useAppStore.getState().navigateBack();
+    expect(useAppStore.getState().activeTab).toBe('home');
+
+    useAppStore.getState().navigateForward();
+    expect(useAppStore.getState().activeTab).toBe('search');
+
+    useAppStore.getState().navigateForward();
+    expect(useAppStore.getState().activeTab).toBe('library');
   });
 });

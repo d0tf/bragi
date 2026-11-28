@@ -26,6 +26,8 @@ export default function App() {
   const uiZoom = useAppStore((s) => s.uiZoom);
   const zoomHudValue = useAppStore((s) => s.zoomHudValue);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const navigateBack = useAppStore((s) => s.navigateBack);
+  const navigateForward = useAppStore((s) => s.navigateForward);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const stepUiZoom = useAppStore((s) => s.stepUiZoom);
@@ -44,9 +46,24 @@ export default function App() {
     }
   }, [uiZoom]);
 
-  // Global desktop shortcuts: Ctrl+, (Settings), Ctrl+B (Toggle Sidebar), Ctrl+/Ctrl+Shift++ / Ctrl- / Ctrl+0 (Zoom)
+  // Global desktop shortcuts: Ctrl+, (Settings), Ctrl+B (Sidebar), Ctrl++/-/0 (Zoom), Alt+Left/Right & Mouse4/Mouse5 (Back/Forward)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'BrowserBack' || (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft')) {
+        e.preventDefault();
+        navigateBack();
+        return;
+      }
+
+      if (
+        e.key === 'BrowserForward' ||
+        (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight')
+      ) {
+        e.preventDefault();
+        navigateForward();
+        return;
+      }
+
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
 
       if (e.key === ',' || e.code === 'Comma') {
@@ -80,9 +97,39 @@ export default function App() {
       }
     };
 
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        navigateBack();
+      } else if (e.button === 4) {
+        e.preventDefault();
+        navigateForward();
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [setActiveTab, setLyricsOpen, toggleSidebar, stepUiZoom, resetUiZoom]);
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [
+    setActiveTab,
+    navigateBack,
+    navigateForward,
+    setLyricsOpen,
+    toggleSidebar,
+    stepUiZoom,
+    resetUiZoom,
+  ]);
 
   useEffect(() => {
     if (!homeSyncError) return;

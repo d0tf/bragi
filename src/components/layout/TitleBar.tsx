@@ -5,7 +5,6 @@ import {
   Square,
   Copy,
   X,
-  ShieldCheck,
   LogIn,
   User,
   PanelLeftClose,
@@ -13,7 +12,6 @@ import {
   Clock,
 } from 'lucide-react';
 import {
-  Badge,
   BragiMark,
   Button,
   IconButton,
@@ -26,7 +24,6 @@ import { useAppStore } from '@/stores/appStore';
 
 export function TitleBar() {
   const auth = useAppStore((s) => s.auth);
-  const config = useAppStore((s) => s.config);
   const activeTab = useAppStore((s) => s.activeTab);
   const lyricsOpen = useAppStore((s) => s.lyricsOpen);
   const searchQuery = useAppStore((s) => s.searchQuery);
@@ -136,14 +133,12 @@ export function TitleBar() {
   };
   const handleClose = () => void getCurrentWindow().close();
 
-  const dntEnabled = config?.do_not_track.enabled ?? true;
-
   return (
     <header
       data-tauri-drag-region
       className="h-12 shrink-0 bg-bg-deep px-3 grid grid-cols-[1fr_minmax(220px,440px)_1fr] items-center gap-3 select-none relative z-40"
     >
-      {/* Left: Sidebar toggle (hidden during Lyrics stage) + Berkanan mark + Wordmark + Private badge */}
+      {/* Left: Sidebar toggle (hidden during Lyrics stage) + Berkanan mark + Wordmark */}
       <div data-tauri-drag-region className="flex items-center gap-2.5 min-w-0">
         {!lyricsOpen && (
           <IconButton
@@ -171,12 +166,6 @@ export function TitleBar() {
           <BragiMark size={18} />
           <Wordmark>Bragi</Wordmark>
         </button>
-        {dntEnabled && (
-          <Badge variant="moss">
-            <ShieldCheck size={12} strokeWidth={1.75} />
-            Private
-          </Badge>
-        )}
       </div>
 
       {/* Center: Live SearchField + Custom Recent Searches Popover */}

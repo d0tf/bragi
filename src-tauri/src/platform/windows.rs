@@ -1,10 +1,23 @@
 use crate::audio::engine::AudioCommand;
 use crate::state::SharedAppState;
-use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig};
+use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 use std::ffi::c_void;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
+
+fn sync_smtc_and_discord(state: &SharedAppState, is_playing: bool, position_secs: f64) {
+    state.update_smtc_playback(is_playing, position_secs);
+    let (track_opt, dur) = {
+        let ps = state.player_state.lock();
+        (ps.current_track.clone(), ps.duration_secs)
+    };
+    if let Some(track) = track_opt {
+        state
+            .discord
+            .update_track(track, is_playing, position_secs, dur);
+    }
+}
 
 /// Attach Windows System Media Transport Controls (SMTC) so hardware media keys
 /// and the Windows 10/11 volume flyout display track art and control Bragi.
@@ -24,32 +37,49 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
         hwnd,
     };
 
-    let mut controls = MediaControls::new(config).ok()?;
+    let mut controls = match MediaControls::new(config) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!("Failed to initialize Windows SMTC: {err}");
+            return None;
+        }
+    };
     let app_handle = app.clone();
 
-    let _ = controls.attach(move |event: MediaControlEvent| match event {
+    if let Err(err) = controls.attach(move |event: MediaControlEvent| match event {
         MediaControlEvent::Play => {
+            let (snap, pos) = {
+                let mut ps = state.player_state.lock();
+                ps.is_playing = true;
+                (ps.clone(), ps.position_secs)
+            };
             state.audio.send(AudioCommand::Play);
-            state.player_state.lock().is_playing = true;
-            let _ = app_handle.emit("player:state", state.player_state.lock().clone());
+            sync_smtc_and_discord(&state, true, pos);
+            let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Pause => {
+            let (snap, pos) = {
+                let mut ps = state.player_state.lock();
+                ps.is_playing = false;
+                (ps.clone(), ps.position_secs)
+            };
             state.audio.send(AudioCommand::Pause);
-            state.player_state.lock().is_playing = false;
-            let _ = app_handle.emit("player:state", state.player_state.lock().clone());
+            sync_smtc_and_discord(&state, false, pos);
+            let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Toggle => {
-            let next_playing = {
+            let (next_playing, snap, pos) = {
                 let mut ps = state.player_state.lock();
                 ps.is_playing = !ps.is_playing;
-                ps.is_playing
+                (ps.is_playing, ps.clone(), ps.position_secs)
             };
             state.audio.send(if next_playing {
                 AudioCommand::Play
             } else {
                 AudioCommand::Pause
             });
-            let _ = app_handle.emit("player:state", state.player_state.lock().clone());
+            sync_smtc_and_discord(&state, next_playing, pos);
+            let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Next => {
             let _ = app_handle.emit("player:media-key", "next");
@@ -58,17 +88,64 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             let _ = app_handle.emit("player:media-key", "previous");
         }
         MediaControlEvent::Stop => {
+            let snap = {
+                let mut ps = state.player_state.lock();
+                ps.is_playing = false;
+                ps.clone()
+            };
             state.audio.send(AudioCommand::Stop);
-            state.player_state.lock().is_playing = false;
-            let _ = app_handle.emit("player:state", state.player_state.lock().clone());
+            state.update_smtc_stopped();
+            state.discord.clear();
+            let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::SetPosition(pos) => {
-            let secs = pos.0.as_secs_f64();
-            state.audio.send(AudioCommand::Seek(secs));
+            let (clamped, is_playing, snap) = {
+                let mut ps = state.player_state.lock();
+                let secs = pos.0.as_secs_f64().clamp(0.0, ps.duration_secs.max(0.0));
+                ps.position_secs = secs;
+                (secs, ps.is_playing, ps.clone())
+            };
+            state.audio.send(AudioCommand::Seek(clamped));
+            sync_smtc_and_discord(&state, is_playing, clamped);
+            let _ = app_handle.emit("player:state", snap);
+        }
+        MediaControlEvent::Seek(dir) => {
+            let delta = match dir {
+                SeekDirection::Forward => 10.0,
+                SeekDirection::Backward => -10.0,
+            };
+            let (clamped, is_playing, snap) = {
+                let mut ps = state.player_state.lock();
+                let secs = (ps.position_secs + delta).clamp(0.0, ps.duration_secs.max(0.0));
+                ps.position_secs = secs;
+                (secs, ps.is_playing, ps.clone())
+            };
+            state.audio.send(AudioCommand::Seek(clamped));
+            sync_smtc_and_discord(&state, is_playing, clamped);
+            let _ = app_handle.emit("player:state", snap);
+        }
+        MediaControlEvent::SeekBy(dir, dur) => {
+            let delta = match dir {
+                SeekDirection::Forward => dur.as_secs_f64(),
+                SeekDirection::Backward => -dur.as_secs_f64(),
+            };
+            let (clamped, is_playing, snap) = {
+                let mut ps = state.player_state.lock();
+                let secs = (ps.position_secs + delta).clamp(0.0, ps.duration_secs.max(0.0));
+                ps.position_secs = secs;
+                (secs, ps.is_playing, ps.clone())
+            };
+            state.audio.send(AudioCommand::Seek(clamped));
+            sync_smtc_and_discord(&state, is_playing, clamped);
+            let _ = app_handle.emit("player:state", snap);
         }
         _ => {}
-    });
+    }) {
+        tracing::warn!("Failed to attach Windows SMTC handler: {err}");
+        return None;
+    }
 
+    tracing::info!("Windows SMTC media controls attached");
     Some(controls)
 }
 
@@ -105,17 +182,18 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "tray_show" => toggle_main_window(app),
             "tray_play_pause" => {
-                let next_playing = {
+                let (next_playing, pos, snap) = {
                     let mut ps = state_menu.player_state.lock();
                     ps.is_playing = !ps.is_playing;
-                    ps.is_playing
+                    (ps.is_playing, ps.position_secs, ps.clone())
                 };
                 state_menu.audio.send(if next_playing {
                     AudioCommand::Play
                 } else {
                     AudioCommand::Pause
                 });
-                let _ = app.emit("player:state", state_menu.player_state.lock().clone());
+                sync_smtc_and_discord(&state_menu, next_playing, pos);
+                let _ = app.emit("player:state", snap);
             }
             "tray_next" => {
                 let _ = app.emit("player:media-key", "next");
