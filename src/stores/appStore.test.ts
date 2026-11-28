@@ -216,6 +216,7 @@ describe('useAppStore', () => {
       libraryData: null,
       libraryLoading: false,
       searchQuery: '',
+      recentSearches: [],
       lyrics: null,
       lyricsLoading: false,
       volumeHudValue: null,
@@ -546,5 +547,14 @@ describe('useAppStore', () => {
     useAppStore.getState().resetUiZoom();
     expect(useAppStore.getState().uiZoom).toBe(1);
     expect(useAppStore.getState().zoomHudValue).toBe(100);
+
+    useAppStore.getState().addRecentSearch('Joji');
+    useAppStore.getState().addRecentSearch('Creep');
+    useAppStore.getState().addRecentSearch('joji');
+    expect(useAppStore.getState().recentSearches).toEqual(['joji', 'Creep']);
+    useAppStore.getState().removeRecentSearch('Creep');
+    expect(useAppStore.getState().recentSearches).toEqual(['joji']);
+    useAppStore.getState().clearRecentSearches();
+    expect(useAppStore.getState().recentSearches).toEqual([]);
   });
 });

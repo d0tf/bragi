@@ -2,7 +2,7 @@
 
 Bragi is named after the Norse god of poetry, the skald of Asgard. The interface should feel like a calm, high-craft audio instrument: neutral obsidian surfaces, crisp white type, **one** crimson voice, and a quiet field of ASCII glyphs that drifts like an aurora behind hero areas.
 
-> v2 (Nov 2026) replaces v1. Changes: contrast fixes (`ink-muted`, new `accent-fill`), ASCII field allowed under strict rules, Berkanan rune app icon, borderless media cards, full-width seekbar, plainer copy, per-screen layouts.
+> v2 (Nov 2026) replaces v1. Changes: Clash Display + Satoshi replace Geist, contrast fixes (`ink-muted`, new `accent-fill`), ASCII field allowed under strict rules, Berkanan rune app icon, borderless media cards, full-width seekbar, plainer copy, per-screen layouts.
 
 ---
 
@@ -67,21 +67,33 @@ Contrast rule: body text ≥ 4.5:1 on its surface in **both** themes; icons, con
 
 ## 2. Typography
 
-- **Sans**: `@fontsource-variable/geist` (bundled offline).
-- **Mono**: `@fontsource-variable/geist-mono` + `tabular-nums` for timestamps, Hz, dB, Q, kbps, %.
-- Scale (owned exclusively by `Heading`, `Text`, `Label`, `Badge` in [src/components/ui/index.tsx](src/components/ui/index.tsx)):
+Two voices plus a mono — bundled offline as woff2 in `src/assets/fonts/` with `@font-face` (`font-display: swap`); zero runtime font requests. Both Fontshare families are free under the ITF Free Font License (keep the licence file with the fonts).
 
-| Style | Spec | Use |
-|---|---|---|
-| `Display` (new) | 40px / 44px / 600 / -0.035em | Home greeting only |
-| `Heading level={1}` | 26px / 1.2 / 600 / -0.025em | Page titles |
-| `Heading level={2}` | 18px / 1.25 / 600 / -0.02em | Section titles |
-| `Heading level={3}` | 15px / 1.3 / 600 / -0.01em | Card titles, settings groups |
-| `Text lg / md / sm / xs` | 16/24 · 14/20 (500 for titles) · 13/18 · 11/14 | Body, rows, artists, badges |
-| `Label` | 11px / 500 / +0.08em / uppercase, `ink-muted` | Optional eyebrow, max one per section |
-| `Lyric` / `LyricActive` (new) | 28/38 600 · 34/42 700 | Lyrics stage |
-| `Mono sm` | 12/16 | All numeric readouts |
-| `Kbd` | 11/14 mono 500 | Shortcut hints |
+- **Display — Clash Display** (Fontshare): the skald's voice, sharp and rune-like. Only at **24px and up** (exception: the 16px "Bragi" wordmark). Tracking −0.01em to 0; tighter makes letters collide.
+- **Sans — Satoshi** (Fontshare): all reading text — headings 2–3, titles, artists, buttons, settings.
+- **Mono — Geist Mono** (`@fontsource-variable/geist-mono`) with `tabular-nums` for timestamps, Hz, dB, Q, kbps, %, and the ASCII field.
+
+```css
+--bragi-font-display: "Clash Display", "Satoshi", system-ui, "Segoe UI", sans-serif;
+--bragi-font-sans: "Satoshi", system-ui, -apple-system, "Segoe UI", sans-serif;
+--bragi-font-mono: "Geist Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+```
+
+Weights to bundle: Clash Display 500, 600 · Satoshi 400, 500, 700 (or the two variable files) · Geist Mono 400, 500.
+
+Scale (owned exclusively by `Heading`, `Text`, `Label`, `Badge`, `Display`, `Lyric` in [src/components/ui/index.tsx](src/components/ui/index.tsx)):
+
+| Style | Font | Spec | Use |
+|---|---|---|---|
+| `Display` | Clash Display | 44px / 48px / 600 / -0.01em | Home greeting, landing hero |
+| `Heading level={1}` | Clash Display | 28px / 1.15 / 600 / -0.005em | Page titles |
+| `Heading level={2}` | Satoshi | 18px / 1.25 / 700 / -0.01em | Section titles |
+| `Heading level={3}` | Satoshi | 15px / 1.3 / 700 / -0.005em | Card titles, settings groups |
+| `Text lg / md / sm / xs` | Satoshi | 16/24 400 · 14/20 500 · 13/18 400 · 11/14 500 | Body, rows, artists, badges |
+| `Label` | Satoshi | 11px / 500 / +0.08em / uppercase, `ink-muted` | Optional eyebrow, max one per section |
+| `LyricActive` / `Lyric` | Clash Display | 34/42 600 · 28/38 500 | Lyrics stage |
+| `Wordmark` | Clash Display | 16px / 600 / +0.01em | "Bragi" in the title bar |
+| `Mono sm` / `Kbd` | Geist Mono | 12/16 400 · 11/14 500 | Numeric readouts, shortcut hints |
 
 ---
 
@@ -102,7 +114,7 @@ Contrast rule: body text ≥ 4.5:1 on its surface in **both** themes; icons, con
 - **App icon / mark**: the **Berkanan rune ᛒ** (Elder Futhark "B") drawn as one continuous round-capped stroke. Files in `icons/`:
   - `bragi-icon.svg` / `icon.ico` / `icon.png` / `32x32.png` / `128x128.png` / `128x128@2x.png` — white rune on `#e11d48` squircle. Generate all Tauri sizes with `npx tauri icon icons/bragi-icon-1024.png`.
   - `bragi-icon-dark.svg` — crimson rune on obsidian (alternative).
-  - `bragi-mark.svg` — rune alone, `#f43f5e`; title bar at 18px next to "Bragi" (Geist 600, 15px).
+  - `bragi-mark.svg` — rune alone, `#f43f5e`; title bar at 18px next to the "Bragi" wordmark (Clash Display 600, 16px).
   - `bragi-tray.svg` / `bragi-tray-16.png` — white single-ink tray icon (use `#09090b` stroke for light taskbars).
   - Never rotate, outline or circle the rune; min size 14px; clear space ½ rune width.
 - **UI icons**: Lucide, 24px grid, `strokeWidth={1.75}`, 18px in nav/toolbars, 20px in transport. Rest `ink-secondary` → hover `ink-primary` → active `accent`. Filled glyphs only for play/pause.
@@ -162,7 +174,7 @@ Rules:
 
 ## 8. Screens
 
-- **TitleBar**: mark + "Bragi" + Private badge · centered SearchField with `Ctrl K` · avatar + window controls.
+- **TitleBar**: mark + "Bragi" wordmark (Clash Display) + Private badge · centered SearchField with `Ctrl K` · avatar + window controls.
 - **Sidebar**: five items, no "Navigation" heading — Home, Search, Library, Equalizer (badge Off/Flat/preset), Settings. Audio engine card at bottom: "Audio engine" + codec badge, mono `148 kbps · 48.0 kHz`.
 - **Home**: ASCII `aurora` hero (~208px) with Label eyebrow (e.g. "Saturday night"), `Display` greeting, one-line sub ("Synced with YouTube Music · 949 liked songs") and a **Resume** card on the right. Then **Quick picks** (3-column TrackRow grid, 9 items, "Play all" link) and **Listen again** / **Song mixes** (MediaCard rows). No promo banner. Refresh lives in a "…" menu; sync silently, toast on failure.
 - **Search**: the title-bar field *is* the search; no separate Search button. Sections: Top result · Songs (TrackRows) · Albums · Artists · Playlists. Empty state uses ASCII `fjord`.

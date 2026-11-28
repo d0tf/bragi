@@ -7,8 +7,6 @@ import {
   RefreshCw,
   MicVocal,
   Music,
-  Minus,
-  Plus,
 } from 'lucide-react';
 import {
   Badge,
@@ -28,10 +26,10 @@ import { useAppStore } from '@/stores/appStore';
 import type { LyricLine, LyricsProviderId } from '@/types/bragi';
 
 /**
- * Full-stage Lyrics overlay (DESIGN.md §8).
+ * Full-stage Karaoke & Lyrics overlay (DESIGN.md v2).
  * - Strictly 2 providers (LRCLIB & YouTube Music), neutral source selector.
- * - Active line rendered cleanly in LyricActive (ink-primary) with NO crimson side bar.
- * - Bottom wave AsciiField band (~220px) + --ease-drawer entrance.
+ * - Restored karaoke active-line slide/scale & playback bar; true word-by-word sweep when Enhanced LRC exists.
+ * - Wave AsciiField confined strictly to the left column so lyrics on the right remain 100% clear.
  */
 export function LyricsStage() {
   const open = useAppStore((s) => s.lyricsOpen);
@@ -50,7 +48,6 @@ export function LyricsStage() {
   const lineRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const [userScrolled, setUserScrolled] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<LyricsProviderId | null>(null);
-  const [syncOffsetMs, setSyncOffsetMs] = useState(0);
   const [draggingSeek, setDraggingSeek] = useState<number | null>(null);
   const [interpolatedMs, setInterpolatedMs] = useState(0);
   const anchorRef = useRef<{ posMs: number; wallMs: number }>({ posMs: 0, wallMs: 0 });
@@ -82,10 +79,7 @@ export function LyricsStage() {
     return () => cancelAnimationFrame(rafId);
   }, [open, player.is_playing, hasWordSync]);
 
-  const currentMs = Math.max(
-    0,
-    (hasWordSync ? interpolatedMs : player.position_secs * 1000) + syncOffsetMs,
-  );
+  const currentMs = hasWordSync ? interpolatedMs : player.position_secs * 1000;
 
   const activeIndex = useMemo(() => {
     if (!lyrics?.synced || lyrics.lines.length === 0) return -1;
@@ -122,7 +116,7 @@ export function LyricsStage() {
     const container = scrollContainerRef.current;
     const el = lineRefs.current.get(activeIndex);
     if (!container || !el) return;
-    const targetTop = el.offsetTop - container.clientHeight * 0.38 + el.clientHeight * 0.5;
+    const targetTop = el.offsetTop - container.clientHeight * 0.36 + el.clientHeight * 0.5;
     programmaticScrollUntil.current = Date.now() + 650;
     container.scrollTo({
       top: Math.max(0, targetTop),
@@ -138,7 +132,6 @@ export function LyricsStage() {
   useEffect(() => {
     setUserScrolled(false);
     setSelectedProvider(null);
-    setSyncOffsetMs(0);
   }, [track?.video_id]);
 
   useEffect(() => {
@@ -165,11 +158,7 @@ export function LyricsStage() {
     if (lyrics?.synced) setUserScrolled(true);
   };
 
-  const adjustSync = (deltaMs: number) => {
-    setSyncOffsetMs((prev) => Math.max(-5000, Math.min(5000, prev + deltaMs)));
-  };
-
-  const formattedOffset = `${syncOffsetMs >= 0 ? '+' : ''}${(syncOffsetMs / 1000).toFixed(1)}s`;
+  const plainLines = lyrics?.plain_text ? lyrics.plain_text.split(/\r?\n/) : [];
 
   return (
     <div
@@ -178,42 +167,8 @@ export function LyricsStage() {
       aria-label="Lyrics stage"
       className="bragi-stage-enter fixed inset-x-0 top-12 bottom-20 z-30 bg-bg-canvas overflow-hidden flex"
     >
-      {/* Bottom wave AsciiField band (~220px, masked upward — DESIGN.md §5 & §8) */}
-      <div className="absolute inset-x-0 bottom-0 h-[220px] pointer-events-none z-0">
-        <AsciiField mode="wave" mask="bottom" />
-      </div>
-
-      {/* Top-right tools: sync offset (+0.0s) · neutral source selector · reload · close */}
+      {/* Top-right tools: neutral source selector · reload · close */}
       <div className="absolute top-4 right-5 z-20 flex items-center gap-2">
-        {lyrics?.synced && (
-          <div className="inline-flex items-center rounded-md bg-bg-card bragi-surface p-0.5 h-9">
-            <IconButton
-              label="Delay lyrics 0.2 seconds"
-              size="sm"
-              onClick={() => adjustSync(-200)}
-            >
-              <Minus size={13} strokeWidth={1.75} />
-            </IconButton>
-            <button
-              type="button"
-              onClick={() => setSyncOffsetMs(0)}
-              title="Reset lyrics timing offset"
-              className="h-7 px-2 rounded-sm hover:bg-bg-raised cursor-pointer min-w-[52px] text-center"
-            >
-              <Mono tone={syncOffsetMs === 0 ? 'secondary' : 'primary'}>
-                {formattedOffset}
-              </Mono>
-            </button>
-            <IconButton
-              label="Advance lyrics 0.2 seconds"
-              size="sm"
-              onClick={() => adjustSync(200)}
-            >
-              <Plus size={13} strokeWidth={1.75} />
-            </IconButton>
-          </div>
-        )}
-
         <div className="inline-flex items-center rounded-md bg-bg-card bragi-surface p-0.5 h-9">
           {(['lrclib', 'ytmusic'] as LyricsProviderId[]).map((pid) => {
             const active = (lyrics?.provider ?? selectedProvider) === pid;
@@ -262,9 +217,13 @@ export function LyricsStage() {
         </IconButton>
       </div>
 
-      {/* Left Column: 320px art, title, artist · album, seekbar, transport, badge */}
-      <div className="relative z-10 w-[400px] lg:w-[440px] shrink-0 flex flex-col items-center justify-center p-10 border-r border-hairline">
-        <div className="w-full max-w-[320px] space-y-5">
+      {/* Left Column: Art + metadata + transport + confined bottom wave AsciiField */}
+      <div className="relative z-10 w-[400px] lg:w-[440px] shrink-0 flex flex-col items-center justify-center p-10 border-r border-hairline overflow-hidden">
+        <div className="absolute inset-x-0 bottom-0 h-[160px] pointer-events-none z-0">
+          <AsciiField mode="wave" mask="bottom" />
+        </div>
+
+        <div className="relative z-10 w-full max-w-[320px] space-y-5">
           <MediaCover
             src={track.thumbnail_url}
             alt={track.title}
@@ -282,7 +241,6 @@ export function LyricsStage() {
             </Text>
           </div>
 
-          {/* Inline stage seekbar with mono times */}
           <div className="space-y-1.5">
             <div className="group relative h-4 flex items-center cursor-pointer">
               <div className="w-full h-1 group-hover:h-1.5 rounded-full bg-bg-raised overflow-hidden transition-[height] duration-150">
@@ -333,7 +291,7 @@ export function LyricsStage() {
             </div>
 
             {lyrics && (
-              <Badge variant={lyrics.synced ? 'accent' : 'neutral'} mono={false}>
+              <Badge variant={lyrics.synced ? 'accent' : 'neutral'}>
                 {hasWordSync
                   ? 'Word-synced'
                   : lyrics.synced
@@ -345,7 +303,7 @@ export function LyricsStage() {
         </div>
       </div>
 
-      {/* Right Column: Vertically centered lyrics (no crimson left bar — DESIGN.md §8) */}
+      {/* Right Column: Clean distraction-free Karaoke Lyrics */}
       <div className="relative z-10 flex-1 min-w-0 flex flex-col">
         {lyricsLoading ? (
           <div className="flex-1 flex flex-col items-center justify-center gap-3">
@@ -383,7 +341,7 @@ export function LyricsStage() {
             <div
               ref={scrollContainerRef}
               onScroll={handleManualScroll}
-              className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[30vh] space-y-5 scroll-smooth"
+              className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5 scroll-smooth"
             >
               {interludeInfo && interludeInfo.afterIndex === -1 && (
                 <InstrumentalDots progress={interludeInfo.progress} />
@@ -392,6 +350,7 @@ export function LyricsStage() {
               {lyrics.lines.map((line, idx) => {
                 const isActive = idx === activeIndex;
                 const distance = activeIndex === -1 ? idx + 1 : Math.abs(idx - activeIndex);
+                const isPast = activeIndex !== -1 && idx < activeIndex;
                 const isNeighbor = distance === 1;
 
                 if (line.text.trim() === '') {
@@ -409,9 +368,11 @@ export function LyricsStage() {
                   ? 1
                   : userScrolled
                     ? 0.78
-                    : isNeighbor
-                      ? 0.68
-                      : Math.max(0.24, 0.52 - (distance - 1) * 0.08);
+                    : isPast
+                      ? Math.max(0.24, 0.44 - distance * 0.06)
+                      : isNeighbor
+                        ? 0.68
+                        : Math.max(0.28, 0.56 - (distance - 1) * 0.08);
 
                 return (
                   <button
@@ -423,10 +384,18 @@ export function LyricsStage() {
                     type="button"
                     onClick={() => {
                       setUserScrolled(false);
-                      void seekTo(Math.max(0, (line.time_ms - syncOffsetMs) / 1000));
+                      void seekTo(line.time_ms / 1000);
                     }}
-                    style={{ opacity }}
-                    className="block w-full text-left transition-opacity duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-md py-1"
+                    style={{
+                      opacity,
+                      transform: isActive ? 'translateX(6px) scale(1.02)' : 'translateX(0) scale(1)',
+                      transformOrigin: 'left center',
+                    }}
+                    className={`relative block w-full text-left transition-[transform,opacity] duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-md py-1.5 pl-4 ${
+                      isActive
+                        ? 'before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-full before:bg-accent'
+                        : ''
+                    }`}
                   >
                     <div className="flex items-baseline gap-4">
                       {showTimeCodes && (
@@ -438,6 +407,7 @@ export function LyricsStage() {
                         line={line}
                         isActive={isActive}
                         isNeighbor={isNeighbor}
+                        isPast={isPast}
                         currentMs={currentMs}
                       />
                     </div>
@@ -463,10 +433,16 @@ export function LyricsStage() {
             )}
           </>
         ) : (
-          <div className="flex-1 overflow-y-auto px-12 py-16">
-            <pre className="font-sans text-[18px] leading-[1.8] text-ink-primary whitespace-pre-wrap max-w-[65ch]">
-              {lyrics.plain_text}
-            </pre>
+          <div className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-20 space-y-3">
+            {plainLines.map((line, idx) =>
+              line.trim() === '' ? (
+                <div key={idx} className="h-4" aria-hidden="true" />
+              ) : (
+                <div key={idx}>
+                  <Lyric tone="primary">{line}</Lyric>
+                </div>
+              ),
+            )}
           </div>
         )}
       </div>
@@ -478,11 +454,13 @@ function KaraokeLineText({
   line,
   isActive,
   isNeighbor,
+  isPast,
   currentMs,
 }: {
   line: LyricLine;
   isActive: boolean;
   isNeighbor: boolean;
+  isPast: boolean;
   currentMs: number;
 }) {
   if (isActive && line.words.length > 0) {
@@ -491,11 +469,13 @@ function KaraokeLineText({
         {line.words.map((w, i) => {
           const span = Math.max(80, w.end_ms - w.time_ms);
           const pct = Math.min(100, Math.max(0, ((currentMs - w.time_ms) / span) * 100));
+          const lit = pct > 0 && pct < 100;
           return (
             <span
               key={`${w.time_ms}-${i}`}
-              className="karaoke-line-fill"
+              className="karaoke-line-fill transition-transform duration-150 ease-[var(--ease-out)]"
               style={{
+                transform: lit ? 'translateY(-1.5px)' : undefined,
                 backgroundImage: `linear-gradient(90deg, var(--bragi-ink-primary) ${pct}%, var(--bragi-ink-muted) ${pct}%)`,
               }}
             >
@@ -511,12 +491,12 @@ function KaraokeLineText({
     return <LyricActive>{line.text}</LyricActive>;
   }
 
-  return <Lyric tone={isNeighbor ? 'secondary' : 'muted'}>{line.text}</Lyric>;
+  return <Lyric tone={isPast ? 'muted' : isNeighbor ? 'secondary' : 'muted'}>{line.text}</Lyric>;
 }
 
 function InstrumentalDots({ progress }: { progress: number }) {
   return (
-    <div className="flex items-center gap-2.5 py-2" aria-label="Instrumental interlude">
+    <div className="flex items-center gap-2.5 py-2 pl-4" aria-label="Instrumental interlude">
       {[0, 1, 2].map((i) => {
         const active = progress >= i / 3;
         return (
