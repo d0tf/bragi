@@ -26,11 +26,9 @@
   --color-bg-raised: var(--bragi-bg-raised);
   --color-bg-hover: var(--bragi-bg-hover);
 
-  /* Hairlines (v2 + legacy aliases) */
+  /* Hairlines */
   --color-hairline: var(--bragi-hairline);
   --color-hairline-strong: var(--bragi-hairline-strong);
-  --color-border-hairline: var(--bragi-hairline);
-  --color-border-strong: var(--bragi-hairline-strong);
 
   /* Ink */
   --color-ink-primary: var(--bragi-ink-primary);
@@ -44,17 +42,12 @@
   --color-accent-fill-hover: var(--bragi-accent-fill-hover);
   --color-accent-soft: var(--bragi-accent-soft);
   --color-on-accent: var(--bragi-on-accent);
-  /* Legacy aliases during phased migration */
-  --color-accent-ink: var(--bragi-on-accent);
-  --color-accent-subtle: var(--bragi-accent-soft);
 
   /* Semantic status */
   --color-moss: var(--bragi-moss);
   --color-moss-soft: var(--bragi-moss-soft);
-  --color-moss-subtle: var(--bragi-moss-soft);
   --color-ember: var(--bragi-ember);
   --color-ember-soft: var(--bragi-ember-soft);
-  --color-ember-subtle: var(--bragi-ember-soft);
 
   /* ASCII field layers */
   --color-ascii-ink: var(--bragi-ascii-ink);
@@ -106,14 +99,6 @@
   --bragi-floating-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 18px 40px -12px rgba(0, 0, 0, 0.7);
   --bragi-inset-strong: inset 0 0 0 1px var(--bragi-hairline-strong);
   --bragi-focus-halo: 0 0 0 1px var(--bragi-accent), 0 0 0 4px var(--bragi-accent-soft);
-
-  /* Legacy aliases */
-  --bragi-border-hairline: var(--bragi-hairline);
-  --bragi-border-strong: var(--bragi-hairline-strong);
-  --bragi-accent-ink: var(--bragi-on-accent);
-  --bragi-accent-subtle: var(--bragi-accent-soft);
-  --bragi-moss-subtle: var(--bragi-moss-soft);
-  --bragi-ember-subtle: var(--bragi-ember-soft);
 }
 
 /* Pure Light (DESIGN.md §1) */
@@ -152,14 +137,6 @@
   --bragi-floating-shadow: 0 0 0 1px rgba(9, 9, 11, 0.08), 0 18px 40px -12px rgba(9, 9, 11, 0.18);
   --bragi-inset-strong: inset 0 0 0 1px var(--bragi-hairline-strong);
   --bragi-focus-halo: 0 0 0 1px var(--bragi-accent), 0 0 0 4px var(--bragi-accent-soft);
-
-  /* Legacy aliases */
-  --bragi-border-hairline: var(--bragi-hairline);
-  --bragi-border-strong: var(--bragi-hairline-strong);
-  --bragi-accent-ink: var(--bragi-on-accent);
-  --bragi-accent-subtle: var(--bragi-accent-soft);
-  --bragi-moss-subtle: var(--bragi-moss-soft);
-  --bragi-ember-subtle: var(--bragi-ember-soft);
 }
 
 * {
