@@ -13,6 +13,7 @@ import type {
   PlayerStateSnapshot,
   PrivacyStats,
   QualityPreference,
+  ShelfItem,
   SponsorSkipEvent,
   TrackItem,
 } from '@/types/bragi';
@@ -55,6 +56,7 @@ interface AppStore {
 
   searchQuery: string;
   recentSearches: string[];
+  searchCache: Record<string, { tracks: TrackItem[]; collections: ShelfItem[] }>;
 
   lyrics: LyricsResult | null;
   lyricsLoading: boolean;
@@ -75,6 +77,7 @@ interface AppStore {
   stepUiZoom: (delta: number) => void;
   resetUiZoom: () => void;
   setSearchQuery: (query: string) => void;
+  cacheSearchResults: (query: string, tracks: TrackItem[], collections: ShelfItem[]) => void;
   addRecentSearch: (query: string) => void;
   removeRecentSearch: (query: string) => void;
   clearRecentSearches: () => void;
@@ -186,6 +189,7 @@ function writeStoredRecentSearches(items: string[]) {
 let hudTimer: ReturnType<typeof setTimeout> | null = null;
 let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
+let collectionRequestSeq = 0;
 
 const MAX_NAV_HISTORY = 50;
 
@@ -245,6 +249,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   searchQuery: '',
   recentSearches: readStoredRecentSearches(),
+  searchCache: {},
 
   lyrics: null,
   lyricsLoading: false,
@@ -344,12 +349,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setActiveTab: (tab) => {
+    collectionRequestSeq += 1;
     const { navHistory, navIndex } = get();
     const next = pushNavEntry(navHistory, navIndex, { activeTab: tab, activeCollection: null });
-    set({ activeTab: tab, activeCollection: null, ...next });
+    set({ activeTab: tab, activeCollection: null, collectionLoading: false, ...next });
   },
   navigateBack: () => {
-    const { authModalOpen, lyricsOpen, navHistory, navIndex, activeCollection, activeTab } = get();
+    const {
+      authModalOpen,
+      lyricsOpen,
+      collectionLoading,
+      navHistory,
+      navIndex,
+      activeCollection,
+      activeTab,
+    } = get();
     if (authModalOpen) {
       set({ authModalOpen: false });
       return;
@@ -358,27 +372,37 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ lyricsOpen: false });
       return;
     }
+    if (collectionLoading) {
+      collectionRequestSeq += 1;
+      set({ collectionLoading: false });
+      return;
+    }
     if (navIndex > 0) {
+      collectionRequestSeq += 1;
       const targetIndex = navIndex - 1;
       const target = navHistory[targetIndex];
       set({
         activeTab: target.activeTab,
         activeCollection: target.activeCollection,
+        collectionLoading: false,
         navIndex: targetIndex,
       });
       return;
     }
     if (activeCollection) {
-      set({ activeCollection: null });
+      collectionRequestSeq += 1;
+      set({ activeCollection: null, collectionLoading: false });
       return;
     }
     if (activeTab !== 'home') {
-      set({ activeTab: 'home', activeCollection: null });
+      collectionRequestSeq += 1;
+      set({ activeTab: 'home', activeCollection: null, collectionLoading: false });
     }
   },
   navigateForward: () => {
     const { navHistory, navIndex } = get();
     if (navIndex < navHistory.length - 1) {
+      collectionRequestSeq += 1;
       const targetIndex = navIndex + 1;
       const target = navHistory[targetIndex];
       set({
@@ -386,6 +410,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         lyricsOpen: false,
         activeTab: target.activeTab,
         activeCollection: target.activeCollection,
+        collectionLoading: false,
         navIndex: targetIndex,
       });
     }
@@ -433,6 +458,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
     get().setUiZoom(1, true);
   },
   setSearchQuery: (query) => set({ searchQuery: query }),
+  cacheSearchResults: (query, tracks, collections) => {
+    const key = query.trim().toLowerCase();
+    if (!key) return;
+    set((s) => {
+      const entries = Object.entries(s.searchCache);
+      const trimmed = entries.length >= 24 ? Object.fromEntries(entries.slice(-23)) : { ...s.searchCache };
+      trimmed[key] = { tracks, collections };
+      return { searchCache: trimmed };
+    });
+  },
   addRecentSearch: (query) => {
     const trimmed = query.trim();
     if (!trimmed) return;
@@ -484,19 +519,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   openCollection: async (id, kind) => {
-    set({ lyricsOpen: false, activeTab: 'home', collectionLoading: true });
+    const seq = ++collectionRequestSeq;
+    set({ lyricsOpen: false, collectionLoading: true });
     try {
       const detail = await bragiApi.getCollectionDetail(id, kind);
-      const { navHistory, navIndex } = get();
+      if (seq !== collectionRequestSeq) return;
+      const { activeTab, navHistory, navIndex } = get();
       const next = pushNavEntry(navHistory, navIndex, {
-        activeTab: 'home',
+        activeTab,
         activeCollection: detail,
       });
-      set({ activeTab: 'home', activeCollection: detail, ...next });
+      set({ activeCollection: detail, collectionLoading: false, ...next });
     } catch {
-      set({ homeSyncError: `Could not load ${kind}.` });
-    } finally {
-      set({ collectionLoading: false });
+      if (seq !== collectionRequestSeq) return;
+      set({ collectionLoading: false, homeSyncError: `Could not load ${kind}.` });
     }
   },
   openArtist: async (artistName, artistId) => {
@@ -516,9 +552,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return;
     }
 
-    set({ lyricsOpen: false, activeTab: 'home', collectionLoading: true });
+    const seq = ++collectionRequestSeq;
+    set({ lyricsOpen: false, collectionLoading: true });
     try {
       const [foundTracks, foundCollections] = await bragiApi.searchMusic(primary);
+      if (seq !== collectionRequestSeq) return;
       const lower = primary.toLowerCase();
       const artists = foundCollections.filter((c) => c.kind === 'artist');
       const matchedArtist =
@@ -536,32 +574,33 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
       if (resolvedId) {
         const detail = await bragiApi.getCollectionDetail(resolvedId, 'artist');
-        const { navHistory, navIndex } = get();
+        if (seq !== collectionRequestSeq) return;
+        const { activeTab, navHistory, navIndex } = get();
         const next = pushNavEntry(navHistory, navIndex, {
-          activeTab: 'home',
+          activeTab,
           activeCollection: detail,
         });
-        set({ activeTab: 'home', activeCollection: detail, ...next });
+        set({ activeCollection: detail, collectionLoading: false, ...next });
         return;
       }
 
       // Graceful fallback: open search results for the artist if no channel exists
-      set({ searchQuery: primary });
+      set({ searchQuery: primary, collectionLoading: false });
       get().setActiveTab('search');
     } catch {
-      set({ searchQuery: primary });
+      if (seq !== collectionRequestSeq) return;
+      set({ searchQuery: primary, collectionLoading: false });
       get().setActiveTab('search');
-    } finally {
-      set({ collectionLoading: false });
     }
   },
   closeCollection: () => {
+    collectionRequestSeq += 1;
     const { activeTab, navHistory, navIndex } = get();
     const next = pushNavEntry(navHistory, navIndex, {
       activeTab,
       activeCollection: null,
     });
-    set({ activeCollection: null, ...next });
+    set({ activeCollection: null, collectionLoading: false, ...next });
   },
 
   playTrack: async (track, queue, queueIndex) => {

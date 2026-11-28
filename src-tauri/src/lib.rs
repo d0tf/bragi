@@ -15,12 +15,35 @@ use crate::models::{PlayerStateSnapshot, TrackItem};
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::LyricsService;
-use crate::state::{AppState, PlaybackGeneration, SharedAppState};
+use crate::state::{AppState, FetchCache, PlaybackGeneration, SharedAppState};
 use parking_lot::Mutex;
 use rustypipe::client::RustyPipe;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+
+fn parse_byte_range(header: Option<&str>, total_len: u64) -> (u64, u64) {
+    const MAX_CHUNK: u64 = 1_048_576; // 1 MiB per HTTP range slice
+    let last_byte = total_len.saturating_sub(1);
+    let Some(raw) = header.and_then(|s| s.trim().strip_prefix("bytes=")) else {
+        return (0, (MAX_CHUNK - 1).min(last_byte));
+    };
+    let first_range = raw.split(',').next().unwrap_or("").trim();
+    let Some((start_str, end_str)) = first_range.split_once('-') else {
+        return (0, (MAX_CHUNK - 1).min(last_byte));
+    };
+    let start = start_str.trim().parse::<u64>().unwrap_or(0).min(last_byte);
+    let requested_end = end_str
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .unwrap_or_else(|| start.saturating_add(MAX_CHUNK - 1));
+    let capped_end = requested_end
+        .min(start.saturating_add(MAX_CHUNK - 1))
+        .min(last_byte);
+    (start, capped_end.max(start))
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -29,6 +52,115 @@ pub fn run() {
         .try_init();
 
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("bragi-media", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let path = request.uri().path();
+                let key = path
+                    .trim_start_matches("/video/")
+                    .trim_start_matches('/')
+                    .to_string();
+
+                let Some(state) = app.try_state::<SharedAppState>() else {
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(503)
+                            .body(Vec::new())
+                            .unwrap(),
+                    );
+                    return;
+                };
+
+                if !ytm::is_valid_youtube_id(&key) {
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(400)
+                            .body(Vec::new())
+                            .unwrap(),
+                    );
+                    return;
+                }
+
+                let Some(stream) = state.get_ambient_video(&key) else {
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(404)
+                            .body(Vec::new())
+                            .unwrap(),
+                    );
+                    return;
+                };
+
+                let range_hdr = request
+                    .headers()
+                    .get("range")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+
+                let (start, end) = if stream.content_length > 0 {
+                    parse_byte_range(range_hdr.as_deref(), stream.content_length)
+                } else {
+                    (0, 1_048_575)
+                };
+
+                let mut req = state
+                    .http
+                    .get(&stream.url)
+                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                    .timeout(std::time::Duration::from_secs(10));
+                if let Some(ref ua) = stream.user_agent {
+                    req = req.header(reqwest::header::USER_AGENT, ua.as_str());
+                }
+
+                match req.send().await {
+                    Ok(upstream) if upstream.status().is_success() || upstream.status().as_u16() == 206 => {
+                        let upstream_cr = upstream
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        match upstream.bytes().await {
+                            Ok(bytes) => {
+                                let len = bytes.len();
+                                let actual_end = start.saturating_add(len.saturating_sub(1) as u64);
+                                let content_range = upstream_cr.unwrap_or_else(|| {
+                                    if stream.content_length > 0 {
+                                        format!("bytes {start}-{actual_end}/{}", stream.content_length)
+                                    } else {
+                                        format!("bytes {start}-{actual_end}/*")
+                                    }
+                                });
+                                let resp = tauri::http::Response::builder()
+                                    .status(206)
+                                    .header("Content-Type", stream.mime_type.as_str())
+                                    .header("Accept-Ranges", "bytes")
+                                    .header("Content-Range", content_range)
+                                    .header("Content-Length", len.to_string())
+                                    .body(bytes.to_vec())
+                                    .unwrap();
+                                responder.respond(resp);
+                            }
+                            Err(_) => {
+                                responder.respond(
+                                    tauri::http::Response::builder()
+                                        .status(502)
+                                        .body(Vec::new())
+                                        .unwrap(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        responder.respond(
+                            tauri::http::Response::builder()
+                                .status(502)
+                                .body(Vec::new())
+                                .unwrap(),
+                        );
+                    }
+                }
+            });
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -170,6 +302,8 @@ pub fn run() {
                 dnt: DoNotTrackGuard::new(),
                 player_state: Mutex::new(initial_player),
                 current_streams: Mutex::new(Vec::new()),
+                ambient_videos: Mutex::new(HashMap::new()),
+                fetch_cache: Mutex::new(FetchCache::default()),
                 local_recent: Mutex::new(local_recent),
                 smtc: Mutex::new(None),
                 playback_generation: PlaybackGeneration::new(),
@@ -240,6 +374,7 @@ pub fn run() {
             commands::get_home_feed,
             commands::search_music,
             commands::get_collection_detail,
+            commands::resolve_ambient_video,
             commands::get_library_data,
             commands::get_player_state,
             commands::play_track,

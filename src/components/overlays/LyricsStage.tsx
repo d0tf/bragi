@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   SkipBack,
@@ -10,6 +10,8 @@ import {
   MicVocal,
   Music,
   Heart,
+  Film,
+  Languages,
 } from 'lucide-react';
 import {
   Badge,
@@ -25,9 +27,15 @@ import {
   Text,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
-import { cleanArtistName, formatTime } from '@/lib/tauri';
+import {
+  bragiApi,
+  buildAmbientVideoUrl,
+  cleanArtistName,
+  formatTime,
+  upgradeArtworkUrl,
+} from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
-import type { LyricLine, LyricsProviderId } from '@/types/bragi';
+import type { AmbientVideoInfo, LyricLine, LyricsProviderId } from '@/types/bragi';
 
 /**
  * Full-stage Now Playing & Karaoke Lyrics overlay (DESIGN.md v2).
@@ -47,6 +55,7 @@ export function LyricsStage() {
   const lyrics = useAppStore((s) => s.lyrics);
   const lyricsLoading = useAppStore((s) => s.lyricsLoading);
   const loadLyrics = useAppStore((s) => s.loadLyrics);
+  const updateConfig = useAppStore((s) => s.updateConfig);
   const seekTo = useAppStore((s) => s.seekTo);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
   const toggleLikeTrack = useAppStore((s) => s.toggleLikeTrack);
@@ -57,15 +66,107 @@ export function LyricsStage() {
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const lineRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const videoRef = useRef<HTMLVideoElement>(null);
   const [userScrolled, setUserScrolled] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<LyricsProviderId | null>(null);
   const [draggingSeek, setDraggingSeek] = useState<number | null>(null);
   const [interpolatedMs, setInterpolatedMs] = useState(0);
+  const [ambientVideo, setAmbientVideo] = useState<AmbientVideoInfo | null>(null);
+  const [ambientVideoReady, setAmbientVideoReady] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
   const anchorRef = useRef<{ posMs: number; wallMs: number }>({ posMs: 0, wallMs: 0 });
   const programmaticScrollUntil = useRef(0);
+  const videoReqSeq = useRef(0);
 
   const track = player.current_track;
   const showTimeCodes = config?.synced_lyrics.show_time_codes ?? false;
+  const ambientEnabled = config?.synced_lyrics.ambient_backdrop ?? false;
+  const showRomanization = config?.synced_lyrics.show_romanization ?? true;
+
+  const highResCover = useMemo(
+    () => upgradeArtworkUrl(track?.thumbnail_url, 1200),
+    [track?.thumbnail_url],
+  );
+
+  const hasRomanization = useMemo(
+    () =>
+      Boolean(
+        lyrics?.lines.some((l) => Boolean(l.romanized?.trim())) ||
+          lyrics?.romanized_plain_text?.trim(),
+      ),
+    [lyrics],
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReducedMotion(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReducedMotion(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const toggleAmbientBackdrop = () => {
+    if (!config) return;
+    const next = structuredClone(config);
+    next.synced_lyrics.ambient_backdrop = !ambientEnabled;
+    void updateConfig(next);
+  };
+
+  const toggleRomanization = () => {
+    if (!config) return;
+    const next = structuredClone(config);
+    next.synced_lyrics.show_romanization = !showRomanization;
+    void updateConfig(next);
+  };
+
+  // Resolve lightweight muted ambient music video when Cover Stage + Video toggle is active
+  useEffect(() => {
+    const seq = ++videoReqSeq.current;
+    setAmbientVideoReady(false);
+
+    if (!open || stageMode !== 'cover' || !ambientEnabled || reducedMotion || !track) {
+      setAmbientVideo(null);
+      return;
+    }
+
+    setAmbientVideo(null);
+    void bragiApi
+      .resolveAmbientVideo(track.video_id, track.title, track.artist)
+      .then((info) => {
+        if (videoReqSeq.current !== seq) return;
+        setAmbientVideo(info);
+      })
+      .catch(() => {
+        if (videoReqSeq.current !== seq) return;
+        setAmbientVideo(null);
+      });
+  }, [open, stageMode, ambientEnabled, reducedMotion, track?.video_id, track?.title, track?.artist]);
+
+  // Keep muted ambient video play/pause & seek position synchronized with Rust audio engine
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || !ambientVideo || !ambientVideoReady || !open || stageMode !== 'cover') return;
+
+    if (player.is_playing) {
+      if (vid.paused) {
+        void vid.play().catch(() => {});
+      }
+    } else if (!vid.paused) {
+      vid.pause();
+    }
+
+    if (Number.isFinite(vid.duration) && vid.duration > 1) {
+      const targetTime = player.position_secs % vid.duration;
+      if (Math.abs(vid.currentTime - targetTime) > 1.8) {
+        try {
+          vid.currentTime = targetTime;
+        } catch {
+          // ignore while seeking buffer
+        }
+      }
+    }
+  }, [ambientVideo, ambientVideoReady, open, stageMode, player.is_playing, player.position_secs]);
 
   const isLiked = useMemo(() => {
     if (!track || !libraryData) return false;
@@ -128,22 +229,44 @@ export function LyricsStage() {
     return null;
   }, [lyrics, activeIndex, currentMs]);
 
-  const scrollToActive = (smooth = true) => {
-    const container = scrollContainerRef.current;
-    const el = lineRefs.current.get(activeIndex);
-    if (!container || !el) return;
-    const targetTop = el.offsetTop - container.clientHeight * 0.36 + el.clientHeight * 0.5;
-    programmaticScrollUntil.current = Date.now() + 650;
-    container.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: smooth ? 'smooth' : 'auto',
-    });
-  };
+  const scrollToActive = useCallback(
+    (smooth = true) => {
+      const container = scrollContainerRef.current;
+      const el = lineRefs.current.get(activeIndex);
+      if (!container || !el) return;
+      const targetTop = el.offsetTop - container.clientHeight * 0.36 + el.clientHeight * 0.5;
+      programmaticScrollUntil.current = Date.now() + (smooth ? 900 : 350);
+      container.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: smooth ? 'smooth' : 'auto',
+      });
+    },
+    [activeIndex],
+  );
 
+  // Instant snap to live line whenever opening Lyrics, switching Cover -> Lyrics, or when lyrics arrive
+  useEffect(() => {
+    if (!open || stageMode !== 'lyrics') return;
+    setUserScrolled(false);
+    if (activeIndex < 0) return;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        scrollToActive(false);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, stageMode, track?.video_id, lyrics]);
+
+  // Smoothly follow line progression while user hasn't manually scrolled away
   useEffect(() => {
     if (!open || stageMode !== 'lyrics' || userScrolled || activeIndex < 0) return;
     scrollToActive(true);
-  }, [open, stageMode, activeIndex, userScrolled]);
+  }, [open, stageMode, activeIndex, userScrolled, scrollToActive]);
 
   useEffect(() => {
     setUserScrolled(false);
@@ -175,6 +298,9 @@ export function LyricsStage() {
   };
 
   const plainLines = lyrics?.plain_text ? lyrics.plain_text.split(/\r?\n/) : [];
+  const plainRomanizedLines = lyrics?.romanized_plain_text
+    ? lyrics.romanized_plain_text.split(/\r?\n/)
+    : [];
 
   const seekSlider = (
     <div className="space-y-1.5 w-full">
@@ -218,7 +344,7 @@ export function LyricsStage() {
       aria-label={stageMode === 'cover' ? 'Now playing cover stage' : 'Lyrics stage'}
       className="bragi-stage-enter fixed inset-x-0 top-12 bottom-20 z-30 bg-bg-canvas overflow-hidden flex"
     >
-      {/* Top-right tools: Cover | Lyrics mode switch · provider switch (lyrics mode) · reload · close */}
+      {/* Top-right tools: Cover | Lyrics mode switch · video backdrop (cover) · provider & romaji (lyrics) · close */}
       <div className="absolute top-4 right-5 z-20 flex items-center gap-2">
         <SegmentedControl
           ariaLabel="Stage view"
@@ -229,6 +355,17 @@ export function LyricsStage() {
           ]}
           onChange={(mode) => openStage(mode)}
         />
+
+        {stageMode === 'cover' && (
+          <IconButton
+            label={ambientEnabled ? 'Disable ambient music video' : 'Enable ambient music video'}
+            variant="raised"
+            pressed={ambientEnabled}
+            onClick={toggleAmbientBackdrop}
+          >
+            <Film size={15} strokeWidth={1.75} />
+          </IconButton>
+        )}
 
         {stageMode === 'lyrics' && (
           <>
@@ -244,6 +381,22 @@ export function LyricsStage() {
                 void loadLyrics(pid);
               }}
             />
+
+            {hasRomanization && (
+              <button
+                type="button"
+                aria-pressed={showRomanization}
+                onClick={toggleRomanization}
+                className={`bragi-pressable inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-md text-[12px] leading-none font-medium whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                  showRomanization
+                    ? 'bg-bg-hover text-ink-primary bragi-inset-strong'
+                    : 'bg-bg-card text-ink-secondary bragi-surface hover:text-ink-primary'
+                }`}
+              >
+                <Languages size={14} strokeWidth={1.75} />
+                <span>Romaji</span>
+              </button>
+            )}
 
             <IconButton
               label="Reload lyrics"
@@ -269,19 +422,73 @@ export function LyricsStage() {
       </div>
 
       {stageMode === 'cover' ? (
-        /* Full-Page Cover-Only Now Playing Stage */
+        /* Full-Page Cover-Only Now Playing Stage with optional Apple Music-style ambient MV backdrop */
         <div className="relative flex-1 flex flex-col items-center justify-center p-10 overflow-hidden">
+          {ambientEnabled && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+            >
+              {/* Soft blurred high-res artwork whisper (instant ambience & graceful fallback) */}
+              {highResCover && (
+                <img
+                  src={highResCover}
+                  alt=""
+                  className="bragi-stage-art-glow absolute inset-0 w-full h-full object-cover scale-110 blur-3xl transition-opacity duration-500"
+                />
+              )}
+
+              {/* Subtle muted Music Video layer synced to playback */}
+              {ambientVideo && !reducedMotion && (
+                <video
+                  key={ambientVideo.key}
+                  ref={videoRef}
+                  src={buildAmbientVideoUrl(ambientVideo.key)}
+                  muted
+                  playsInline
+                  loop
+                  preload="auto"
+                  onCanPlay={(e) => {
+                    const el = e.currentTarget;
+                    if (Number.isFinite(el.duration) && el.duration > 1) {
+                      try {
+                        el.currentTime = player.position_secs % el.duration;
+                      } catch {
+                        // ignore seek init errors
+                      }
+                    }
+                    if (player.is_playing) {
+                      void el.play().catch(() => {});
+                    }
+                    setAmbientVideoReady(true);
+                  }}
+                  onError={() => {
+                    setAmbientVideoReady(false);
+                    setAmbientVideo(null);
+                  }}
+                  className={`absolute inset-0 w-full h-full object-cover scale-105 blur-[1.5px] transition-opacity duration-700 ${
+                    ambientVideoReady ? 'bragi-stage-video' : 'opacity-0'
+                  }`}
+                />
+              )}
+
+              {/* Theme-tinted radial vignette veil keeping typography crisp in Obsidian Dark & Pure Light */}
+              <div className="bragi-stage-veil absolute inset-0" />
+            </div>
+          )}
+
           <div className="absolute inset-x-0 bottom-0 h-[150px] pointer-events-none z-0">
             <AsciiField mode="wave" mask="bottom" />
           </div>
 
           <div className="relative z-10 w-full max-w-[380px] flex flex-col items-center space-y-6">
             <MediaCover
-              src={track.thumbnail_url}
+              src={highResCover}
+              fallbackSrc={track.thumbnail_url}
               alt={track.title}
               iconSize={64}
               loading="eager"
-              className="w-full max-w-[340px] aspect-square rounded-xl bragi-floating"
+              className="w-full max-w-[360px] aspect-square rounded-xl bragi-floating"
             />
 
             <div className="w-full flex items-start justify-between gap-3">
@@ -363,7 +570,8 @@ export function LyricsStage() {
 
             <div className="relative z-10 w-full max-w-[320px] space-y-5">
               <MediaCover
-                src={track.thumbnail_url}
+                src={highResCover}
+                fallbackSrc={track.thumbnail_url}
                 alt={track.title}
                 iconSize={48}
                 loading="eager"
@@ -536,13 +744,27 @@ export function LyricsStage() {
                               {formatTime(line.time_ms / 1000)}
                             </Mono>
                           )}
-                          <KaraokeLineText
-                            line={line}
-                            isActive={isActive}
-                            isNeighbor={isNeighbor}
-                            isPast={isPast}
-                            currentMs={currentMs}
-                          />
+                          <div className="min-w-0 flex-1">
+                            <KaraokeLineText
+                              line={line}
+                              isActive={isActive}
+                              isNeighbor={isNeighbor}
+                              isPast={isPast}
+                              currentMs={currentMs}
+                            />
+                            {showRomanization &&
+                              line.romanized &&
+                              line.romanized.trim() !== line.text.trim() && (
+                                <Text
+                                  as="div"
+                                  size="md"
+                                  tone={isActive ? 'secondary' : 'muted'}
+                                  className="mt-1"
+                                >
+                                  {line.romanized}
+                                </Text>
+                              )}
+                          </div>
                         </div>
                       </button>
                     );
@@ -572,6 +794,13 @@ export function LyricsStage() {
                   ) : (
                     <div key={idx}>
                       <Lyric tone="primary">{line}</Lyric>
+                      {showRomanization &&
+                        plainRomanizedLines[idx]?.trim() &&
+                        plainRomanizedLines[idx].trim() !== line.trim() && (
+                          <Text as="div" size="md" tone="secondary" className="mt-0.5">
+                            {plainRomanizedLines[idx]}
+                          </Text>
+                        )}
                     </div>
                   ),
                 )}

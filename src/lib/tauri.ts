@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AmbientVideoInfo,
   AppConfig,
   AuthState,
   CollectionDetail,
@@ -47,6 +48,8 @@ export const bragiApi = {
     invoke<[TrackItem[], ShelfItem[]]>('search_music', { query }),
   getCollectionDetail: (id: string, kind: string) =>
     invoke<CollectionDetail>('get_collection_detail', { id, kind }),
+  resolveAmbientVideo: (videoId: string, title: string, artist: string) =>
+    invoke<AmbientVideoInfo | null>('resolve_ambient_video', { videoId, title, artist }),
   getLibraryData: () => invoke<LibraryData>('get_library_data'),
 
   getPlayerState: () => invoke<PlayerStateSnapshot>('get_player_state'),
@@ -143,4 +146,48 @@ export function primaryArtistName(raw: string | null | undefined): string {
   if (!cleaned) return '';
   const lead = cleaned.split(/\s*(?:,|&|feat\.?|ft\.?|x|·)\s*/i)[0]?.trim();
   return lead || cleaned;
+}
+
+/**
+ * Upgrade YouTube Music / Google CDN low-res thumbnails (e.g. `=w120-h120-l90-rj`)
+ * to crisp high-resolution artwork (`1200x1200` for full-stage Cover/Lyrics, `600x600` for headers).
+ */
+export function upgradeArtworkUrl(url: string | null | undefined, size = 1200): string {
+  const clean = (url ?? '').trim();
+  if (!clean) return '';
+
+  // Google/YTM CDN (lh3.googleusercontent.com, yt3.ggpht.com, yt3.googleusercontent.com)
+  if (/(?:googleusercontent\.com|ggpht\.com)/i.test(clean)) {
+    if (/=w\d+-h\d+[^&]*/i.test(clean)) {
+      return clean.replace(/=w\d+-h\d+[^&]*/i, `=w${size}-h${size}-l90-rj`);
+    }
+    if (/=s\d+[^&]*/i.test(clean)) {
+      return clean.replace(/=s\d+[^&]*/i, `=w${size}-h${size}-l90-rj`);
+    }
+  }
+
+  // YouTube video thumbnail upgrade (paired with MediaCover fallbackSrc in case maxresdefault 404s)
+  if (size >= 600 && /i\.ytimg\.com\/vi\/[^/]+\/(hqdefault|mqdefault|default)\.jpg/i.test(clean)) {
+    return clean.replace(/\/(hqdefault|mqdefault|default)\.jpg(\?.*)?$/i, '/maxresdefault.jpg$2');
+  }
+
+  return clean;
+}
+
+/**
+ * Build the Windows WebView2 custom-protocol URL for a resolved ambient music video.
+ */
+export function buildAmbientVideoUrl(key: string): string {
+  return `http://bragi-media.localhost/video/${encodeURIComponent(key)}`;
+}
+
+/**
+ * Format large counts (e.g. artist subscribers) compactly: `2450000 -> "2.5M"`.
+ */
+export function formatCompactCount(n: number | null | undefined): string {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+  return String(Math.round(n));
 }

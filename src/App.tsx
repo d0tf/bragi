@@ -10,6 +10,7 @@ import { SponsorBlockToast } from '@/components/player/SponsorBlockToast';
 import { LyricsStage } from '@/components/overlays/LyricsStage';
 import { AuthModal } from '@/components/overlays/AuthModal';
 import { HomePage } from '@/pages/HomePage';
+import { CollectionPage } from '@/pages/CollectionPage';
 import { SearchPage } from '@/pages/SearchPage';
 import { LibraryPage } from '@/pages/LibraryPage';
 import { EqualizerPage } from '@/pages/EqualizerPage';
@@ -20,6 +21,8 @@ import { useAppStore } from '@/stores/appStore';
 export default function App() {
   const init = useAppStore((s) => s.init);
   const activeTab = useAppStore((s) => s.activeTab);
+  const activeCollection = useAppStore((s) => s.activeCollection);
+  const collectionLoading = useAppStore((s) => s.collectionLoading);
   const errorMessage = useAppStore((s) => s.player.error_message);
   const homeSyncError = useAppStore((s) => s.homeSyncError);
   const dismissHomeSyncError = useAppStore((s) => s.dismissHomeSyncError);
@@ -154,11 +157,17 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'home' && <HomePage />}
-          {activeTab === 'search' && <SearchPage />}
-          {activeTab === 'library' && <LibraryPage />}
-          {activeTab === 'equalizer' && <EqualizerPage />}
-          {activeTab === 'settings' && <SettingsPage />}
+          {activeCollection || collectionLoading ? (
+            <CollectionPage />
+          ) : (
+            <>
+              {activeTab === 'home' && <HomePage />}
+              {activeTab === 'search' && <SearchPage />}
+              {activeTab === 'library' && <LibraryPage />}
+              {activeTab === 'equalizer' && <EqualizerPage />}
+              {activeTab === 'settings' && <SettingsPage />}
+            </>
+          )}
         </main>
 
         <QueueDrawer />

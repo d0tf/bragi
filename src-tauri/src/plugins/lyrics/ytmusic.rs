@@ -42,6 +42,7 @@ pub async fn fetch_ytmusic_lyrics(
         instrumental: false,
         lines: Vec::new(),
         plain_text: Some(body.to_string()),
+        romanized_plain_text: None,
     })
 }
 
@@ -146,6 +147,7 @@ async fn fetch_timed_innertube_lyrics(
                     duration_ms: end_ms.saturating_sub(start_ms),
                     text: text.to_string(),
                     words: Vec::new(),
+                    romanized: None,
                 });
             }
         }
@@ -160,6 +162,7 @@ async fn fetch_timed_innertube_lyrics(
                 instrumental: false,
                 lines,
                 plain_text: None,
+                romanized_plain_text: None,
             });
         }
     }
@@ -184,5 +187,6 @@ async fn fetch_timed_innertube_lyrics(
         instrumental: false,
         lines: Vec::new(),
         plain_text: Some(p),
+        romanized_plain_text: None,
     })
 }

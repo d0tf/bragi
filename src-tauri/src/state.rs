@@ -1,16 +1,85 @@
 use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
 use crate::config::AppConfig;
-use crate::models::{PlayerStateSnapshot, ResolvedAudioStream, TrackItem};
+use crate::models::{
+    CollectionDetail, PlayerStateSnapshot, ResolvedAudioStream, ResolvedVideoStream, ShelfItem,
+    TrackItem,
+};
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::LyricsService;
 use parking_lot::Mutex;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const FETCH_CACHE_TTL: Duration = Duration::from_secs(600);
+const MAX_CACHED_COLLECTIONS: usize = 64;
+const MAX_CACHED_SEARCHES: usize = 48;
+const MAX_AMBIENT_VIDEOS: usize = 8;
+
+#[derive(Default)]
+pub struct FetchCache {
+    collections: HashMap<(String, String), (Instant, CollectionDetail)>,
+    searches: HashMap<String, (Instant, (Vec<TrackItem>, Vec<ShelfItem>))>,
+}
+
+impl FetchCache {
+    pub fn get_collection(&self, kind: &str, id: &str) -> Option<CollectionDetail> {
+        let key = (kind.to_string(), id.to_string());
+        self.collections
+            .get(&key)
+            .filter(|(ts, _)| ts.elapsed() < FETCH_CACHE_TTL)
+            .map(|(_, detail)| detail.clone())
+    }
+
+    pub fn put_collection(&mut self, kind: &str, id: &str, detail: CollectionDetail) {
+        if self.collections.len() >= MAX_CACHED_COLLECTIONS {
+            if let Some(oldest) = self
+                .collections
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.collections.remove(&oldest);
+            }
+        }
+        self.collections
+            .insert((kind.to_string(), id.to_string()), (Instant::now(), detail));
+    }
+
+    pub fn get_search(&self, query: &str) -> Option<(Vec<TrackItem>, Vec<ShelfItem>)> {
+        let key = query.trim().to_lowercase();
+        self.searches
+            .get(&key)
+            .filter(|(ts, _)| ts.elapsed() < FETCH_CACHE_TTL)
+            .map(|(_, res)| res.clone())
+    }
+
+    pub fn put_search(&mut self, query: &str, res: (Vec<TrackItem>, Vec<ShelfItem>)) {
+        let key = query.trim().to_lowercase();
+        if self.searches.len() >= MAX_CACHED_SEARCHES {
+            if let Some(oldest) = self
+                .searches
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.searches.remove(&oldest);
+            }
+        }
+        self.searches.insert(key, (Instant::now(), res));
+    }
+
+    pub fn clear(&mut self) {
+        self.collections.clear();
+        self.searches.clear();
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct PlaybackGeneration(AtomicU64);
@@ -47,12 +116,34 @@ pub struct AppState {
     pub dnt: DoNotTrackGuard,
     pub player_state: Mutex<PlayerStateSnapshot>,
     pub current_streams: Mutex<Vec<ResolvedAudioStream>>,
+    pub ambient_videos: Mutex<HashMap<String, (Instant, ResolvedVideoStream)>>,
+    pub fetch_cache: Mutex<FetchCache>,
     pub local_recent: Mutex<Vec<TrackItem>>,
     pub smtc: Mutex<Option<souvlaki::MediaControls>>,
     pub playback_generation: PlaybackGeneration,
 }
 
 impl AppState {
+    pub fn put_ambient_video(&self, key: String, stream: ResolvedVideoStream) {
+        let mut map = self.ambient_videos.lock();
+        if map.len() >= MAX_AMBIENT_VIDEOS {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, (Instant::now(), stream));
+    }
+
+    pub fn get_ambient_video(&self, key: &str) -> Option<ResolvedVideoStream> {
+        self.ambient_videos
+            .lock()
+            .get(key)
+            .map(|(_, s)| s.clone())
+    }
     pub fn next_playback_generation(&self) -> u64 {
         self.playback_generation.next()
     }

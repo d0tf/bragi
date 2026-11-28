@@ -910,6 +910,7 @@ NowPlayingBars.displayName = 'NowPlayingBars';
 
 export interface MediaCoverProps {
   src?: string | null;
+  fallbackSrc?: string | null;
   alt: string;
   className?: string;
   imgClassName?: string;
@@ -919,20 +920,29 @@ export interface MediaCoverProps {
 
 export function MediaCover({
   src,
+  fallbackSrc,
   alt,
   className,
   imgClassName,
   iconSize = 18,
   loading = 'lazy',
 }: MediaCoverProps) {
-  const [failed, setFailed] = useState(false);
+  const [stage, setStage] = useState<'primary' | 'fallback' | 'failed'>('primary');
 
   useEffect(() => {
-    setFailed(false);
-  }, [src]);
+    setStage('primary');
+  }, [src, fallbackSrc]);
 
-  const cleanSrc = src?.trim() ?? '';
-  if (!cleanSrc || failed) {
+  const primarySrc = src?.trim() ?? '';
+  const altSrc = fallbackSrc?.trim() ?? '';
+  const activeSrc =
+    stage === 'primary'
+      ? primarySrc || altSrc
+      : stage === 'fallback'
+        ? altSrc
+        : '';
+
+  if (!activeSrc || stage === 'failed') {
     return (
       <div
         aria-label={alt}
@@ -948,10 +958,16 @@ export function MediaCover({
 
   return (
     <img
-      src={cleanSrc}
+      src={activeSrc}
       alt={alt}
       loading={loading}
-      onError={() => setFailed(true)}
+      onError={() => {
+        if (stage === 'primary' && altSrc && altSrc !== activeSrc) {
+          setStage('fallback');
+        } else {
+          setStage('failed');
+        }
+      }}
       className={clsx('object-cover bg-bg-raised', className, imgClassName)}
     />
   );
@@ -1054,21 +1070,28 @@ export function MediaCard({
 }
 MediaCard.displayName = 'MediaCard';
 
-export function TrackListHeader({ showAlbum = true }: { showAlbum?: boolean }) {
+export function TrackListHeader({
+  showAlbum = true,
+  showDuration = true,
+}: {
+  showAlbum?: boolean;
+  showDuration?: boolean;
+}) {
+  const gridCols = showAlbum
+    ? showDuration
+      ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
+      : 'grid-cols-[28px_40px_minmax(0,1fr)] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)]'
+    : showDuration
+      ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px]'
+      : 'grid-cols-[28px_40px_minmax(0,1fr)]';
+
   return (
-    <div
-      className={clsx(
-        'grid items-center gap-3 px-3 pb-2 border-b border-hairline',
-        showAlbum
-          ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
-          : 'grid-cols-[28px_40px_minmax(0,1fr)_52px]',
-      )}
-    >
+    <div className={clsx('grid items-center gap-3 px-3 pb-2 border-b border-hairline', gridCols)}>
       <Label className="text-right">#</Label>
       <span aria-hidden="true" />
       <Label>Title</Label>
       {showAlbum && <Label className="hidden md:block">Album</Label>}
-      <Label className="text-right">Time</Label>
+      {showDuration && <Label className="text-right">Time</Label>}
     </div>
   );
 }
@@ -1085,6 +1108,7 @@ export interface TrackRowProps {
   paused?: boolean;
   compact?: boolean;
   showAlbum?: boolean;
+  showDuration?: boolean;
   onClick: () => void;
   onArtistClick?: () => void;
   style?: React.CSSProperties;
@@ -1101,6 +1125,7 @@ export function TrackRow({
   paused = false,
   compact = false,
   showAlbum = true,
+  showDuration = true,
   onClick,
   onArtistClick,
   style,
@@ -1198,8 +1223,12 @@ export function TrackRow({
     'group bragi-pressable w-full h-14 px-3 rounded-md grid items-center gap-3 text-left cursor-pointer',
     'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
     showAlbum
-      ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
-      : 'grid-cols-[28px_40px_minmax(0,1fr)_52px]',
+      ? showDuration
+        ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
+        : 'grid-cols-[28px_40px_minmax(0,1fr)] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)]'
+      : showDuration
+        ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px]'
+        : 'grid-cols-[28px_40px_minmax(0,1fr)]',
     playing ? 'bg-accent-soft' : 'hover:bg-bg-raised',
   );
   const rowBody = (
@@ -1236,9 +1265,11 @@ export function TrackRow({
           {album || ''}
         </Text>
       )}
-      <Mono tone="muted" align="right">
-        {durationSecs > 0 ? formatTime(durationSecs) : ''}
-      </Mono>
+      {showDuration && (
+        <Mono tone="muted" align="right">
+          {durationSecs > 0 ? formatTime(durationSecs) : ''}
+        </Mono>
+      )}
     </>
   );
 

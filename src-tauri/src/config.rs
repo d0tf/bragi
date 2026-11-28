@@ -294,6 +294,7 @@ pub struct SyncedLyricsConfig {
     pub show_time_codes: bool,
     pub show_inexact: bool,
     pub ambient_backdrop: bool,
+    pub show_romanization: bool,
 }
 
 impl Default for SyncedLyricsConfig {
@@ -303,7 +304,8 @@ impl Default for SyncedLyricsConfig {
             preferred_provider: LyricsProviderId::Lrclib,
             show_time_codes: false,
             show_inexact: true,
-            ambient_backdrop: true,
+            ambient_backdrop: false,
+            show_romanization: true,
         }
     }
 }
