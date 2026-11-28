@@ -21,8 +21,11 @@ Read [SPEC.md](SPEC.md) for product/technical architecture and [DESIGN.md](DESIG
 
 ```text
 src/
+├── assets/
+│   ├── brand/            # Master brand vectors (Berkanan rune SVGs) + 1024px source PNG
+│   └── fonts/            # Offline Clash Display & Satoshi variable woff2 + ITF license
 ├── components/
-│   ├── ui/               # Design-system primitives (Button, Card, MediaCover, Switch, etc.)
+│   ├── ui/               # Design-system v2 primitives (Button, Select, MediaCard, AsciiField, etc.)
 │   ├── layout/           # Window chrome & navigation (TitleBar, Sidebar)
 │   ├── player/           # PlayerBar, QueueDrawer, VolumeHud, SponsorBlockToast
 │   └── overlays/         # Full-stage overlays & modals (LyricsStage, AuthModal)
@@ -31,17 +34,19 @@ src/
 ├── lib/                  # Typed Tauri IPC wrappers + helpers + tests
 └── types/                # TypeScript interfaces mirroring src-tauri/src/{models,config}.rs
 
-src-tauri/src/
-├── audio/                # Pure-Rust audio engine, HTTP range MediaSource, 64-bit Biquad EQ DSP
-├── auth/                 # Default-browser Google Device OAuth + Windows Credential Manager cache
-├── platform/             # Windows SMTC (souvlaki) & System Tray integration
-├── plugins/              # 7 curated plugins (discord, do_not_track, lyrics/, precise_volume, sponsorblock)
-├── ytm/                  # 4-tier audio stream resolver, InnerTube browse/search, OAuth library sync
-├── commands.rs           # Tauri IPC command handlers + validation boundaries
-├── config.rs             # Persistent JSON configuration schema & built-in EQ presets
-├── models.rs             # Shared serializable structs
-├── state.rs              # SharedAppState & PlaybackGeneration guards
-└── lib.rs                # App bootstrap, event wiring, window/tray lifecycle
+src-tauri/
+├── icons/                # 6 active Tauri runtime, installer, and system tray icons
+└── src/
+    ├── audio/            # Pure-Rust audio engine, HTTP range MediaSource, 64-bit Biquad EQ DSP
+    ├── auth/             # Ephemeral WebView2 + Cookie auth + Windows Credential Manager cache
+    ├── platform/         # Windows SMTC (souvlaki) & System Tray integration
+    ├── plugins/          # Curated plugins (discord, do_not_track, lyrics/, precise_volume, sponsorblock)
+    ├── ytm/              # Multi-tier audio stream resolver, InnerTube WEB_REMIX browse/search/radio
+    ├── commands.rs       # Tauri IPC command handlers + validation boundaries
+    ├── config.rs         # Persistent JSON configuration schema & built-in EQ presets
+    ├── models.rs         # Shared serializable structs
+    ├── state.rs          # SharedAppState & PlaybackGeneration guards
+    └── lib.rs            # App bootstrap, event wiring, window/tray lifecycle
 ```
 
 ## Non-Negotiable Architecture & Security Invariants
