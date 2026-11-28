@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Minus,
@@ -8,21 +8,32 @@ import {
   ShieldCheck,
   LogIn,
   User,
-  Search,
   PanelLeftClose,
   PanelLeftOpen,
 } from 'lucide-react';
-import { Badge, Button, IconButton, Text } from '@/components/ui';
+import {
+  Badge,
+  BragiMark,
+  Button,
+  Heading,
+  IconButton,
+  SearchField,
+} from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
 
 export function TitleBar() {
   const auth = useAppStore((s) => s.auth);
   const config = useAppStore((s) => s.config);
+  const activeTab = useAppStore((s) => s.activeTab);
+  const searchQuery = useAppStore((s) => s.searchQuery);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const setAuthModalOpen = useAppStore((s) => s.setAuthModalOpen);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
+  const setSearchQuery = useAppStore((s) => s.setSearchQuery);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -30,20 +41,15 @@ export function TitleBar() {
     void win.isMaximized().then(setMaximized).catch(() => {});
   }, []);
 
-  // Instant Ctrl+K global search shortcut (zero animation per Emil Kowalski's 100+/day rule)
+  // Instant Ctrl+K global search shortcut (zero animation — DESIGN.md §6)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setLyricsOpen(false);
         setActiveTab('search');
-        requestAnimationFrame(() => {
-          const input = document.getElementById('bragi-search-input');
-          if (input instanceof HTMLInputElement) {
-            input.focus();
-            input.select();
-          }
-        });
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -63,98 +69,86 @@ export function TitleBar() {
   return (
     <header
       data-tauri-drag-region
-      className="h-11 shrink-0 bg-bg-deep border-b border-border-hairline px-3 grid grid-cols-[1fr_auto_1fr] items-center select-none"
+      className="h-12 shrink-0 bg-bg-deep px-3 grid grid-cols-[1fr_minmax(220px,440px)_1fr] items-center gap-3 select-none"
     >
-      {/* Left: Sidebar Toggle + Brand mark */}
-      <div data-tauri-drag-region className="flex items-center gap-2">
+      {/* Left: Sidebar toggle + Berkanan mark + Brand + Private badge */}
+      <div data-tauri-drag-region className="flex items-center gap-2.5 min-w-0">
         <IconButton
-          label={sidebarCollapsed ? 'Show Navigation (Ctrl+B)' : 'Hide Navigation (Ctrl+B)'}
+          label={sidebarCollapsed ? 'Show sidebar (Ctrl+B)' : 'Hide sidebar (Ctrl+B)'}
           size="sm"
-          active={!sidebarCollapsed}
           onClick={toggleSidebar}
         >
           {sidebarCollapsed ? (
-            <PanelLeftOpen size={15} strokeWidth={1.75} />
+            <PanelLeftOpen size={16} strokeWidth={1.75} />
           ) : (
-            <PanelLeftClose size={15} strokeWidth={1.75} />
+            <PanelLeftClose size={16} strokeWidth={1.75} />
           )}
         </IconButton>
-        <span
-          aria-hidden="true"
-          className="h-5 w-5 rounded-md bg-bg-card border border-accent/40 flex items-center justify-center font-mono text-[11px] font-semibold text-accent shrink-0"
-        >
-          ᚫ
-        </span>
-        <Text as="span" size="sm" weight="semibold" tone="primary">
+        <BragiMark size={18} />
+        <Heading level={3} className="select-none">
           Bragi
-        </Text>
+        </Heading>
         {dntEnabled && (
           <Badge variant="moss">
-            <ShieldCheck size={11} strokeWidth={1.75} />
+            <ShieldCheck size={12} strokeWidth={1.75} />
             Private
           </Badge>
         )}
       </div>
 
-      {/* Center: Quiet Search (Ctrl+K) trigger */}
-      <button
-        type="button"
-        onClick={() => {
+      {/* Center: Live SearchField (32px tall, up to 440px wide, Ctrl K) */}
+      <SearchField
+        ref={searchInputRef}
+        id="bragi-search-input"
+        compact
+        shortcut="Ctrl K"
+        aria-label="Search YouTube Music"
+        placeholder="Search songs, albums, artists..."
+        value={searchQuery}
+        onFocus={() => {
           setLyricsOpen(false);
-          setActiveTab('search');
-          requestAnimationFrame(() => {
-            document.getElementById('bragi-search-input')?.focus();
-          });
+          if (activeTab !== 'search') setActiveTab('search');
         }}
-        className="bragi-pressable h-7 w-64 rounded-lg bg-bg-card border border-border-hairline hover:border-border-strong hover:bg-bg-raised px-2.5 flex items-center justify-between gap-2 cursor-pointer"
-      >
-        <span className="flex items-center gap-2 min-w-0">
-          <Search size={13} strokeWidth={1.75} className="text-ink-muted shrink-0" />
-          <Text as="span" size="xs" tone="muted" truncate>
-            Search songs, albums, artists...
-          </Text>
-        </span>
-        <kbd className="font-mono text-[10px] text-ink-muted bg-bg-deep border border-border-hairline rounded-sm px-1.5 py-0.5 shrink-0">
-          Ctrl K
-        </kbd>
-      </button>
+        onChange={(e) => {
+          setSearchQuery(e.target.value);
+          setLyricsOpen(false);
+          if (activeTab !== 'search') setActiveTab('search');
+        }}
+        onClear={() => {
+          setSearchQuery('');
+          searchInputRef.current?.focus();
+        }}
+        containerClassName="w-full"
+      />
 
       {/* Right: Account & Windows chrome */}
-      <div className="flex items-center justify-end gap-1.5">
+      <div data-tauri-drag-region className="flex items-center justify-end gap-1.5">
         {auth.is_logged_in ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setAuthModalOpen(true)}
-          >
+          <Button variant="ghost" size="sm" onClick={() => setAuthModalOpen(true)}>
             {auth.avatar_url ? (
               <img
                 src={auth.avatar_url}
                 alt={auth.account_name ?? 'Account'}
-                className="h-4 w-4 rounded-full object-cover shrink-0"
+                className="h-5 w-5 rounded-full object-cover shrink-0"
               />
             ) : (
-              <User size={13} strokeWidth={1.75} className="shrink-0" />
+              <User size={14} strokeWidth={1.75} className="shrink-0" />
             )}
-            <span className="max-w-[130px] truncate">
-              {auth.account_name ?? 'Google Account'}
+            <span className="max-w-[120px] truncate">
+              {auth.account_name ?? 'Account'}
             </span>
           </Button>
         ) : (
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setAuthModalOpen(true)}
-          >
-            <LogIn size={13} strokeWidth={1.75} />
+          <Button variant="secondary" size="sm" onClick={() => setAuthModalOpen(true)}>
+            <LogIn size={14} strokeWidth={1.75} />
             Sign in
           </Button>
         )}
 
-        <div className="h-4 w-px bg-border-hairline mx-1" aria-hidden="true" />
+        <div className="h-4 w-px bg-hairline mx-1" aria-hidden="true" />
 
         <IconButton label="Minimize" size="sm" onClick={handleMinimize}>
-          <Minus size={14} strokeWidth={1.75} />
+          <Minus size={15} strokeWidth={1.75} />
         </IconButton>
         <IconButton
           label={maximized ? 'Restore' : 'Maximize'}
@@ -162,18 +156,13 @@ export function TitleBar() {
           onClick={handleToggleMax}
         >
           {maximized ? (
-            <Copy size={12} strokeWidth={1.75} />
+            <Copy size={13} strokeWidth={1.75} />
           ) : (
-            <Square size={12} strokeWidth={1.75} />
+            <Square size={13} strokeWidth={1.75} />
           )}
         </IconButton>
-        <IconButton
-          label="Close"
-          variant="danger"
-          size="sm"
-          onClick={handleClose}
-        >
-          <X size={14} strokeWidth={1.75} />
+        <IconButton label="Close" variant="danger" size="sm" onClick={handleClose}>
+          <X size={15} strokeWidth={1.75} />
         </IconButton>
       </div>
     </header>

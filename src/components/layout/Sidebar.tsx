@@ -6,7 +6,7 @@ import {
   Settings,
   Disc3,
 } from 'lucide-react';
-import { NavItem, Text, Badge } from '@/components/ui';
+import { Badge, Mono, NavItem, Text } from '@/components/ui';
 import { useAppStore, type NavTab } from '@/stores/appStore';
 
 export function Sidebar() {
@@ -21,66 +21,59 @@ export function Sidebar() {
   const eqActive = Boolean(config?.equalizer.enabled && !config?.equalizer.bypass);
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: string }[] = [
-    { id: 'home', label: 'Home', icon: <Compass size={16} strokeWidth={1.75} /> },
-    { id: 'search', label: 'Search', icon: <Search size={16} strokeWidth={1.75} /> },
-    { id: 'library', label: 'Library', icon: <Library size={16} strokeWidth={1.75} /> },
+    { id: 'home', label: 'Home', icon: <Compass size={18} strokeWidth={1.75} /> },
+    { id: 'search', label: 'Search', icon: <Search size={18} strokeWidth={1.75} /> },
+    { id: 'library', label: 'Library', icon: <Library size={18} strokeWidth={1.75} /> },
     {
       id: 'equalizer',
-      label: 'Equalizer Studio',
-      icon: <SlidersHorizontal size={16} strokeWidth={1.75} />,
+      label: 'Equalizer',
+      icon: <SlidersHorizontal size={18} strokeWidth={1.75} />,
       badge: eqActive ? config?.equalizer.active_preset : 'Off',
     },
     {
       id: 'settings',
-      label: 'Settings & Plugins',
-      icon: <Settings size={16} strokeWidth={1.75} />,
+      label: 'Settings',
+      icon: <Settings size={18} strokeWidth={1.75} />,
       badge: 'Ctrl ,',
     },
   ];
 
   return (
-    <aside className="w-[228px] shrink-0 bg-bg-deep border-r border-border-hairline flex flex-col justify-between p-3">
-      <div>
-        <div className="px-3 pb-2">
-          <Text as="span" size="xs" tone="muted" weight="medium">
-            Navigation
-          </Text>
-        </div>
-        <nav aria-label="Main navigation" className="space-y-1">
-          {navItems.map((item) => (
-            <NavItem
-              key={item.id}
-              active={activeTab === item.id}
-              icon={item.icon}
-              badge={item.badge}
-              onClick={() => setActiveTab(item.id)}
-            >
-              {item.label}
-            </NavItem>
-          ))}
-        </nav>
-      </div>
+    <aside className="w-[232px] shrink-0 bg-bg-deep flex flex-col justify-between p-3">
+      <nav aria-label="Main navigation" className="space-y-1">
+        {navItems.map((item) => (
+          <NavItem
+            key={item.id}
+            active={activeTab === item.id}
+            icon={item.icon}
+            badge={item.badge}
+            onClick={() => setActiveTab(item.id)}
+          >
+            {item.label}
+          </NavItem>
+        ))}
+      </nav>
 
-      {/* Compact Audio Engine status pinned cleanly at footer */}
-      <div className="rounded-xl bg-bg-card bragi-surface p-3 space-y-1.5">
+      {/* Compact Audio engine status card (DESIGN.md §8) */}
+      <div className="rounded-lg bg-bg-card bragi-surface p-3.5 space-y-1.5">
         <div className="flex items-center justify-between gap-2">
           <Text as="span" size="xs" tone="muted" weight="medium">
-            Audio Engine
+            Audio engine
           </Text>
           <Badge variant={player.active_stream ? 'accent' : 'neutral'} mono>
             <Disc3
-              size={10}
+              size={11}
               strokeWidth={1.75}
               className={player.is_playing ? 'animate-spin' : ''}
             />
             {player.active_stream ? player.active_stream.codec : 'Idle'}
           </Badge>
         </div>
-        <Text as="p" size="xs" tone="secondary" mono truncate>
+        <Mono as="div" tone="secondary" className="truncate">
           {player.active_stream
             ? `${player.active_stream.bitrate_kbps} kbps · ${(player.active_stream.sample_rate / 1000).toFixed(1)} kHz`
-            : 'Pure-Rust Symphonia DSP'}
-        </Text>
+            : 'Ready'}
+        </Mono>
       </div>
     </aside>
   );

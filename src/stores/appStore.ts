@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { listen } from '@tauri-apps/api/event';
-import { bragiApi } from '@/lib/tauri';
+import { bragiApi, type LibraryData } from '@/lib/tauri';
 import type {
   AppConfig,
   AuthState,
@@ -37,8 +37,14 @@ interface AppStore {
 
   homeShelves: HomeShelf[];
   homeLoading: boolean;
+  homeSyncError: string | null;
   activeCollection: CollectionDetail | null;
   collectionLoading: boolean;
+
+  libraryData: LibraryData | null;
+  libraryLoading: boolean;
+
+  searchQuery: string;
 
   lyrics: LyricsResult | null;
   lyricsLoading: boolean;
@@ -55,8 +61,11 @@ interface AppStore {
   setUiZoom: (zoom: number, showHud?: boolean) => void;
   stepUiZoom: (delta: number) => void;
   resetUiZoom: () => void;
+  setSearchQuery: (query: string) => void;
+  dismissHomeSyncError: () => void;
 
   loadHome: (force?: boolean) => Promise<void>;
+  loadLibrary: (force?: boolean) => Promise<void>;
   openCollection: (id: string, kind: string) => Promise<void>;
   closeCollection: () => void;
 
@@ -159,8 +168,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   homeShelves: [],
   homeLoading: false,
+  homeSyncError: null,
   activeCollection: null,
   collectionLoading: false,
+
+  libraryData: null,
+  libraryLoading: false,
+
+  searchQuery: '',
 
   lyrics: null,
   lyricsLoading: false,
@@ -216,6 +231,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     await listen<AuthState>('auth:state-changed', (ev) => {
       set({ auth: ev.payload });
       void get().loadHome(true);
+      void get().loadLibrary(true);
     });
 
     await listen<number>('volume:hud', (ev) => {
@@ -255,6 +271,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
 
     void get().loadHome();
+    void get().loadLibrary();
   },
 
   setActiveTab: (tab) => set({ activeTab: tab, activeCollection: null }),
@@ -294,15 +311,33 @@ export const useAppStore = create<AppStore>((set, get) => ({
   resetUiZoom: () => {
     get().setUiZoom(1, true);
   },
+  setSearchQuery: (query) => set({ searchQuery: query }),
+  dismissHomeSyncError: () => set({ homeSyncError: null }),
 
   loadHome: async (force = false) => {
     if (!force && get().homeShelves.length > 0) return;
-    set({ homeLoading: true });
+    set({ homeLoading: true, homeSyncError: null });
     try {
       const shelves = await bragiApi.getHomeFeed();
       set({ homeShelves: shelves });
+    } catch {
+      set({ homeSyncError: 'Could not refresh home recommendations.' });
     } finally {
       set({ homeLoading: false });
+    }
+  },
+
+  loadLibrary: async (force = false) => {
+    if (!force && get().libraryData !== null) return;
+    if (typeof bragiApi.getLibraryData !== 'function') return;
+    set({ libraryLoading: true });
+    try {
+      const data = await bragiApi.getLibraryData();
+      set({ libraryData: data });
+    } catch {
+      // keep existing library data on transient failure
+    } finally {
+      set({ libraryLoading: false });
     }
   },
 
@@ -350,7 +385,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } else if (nextIdx >= player.queue.length) {
       if (player.repeat_mode === 'all') {
         nextIdx = 0;
-      } else {
+      } else if (get().config?.general.auto_discover_radio ?? true) {
         // Infinite YouTube Music Auto-Discover Radio when reaching the end of Up Next
         try {
           const expanded = await bragiApi.loadMoreRadio();
@@ -360,6 +395,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         } catch {
           return;
         }
+      } else {
+        return;
       }
     }
     const target = player.queue[nextIdx];

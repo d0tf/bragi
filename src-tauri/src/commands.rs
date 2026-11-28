@@ -520,8 +520,9 @@ pub async fn play_track(
                 .update_track(enriched_track.clone(), true, 0.0, resolved_dur);
 
             // Infinite YouTube Music Auto-Discover Radio:
-            // Whenever 4 or fewer tracks remain in Up Next, automatically discover & append fresh related tracks!
-            let radio_seed = {
+            // Whenever 4 or fewer tracks remain in Up Next (and auto-discover is enabled), append related tracks.
+            let auto_discover = state.config.lock().general.auto_discover_radio;
+            let radio_seed = if auto_discover {
                 let ps = state.player_state.lock();
                 let remaining = ps.queue.len().saturating_sub(ps.queue_index + 1);
                 if remaining <= 4 {
@@ -532,6 +533,8 @@ pub async fn play_track(
                 } else {
                     None
                 }
+            } else {
+                None
             };
             if let Some(seed_vid) = radio_seed {
                 let st = state.inner().clone();
