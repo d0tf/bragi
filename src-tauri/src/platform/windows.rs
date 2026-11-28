@@ -87,7 +87,9 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
         &[&show_item, &sep1, &play_item, &next_item, &prev_item, &sep2, &quit_item],
     )?;
 
-    let icon = app.default_window_icon().cloned();
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../../icons/bragi-tray-32.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned());
 
     let mut builder = TrayIconBuilder::with_id("bragi-tray")
         .tooltip("Bragi")
