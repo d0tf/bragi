@@ -166,6 +166,7 @@ pub async fn start_ytm_webview_login(
         .inner_size(520.0, 700.0)
         .center()
         .data_directory(profile_dir)
+        .on_navigation(|url| crate::auth::is_allowed_login_navigation_url(url))
         .build()
         .map_err(|e| format!("Failed to open YouTube Music sign-in window: {e}"))?;
 
@@ -184,6 +185,7 @@ pub async fn start_ytm_webview_login(
             }
             let Some(win) = app_h.get_webview_window(YTM_LOGIN_WINDOW_LABEL) else {
                 let _ = app_h.emit("auth:webview-closed", ());
+                st.auth.purge_webview_profile_dir().await;
                 return;
             };
 
@@ -224,12 +226,14 @@ pub async fn start_ytm_webview_login(
                 Ok(auth_state) => {
                     let _ = win.destroy();
                     let _ = app_h.emit("auth:state-changed", auth_state);
+                    st.auth.purge_webview_profile_dir().await;
                     return;
                 }
                 Err(e) if e.starts_with("Failed to store session") => {
                     tracing::error!("YouTube Music popup sign-in storage failed: {e}");
                     let _ = win.destroy();
                     let _ = app_h.emit("auth:webview-error", e);
+                    st.auth.purge_webview_profile_dir().await;
                     return;
                 }
                 Err(e) => {
@@ -251,6 +255,10 @@ pub async fn cancel_ytm_login(
     if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
         let _ = win.destroy();
     }
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        st.auth.purge_webview_profile_dir().await;
+    });
     Ok(())
 }
 
@@ -263,6 +271,10 @@ pub async fn login_with_cookie(
     let generation = state.auth.next_login_generation();
     if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
         let _ = win.destroy();
+        let st = state.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            st.auth.purge_webview_profile_dir().await;
+        });
     }
     let auth_state = state
         .auth
@@ -456,6 +468,10 @@ pub async fn play_track(
     queue: Option<Vec<TrackItem>>,
     queue_index: Option<usize>,
 ) -> Result<PlayerStateSnapshot, String> {
+    if !ytm::is_valid_youtube_id(&track.video_id) {
+        return Err("Invalid YouTube video ID".into());
+    }
+
     // Advance generation and update queue immediately
     let generation = {
         let mut ps = state.player_state.lock();
@@ -932,6 +948,9 @@ pub async fn switch_audio_quality(
     };
 
     if let Some(track) = track_opt {
+        if !ytm::is_valid_youtube_id(&track.video_id) {
+            return Err("Invalid YouTube video ID".into());
+        }
         let is_logged_in = state.auth.get_state().await.is_logged_in;
         let q_cfg = state.config.lock().quality_changer.clone();
         let stream_res = ytm::resolve_audio_streams(
@@ -1011,6 +1030,9 @@ pub async fn get_synced_lyrics(
     duration_secs: u32,
     forced_provider: Option<LyricsProviderId>,
 ) -> Result<Option<LyricsResult>, String> {
+    if !ytm::is_valid_youtube_id(&video_id) {
+        return Err("Invalid YouTube video ID".into());
+    }
     let (lyrics_cfg, dnt_cfg) = {
         let cfg = state.config.lock();
         (cfg.synced_lyrics.clone(), cfg.do_not_track.clone())
