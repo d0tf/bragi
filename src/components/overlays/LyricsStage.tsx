@@ -3,10 +3,14 @@ import {
   X,
   SkipBack,
   SkipForward,
-  ArrowDown,
+  Shuffle,
+  Repeat,
+  Repeat1,
+  LocateFixed,
   RefreshCw,
   MicVocal,
   Music,
+  Heart,
 } from 'lucide-react';
 import {
   Badge,
@@ -26,21 +30,27 @@ import { useAppStore } from '@/stores/appStore';
 import type { LyricLine, LyricsProviderId } from '@/types/bragi';
 
 /**
- * Full-stage Karaoke & Lyrics overlay (DESIGN.md v2).
- * - Strictly 2 providers (LRCLIB & YouTube Music), neutral source selector.
- * - Restored karaoke active-line slide/scale & playback bar; true word-by-word sweep when Enhanced LRC exists.
- * - Wave AsciiField confined strictly to the left column so lyrics on the right remain 100% clear.
+ * Full-stage Now Playing & Karaoke Lyrics overlay (DESIGN.md v2).
+ * - Supports both Cover-only showcase (`stageMode === 'cover'`) and two-column Lyrics (`stageMode === 'lyrics'`).
+ * - Strictly 2 lyrics providers (LRCLIB & YouTube Music), neutral source/view switchers.
+ * - Wave AsciiField stays clear of readable text (bottom left in lyrics mode, bottom band in cover mode).
  */
 export function LyricsStage() {
   const open = useAppStore((s) => s.lyricsOpen);
+  const stageMode = useAppStore((s) => s.stageMode);
   const setOpen = useAppStore((s) => s.setLyricsOpen);
+  const openStage = useAppStore((s) => s.openStage);
   const player = useAppStore((s) => s.player);
   const config = useAppStore((s) => s.config);
+  const libraryData = useAppStore((s) => s.libraryData);
   const lyrics = useAppStore((s) => s.lyrics);
   const lyricsLoading = useAppStore((s) => s.lyricsLoading);
   const loadLyrics = useAppStore((s) => s.loadLyrics);
   const seekTo = useAppStore((s) => s.seekTo);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
+  const toggleLikeTrack = useAppStore((s) => s.toggleLikeTrack);
+  const toggleShuffle = useAppStore((s) => s.toggleShuffle);
+  const cycleRepeat = useAppStore((s) => s.cycleRepeat);
   const playNext = useAppStore((s) => s.playNext);
   const playPrev = useAppStore((s) => s.playPrev);
 
@@ -56,6 +66,11 @@ export function LyricsStage() {
   const track = player.current_track;
   const showTimeCodes = config?.synced_lyrics.show_time_codes ?? false;
 
+  const isLiked = useMemo(() => {
+    if (!track || !libraryData) return false;
+    return libraryData.liked_tracks.some((t) => t.video_id === track.video_id);
+  }, [track, libraryData]);
+
   useEffect(() => {
     const posMs = player.position_secs * 1000;
     anchorRef.current = { posMs, wallMs: performance.now() };
@@ -68,7 +83,7 @@ export function LyricsStage() {
   );
 
   useEffect(() => {
-    if (!open || !player.is_playing || !hasWordSync) return;
+    if (!open || stageMode !== 'lyrics' || !player.is_playing || !hasWordSync) return;
     let rafId = 0;
     const step = () => {
       const elapsed = Math.min(250, Math.max(0, performance.now() - anchorRef.current.wallMs));
@@ -77,7 +92,7 @@ export function LyricsStage() {
     };
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [open, player.is_playing, hasWordSync]);
+  }, [open, stageMode, player.is_playing, hasWordSync]);
 
   const currentMs = hasWordSync ? interpolatedMs : player.position_secs * 1000;
 
@@ -125,9 +140,9 @@ export function LyricsStage() {
   };
 
   useEffect(() => {
-    if (!open || userScrolled || activeIndex < 0) return;
+    if (!open || stageMode !== 'lyrics' || userScrolled || activeIndex < 0) return;
     scrollToActive(true);
-  }, [open, activeIndex, userScrolled]);
+  }, [open, stageMode, activeIndex, userScrolled]);
 
   useEffect(() => {
     setUserScrolled(false);
@@ -160,27 +175,59 @@ export function LyricsStage() {
 
   const plainLines = lyrics?.plain_text ? lyrics.plain_text.split(/\r?\n/) : [];
 
+  const seekSlider = (
+    <div className="space-y-1.5 w-full">
+      <div className="group relative h-4 flex items-center cursor-pointer">
+        <div className="w-full h-1 group-hover:h-1.5 rounded-full bg-bg-raised overflow-hidden transition-[height] duration-150">
+          <div style={{ width: `${progressPct}%` }} className="h-full bg-accent rounded-full" />
+        </div>
+        <input
+          type="range"
+          aria-label="Seek position"
+          min={0}
+          max={hasDuration ? duration : 1}
+          step={0.1}
+          value={hasDuration ? currentPos : 0}
+          disabled={!hasDuration}
+          onChange={(e) => setDraggingSeek(Number(e.target.value))}
+          onMouseUp={(e) => {
+            const v = Number((e.target as HTMLInputElement).value);
+            setDraggingSeek(null);
+            void seekTo(v);
+          }}
+          onKeyUp={(e) => {
+            const v = Number((e.target as HTMLInputElement).value);
+            setDraggingSeek(null);
+            void seekTo(v);
+          }}
+          className="bragi-range absolute inset-0 w-full opacity-0 cursor-pointer"
+        />
+      </div>
+      <div className="flex items-center justify-between">
+        <Mono tone="muted">{formatTime(currentPos)}</Mono>
+        <Mono tone="muted">{hasDuration ? formatTime(duration) : '--:--'}</Mono>
+      </div>
+    </div>
+  );
+
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Lyrics stage"
+      aria-label={stageMode === 'cover' ? 'Now playing cover stage' : 'Lyrics stage'}
       className="bragi-stage-enter fixed inset-x-0 top-12 bottom-20 z-30 bg-bg-canvas overflow-hidden flex"
     >
-      {/* Top-right tools: neutral source selector · reload · close */}
+      {/* Top-right tools: Cover | Lyrics mode switch · provider switch (lyrics mode) · reload · close */}
       <div className="absolute top-4 right-5 z-20 flex items-center gap-2">
         <div className="inline-flex items-center rounded-md bg-bg-card bragi-surface p-0.5 h-9">
-          {(['lrclib', 'ytmusic'] as LyricsProviderId[]).map((pid) => {
-            const active = (lyrics?.provider ?? selectedProvider) === pid;
+          {(['cover', 'lyrics'] as const).map((mode) => {
+            const active = stageMode === mode;
             return (
               <button
-                key={pid}
+                key={mode}
                 type="button"
                 aria-pressed={active}
-                onClick={() => {
-                  setSelectedProvider(pid);
-                  void loadLyrics(pid);
-                }}
+                onClick={() => openStage(mode)}
                 className={`bragi-pressable h-8 px-3 rounded-sm cursor-pointer ${
                   active
                     ? 'bg-bg-hover text-ink-primary'
@@ -193,23 +240,62 @@ export function LyricsStage() {
                   weight="medium"
                   tone={active ? 'primary' : 'secondary'}
                 >
-                  {pid === 'lrclib' ? 'LRCLIB' : 'YouTube Music'}
+                  {mode === 'cover' ? 'Cover' : 'Lyrics'}
                 </Text>
               </button>
             );
           })}
         </div>
 
-        <IconButton
-          label="Reload lyrics"
-          variant="raised"
-          onClick={() => void loadLyrics(selectedProvider ?? lyrics?.provider ?? null)}
-        >
-          <RefreshCw size={15} strokeWidth={1.75} className={lyricsLoading ? 'animate-spin' : ''} />
-        </IconButton>
+        {stageMode === 'lyrics' && (
+          <>
+            <div className="inline-flex items-center rounded-md bg-bg-card bragi-surface p-0.5 h-9">
+              {(['lrclib', 'ytmusic'] as LyricsProviderId[]).map((pid) => {
+                const active = (lyrics?.provider ?? selectedProvider) === pid;
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setSelectedProvider(pid);
+                      void loadLyrics(pid);
+                    }}
+                    className={`bragi-pressable h-8 px-3 rounded-sm cursor-pointer ${
+                      active
+                        ? 'bg-bg-hover text-ink-primary'
+                        : 'text-ink-secondary hover:text-ink-primary'
+                    }`}
+                  >
+                    <Text
+                      as="span"
+                      size="xs"
+                      weight="medium"
+                      tone={active ? 'primary' : 'secondary'}
+                    >
+                      {pid === 'lrclib' ? 'LRCLIB' : 'YouTube Music'}
+                    </Text>
+                  </button>
+                );
+              })}
+            </div>
+
+            <IconButton
+              label="Reload lyrics"
+              variant="raised"
+              onClick={() => void loadLyrics(selectedProvider ?? lyrics?.provider ?? null)}
+            >
+              <RefreshCw
+                size={15}
+                strokeWidth={1.75}
+                className={lyricsLoading ? 'animate-spin' : ''}
+              />
+            </IconButton>
+          </>
+        )}
 
         <IconButton
-          label="Close lyrics"
+          label={stageMode === 'cover' ? 'Close now playing' : 'Close lyrics'}
           variant="raised"
           onClick={() => setOpen(false)}
         >
@@ -217,67 +303,56 @@ export function LyricsStage() {
         </IconButton>
       </div>
 
-      {/* Left Column: Art + metadata + transport + confined bottom wave AsciiField */}
-      <div className="relative z-10 w-[400px] lg:w-[440px] shrink-0 flex flex-col items-center justify-center p-10 border-r border-hairline overflow-hidden">
-        <div className="absolute inset-x-0 bottom-0 h-[160px] pointer-events-none z-0">
-          <AsciiField mode="wave" mask="bottom" />
-        </div>
-
-        <div className="relative z-10 w-full max-w-[320px] space-y-5">
-          <MediaCover
-            src={track.thumbnail_url}
-            alt={track.title}
-            iconSize={48}
-            loading="eager"
-            className="w-full aspect-square rounded-xl bragi-floating"
-          />
-
-          <div className="space-y-1">
-            <Heading level={1} className="truncate">
-              {track.title}
-            </Heading>
-            <Text size="md" tone="secondary" truncate>
-              {track.album ? `${track.artist} · ${track.album}` : track.artist}
-            </Text>
+      {stageMode === 'cover' ? (
+        /* Full-Page Cover-Only Now Playing Stage */
+        <div className="relative flex-1 flex flex-col items-center justify-center p-10 overflow-hidden">
+          <div className="absolute inset-x-0 bottom-0 h-[150px] pointer-events-none z-0">
+            <AsciiField mode="wave" mask="bottom" />
           </div>
 
-          <div className="space-y-1.5">
-            <div className="group relative h-4 flex items-center cursor-pointer">
-              <div className="w-full h-1 group-hover:h-1.5 rounded-full bg-bg-raised overflow-hidden transition-[height] duration-150">
-                <div style={{ width: `${progressPct}%` }} className="h-full bg-accent rounded-full" />
+          <div className="relative z-10 w-full max-w-[380px] flex flex-col items-center space-y-6">
+            <MediaCover
+              src={track.thumbnail_url}
+              alt={track.title}
+              iconSize={64}
+              loading="eager"
+              className="w-full max-w-[340px] aspect-square rounded-xl bragi-floating"
+            />
+
+            <div className="w-full flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <Heading level={1} className="truncate">
+                  {track.title}
+                </Heading>
+                <Text size="md" tone="secondary" truncate>
+                  {track.album ? `${track.artist} · ${track.album}` : track.artist}
+                </Text>
               </div>
-              <input
-                type="range"
-                aria-label="Seek position"
-                min={0}
-                max={hasDuration ? duration : 1}
-                step={0.1}
-                value={hasDuration ? currentPos : 0}
-                disabled={!hasDuration}
-                onChange={(e) => setDraggingSeek(Number(e.target.value))}
-                onMouseUp={(e) => {
-                  const v = Number((e.target as HTMLInputElement).value);
-                  setDraggingSeek(null);
-                  void seekTo(v);
-                }}
-                onKeyUp={(e) => {
-                  const v = Number((e.target as HTMLInputElement).value);
-                  setDraggingSeek(null);
-                  void seekTo(v);
-                }}
-                className="bragi-range absolute inset-0 w-full opacity-0 cursor-pointer"
-              />
+              <IconButton
+                label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
+                pressed={isLiked}
+                onClick={() => void toggleLikeTrack(track)}
+              >
+                <Heart
+                  size={18}
+                  fill={isLiked ? 'currentColor' : 'none'}
+                  strokeWidth={isLiked ? 0 : 1.75}
+                />
+              </IconButton>
             </div>
-            <div className="flex items-center justify-between">
-              <Mono tone="muted">{formatTime(currentPos)}</Mono>
-              <Mono tone="muted">{hasDuration ? formatTime(duration) : '--:--'}</Mono>
-            </div>
-          </div>
 
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            {seekSlider}
+
+            <div className="flex items-center justify-center gap-3">
+              <IconButton
+                label="Shuffle"
+                pressed={player.shuffle}
+                onClick={() => void toggleShuffle()}
+              >
+                <Shuffle size={18} strokeWidth={1.75} />
+              </IconButton>
               <IconButton label="Previous" variant="raised" onClick={() => void playPrev()}>
-                <SkipBack size={18} strokeWidth={1.75} />
+                <SkipBack size={19} strokeWidth={1.75} />
               </IconButton>
               <PlayButton
                 size="md"
@@ -286,166 +361,239 @@ export function LyricsStage() {
                 onClick={() => void togglePlayPause()}
               />
               <IconButton label="Next" variant="raised" onClick={() => void playNext()}>
-                <SkipForward size={18} strokeWidth={1.75} />
+                <SkipForward size={19} strokeWidth={1.75} />
+              </IconButton>
+              <IconButton
+                label={`Repeat: ${player.repeat_mode}`}
+                pressed={player.repeat_mode !== 'off'}
+                onClick={() => void cycleRepeat()}
+              >
+                {player.repeat_mode === 'one' ? (
+                  <Repeat1 size={18} strokeWidth={1.75} />
+                ) : (
+                  <Repeat size={18} strokeWidth={1.75} />
+                )}
               </IconButton>
             </div>
-
-            {lyrics && (
-              <Badge variant={lyrics.synced ? 'accent' : 'neutral'}>
-                {hasWordSync
-                  ? 'Word-synced'
-                  : lyrics.synced
-                    ? 'Line-synced'
-                    : 'Plain lyrics'}
-              </Badge>
-            )}
           </div>
         </div>
-      </div>
-
-      {/* Right Column: Clean distraction-free Karaoke Lyrics */}
-      <div className="relative z-10 flex-1 min-w-0 flex flex-col">
-        {lyricsLoading ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3">
-            <span className="h-6 w-6 rounded-full border-2 border-accent border-t-transparent animate-spin" />
-            <Text size="sm" tone="secondary">
-              Loading lyrics...
-            </Text>
-          </div>
-        ) : !lyrics ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center">
-            <div className="h-12 w-12 rounded-lg bg-bg-card bragi-surface flex items-center justify-center text-ink-muted">
-              <MicVocal size={20} strokeWidth={1.75} />
-            </div>
-            <Heading level={3}>No lyrics found</Heading>
-            <Text size="sm" tone="secondary">
-              {selectedProvider === 'lrclib'
-                ? 'Not found on LRCLIB. Try switching to YouTube Music.'
-                : selectedProvider === 'ytmusic'
-                  ? 'Not found on YouTube Music. Try switching to LRCLIB.'
-                  : 'Checked both LRCLIB and YouTube Music.'}
-            </Text>
-          </div>
-        ) : lyrics.instrumental ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center">
-            <div className="h-12 w-12 rounded-lg bg-bg-card bragi-surface flex items-center justify-center text-accent">
-              <Music size={20} strokeWidth={1.75} />
-            </div>
-            <Heading level={2}>Instrumental track</Heading>
-            <Text size="sm" tone="secondary">
-              No vocals on this recording.
-            </Text>
-          </div>
-        ) : lyrics.synced && lyrics.lines.length > 0 ? (
-          <>
-            <div
-              ref={scrollContainerRef}
-              onScroll={handleManualScroll}
-              className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5 scroll-smooth"
-            >
-              {interludeInfo && interludeInfo.afterIndex === -1 && (
-                <InstrumentalDots progress={interludeInfo.progress} />
-              )}
-
-              {lyrics.lines.map((line, idx) => {
-                const isActive = idx === activeIndex;
-                const distance = activeIndex === -1 ? idx + 1 : Math.abs(idx - activeIndex);
-                const isPast = activeIndex !== -1 && idx < activeIndex;
-                const isNeighbor = distance === 1;
-
-                if (line.text.trim() === '') {
-                  if (interludeInfo && interludeInfo.afterIndex === idx) {
-                    return (
-                      <div key={idx} className="py-2">
-                        <InstrumentalDots progress={interludeInfo.progress} />
-                      </div>
-                    );
-                  }
-                  return null;
-                }
-
-                const opacity = isActive
-                  ? 1
-                  : userScrolled
-                    ? 0.78
-                    : isPast
-                      ? Math.max(0.24, 0.44 - distance * 0.06)
-                      : isNeighbor
-                        ? 0.68
-                        : Math.max(0.28, 0.56 - (distance - 1) * 0.08);
-
-                return (
-                  <button
-                    key={`${line.time_ms}-${idx}`}
-                    ref={(node) => {
-                      if (node) lineRefs.current.set(idx, node);
-                      else lineRefs.current.delete(idx);
-                    }}
-                    type="button"
-                    onClick={() => {
-                      setUserScrolled(false);
-                      void seekTo(line.time_ms / 1000);
-                    }}
-                    style={{
-                      opacity,
-                      transform: isActive ? 'translateX(6px) scale(1.02)' : 'translateX(0) scale(1)',
-                      transformOrigin: 'left center',
-                    }}
-                    className={`relative block w-full text-left transition-[transform,opacity] duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-md py-1.5 pl-4 ${
-                      isActive
-                        ? 'before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-full before:bg-accent'
-                        : ''
-                    }`}
-                  >
-                    <div className="flex items-baseline gap-4">
-                      {showTimeCodes && (
-                        <Mono tone="muted" className="shrink-0">
-                          {formatTime(line.time_ms / 1000)}
-                        </Mono>
-                      )}
-                      <KaraokeLineText
-                        line={line}
-                        isActive={isActive}
-                        isNeighbor={isNeighbor}
-                        isPast={isPast}
-                        currentMs={currentMs}
-                      />
-                    </div>
-                  </button>
-                );
-              })}
+      ) : (
+        /* Two-Column Karaoke Lyrics Stage */
+        <>
+          <div className="relative z-10 w-[400px] lg:w-[440px] shrink-0 flex flex-col items-center justify-center p-10 border-r border-hairline overflow-hidden">
+            <div className="absolute inset-x-0 bottom-0 h-[160px] pointer-events-none z-0">
+              <AsciiField mode="wave" mask="bottom" />
             </div>
 
-            {userScrolled && activeIndex >= 0 && (
-              <div className="bragi-toast-enter absolute bottom-6 right-8 z-20">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => {
-                    setUserScrolled(false);
-                    scrollToActive(true);
-                  }}
+            <div className="relative z-10 w-full max-w-[320px] space-y-5">
+              <MediaCover
+                src={track.thumbnail_url}
+                alt={track.title}
+                iconSize={48}
+                loading="eager"
+                className="w-full aspect-square rounded-xl bragi-floating"
+              />
+
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <Heading level={1} className="truncate">
+                    {track.title}
+                  </Heading>
+                  <Text size="md" tone="secondary" truncate>
+                    {track.album ? `${track.artist} · ${track.album}` : track.artist}
+                  </Text>
+                </div>
+                <IconButton
+                  label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
+                  pressed={isLiked}
+                  onClick={() => void toggleLikeTrack(track)}
                 >
-                  <ArrowDown size={14} strokeWidth={1.75} />
-                  Back to live line
-                </Button>
+                  <Heart
+                    size={18}
+                    fill={isLiked ? 'currentColor' : 'none'}
+                    strokeWidth={isLiked ? 0 : 1.75}
+                  />
+                </IconButton>
+              </div>
+
+              {seekSlider}
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <IconButton label="Previous" variant="raised" onClick={() => void playPrev()}>
+                    <SkipBack size={18} strokeWidth={1.75} />
+                  </IconButton>
+                  <PlayButton
+                    size="md"
+                    playing={player.is_playing}
+                    loading={player.is_buffering}
+                    onClick={() => void togglePlayPause()}
+                  />
+                  <IconButton label="Next" variant="raised" onClick={() => void playNext()}>
+                    <SkipForward size={18} strokeWidth={1.75} />
+                  </IconButton>
+                </div>
+
+                {lyrics && (
+                  <Badge variant={lyrics.synced ? 'accent' : 'neutral'}>
+                    {hasWordSync
+                      ? 'Word-synced'
+                      : lyrics.synced
+                        ? 'Line-synced'
+                        : 'Plain lyrics'}
+                  </Badge>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Clean distraction-free Karaoke Lyrics */}
+          <div className="relative z-10 flex-1 min-w-0 flex flex-col">
+            {lyricsLoading ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-3">
+                <span className="h-6 w-6 rounded-full border-2 border-accent border-t-transparent animate-spin" />
+                <Text size="sm" tone="secondary">
+                  Loading lyrics...
+                </Text>
+              </div>
+            ) : !lyrics ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center">
+                <div className="h-12 w-12 rounded-lg bg-bg-card bragi-surface flex items-center justify-center text-ink-muted">
+                  <MicVocal size={20} strokeWidth={1.75} />
+                </div>
+                <Heading level={3}>No lyrics found</Heading>
+                <Text size="sm" tone="secondary">
+                  {selectedProvider === 'lrclib'
+                    ? 'Not found on LRCLIB. Try switching to YouTube Music.'
+                    : selectedProvider === 'ytmusic'
+                      ? 'Not found on YouTube Music. Try switching to LRCLIB.'
+                      : 'Checked both LRCLIB and YouTube Music.'}
+                </Text>
+              </div>
+            ) : lyrics.instrumental ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center">
+                <div className="h-12 w-12 rounded-lg bg-bg-card bragi-surface flex items-center justify-center text-accent">
+                  <Music size={20} strokeWidth={1.75} />
+                </div>
+                <Heading level={2}>Instrumental track</Heading>
+                <Text size="sm" tone="secondary">
+                  No vocals on this recording.
+                </Text>
+              </div>
+            ) : lyrics.synced && lyrics.lines.length > 0 ? (
+              <>
+                <div
+                  ref={scrollContainerRef}
+                  onScroll={handleManualScroll}
+                  className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5 scroll-smooth"
+                >
+                  {interludeInfo && interludeInfo.afterIndex === -1 && (
+                    <InstrumentalDots progress={interludeInfo.progress} />
+                  )}
+
+                  {lyrics.lines.map((line, idx) => {
+                    const isActive = idx === activeIndex;
+                    const distance = activeIndex === -1 ? idx + 1 : Math.abs(idx - activeIndex);
+                    const isPast = activeIndex !== -1 && idx < activeIndex;
+                    const isNeighbor = distance === 1;
+
+                    if (line.text.trim() === '') {
+                      if (interludeInfo && interludeInfo.afterIndex === idx) {
+                        return (
+                          <div key={idx} className="py-2">
+                            <InstrumentalDots progress={interludeInfo.progress} />
+                          </div>
+                        );
+                      }
+                      return null;
+                    }
+
+                    const opacity = isActive
+                      ? 1
+                      : userScrolled
+                        ? 0.78
+                        : isPast
+                          ? Math.max(0.24, 0.44 - distance * 0.06)
+                          : isNeighbor
+                            ? 0.68
+                            : Math.max(0.28, 0.56 - (distance - 1) * 0.08);
+
+                    return (
+                      <button
+                        key={`${line.time_ms}-${idx}`}
+                        ref={(node) => {
+                          if (node) lineRefs.current.set(idx, node);
+                          else lineRefs.current.delete(idx);
+                        }}
+                        type="button"
+                        onClick={() => {
+                          setUserScrolled(false);
+                          void seekTo(line.time_ms / 1000);
+                        }}
+                        style={{
+                          opacity,
+                          transform: isActive
+                            ? 'translateX(6px) scale(1.02)'
+                            : 'translateX(0) scale(1)',
+                          transformOrigin: 'left center',
+                        }}
+                        className={`relative block w-full text-left transition-[transform,opacity] duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-md py-1.5 pl-4 ${
+                          isActive
+                            ? 'before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-full before:bg-accent'
+                            : ''
+                        }`}
+                      >
+                        <div className="flex items-baseline gap-4">
+                          {showTimeCodes && (
+                            <Mono tone="muted" className="shrink-0">
+                              {formatTime(line.time_ms / 1000)}
+                            </Mono>
+                          )}
+                          <KaraokeLineText
+                            line={line}
+                            isActive={isActive}
+                            isNeighbor={isNeighbor}
+                            isPast={isPast}
+                            currentMs={currentMs}
+                          />
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {userScrolled && activeIndex >= 0 && (
+                  <div className="bragi-toast-enter absolute bottom-6 right-8 z-20">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      onClick={() => {
+                        setUserScrolled(false);
+                        scrollToActive(true);
+                      }}
+                    >
+                      <LocateFixed size={14} strokeWidth={1.75} />
+                      Back to live line
+                    </Button>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-20 space-y-3">
+                {plainLines.map((line, idx) =>
+                  line.trim() === '' ? (
+                    <div key={idx} className="h-4" aria-hidden="true" />
+                  ) : (
+                    <div key={idx}>
+                      <Lyric tone="primary">{line}</Lyric>
+                    </div>
+                  ),
+                )}
               </div>
             )}
-          </>
-        ) : (
-          <div className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-20 space-y-3">
-            {plainLines.map((line, idx) =>
-              line.trim() === '' ? (
-                <div key={idx} className="h-4" aria-hidden="true" />
-              ) : (
-                <div key={idx}>
-                  <Lyric tone="primary">{line}</Lyric>
-                </div>
-              ),
-            )}
           </div>
-        )}
-      </div>
+        </>
+      )}
     </div>
   );
 }

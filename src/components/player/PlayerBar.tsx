@@ -43,11 +43,14 @@ export function PlayerBar() {
   const config = useAppStore((s) => s.config);
   const activeTab = useAppStore((s) => s.activeTab);
   const lyricsOpen = useAppStore((s) => s.lyricsOpen);
+  const stageMode = useAppStore((s) => s.stageMode);
   const queueOpen = useAppStore((s) => s.queueOpen);
   const libraryData = useAppStore((s) => s.libraryData);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
+  const openStage = useAppStore((s) => s.openStage);
   const setQueueOpen = useAppStore((s) => s.setQueueOpen);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const toggleLikeTrack = useAppStore((s) => s.toggleLikeTrack);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
   const playNext = useAppStore((s) => s.playNext);
   const playPrev = useAppStore((s) => s.playPrev);
@@ -134,7 +137,7 @@ export function PlayerBar() {
   return (
     <footer
       onWheel={handleWheelVolume}
-      className="h-20 shrink-0 bg-bg-deep border-t border-hairline relative z-20 px-4 grid grid-cols-[minmax(180px,1fr)_auto_minmax(max-content,1fr)] items-center gap-4"
+      className="h-20 shrink-0 bg-bg-deep border-t border-hairline relative z-40 px-4 grid grid-cols-[minmax(180px,1fr)_auto_minmax(max-content,1fr)] items-center gap-4"
     >
       {/* Full-width top-edge seekbar (3px -> 5px + thumb on hover, SponsorBlock markers, hover tooltip) */}
       <div
@@ -214,36 +217,59 @@ export function PlayerBar() {
         />
       </div>
 
-      {/* Left: 48px artwork + title/artist + liked status */}
-      <div className="min-w-0 flex items-center gap-3">
+      {/* Left: Clickable 48px artwork + title/artist (opens Cover Stage) + interactive Like button */}
+      <div className="min-w-0 flex items-center gap-2">
         {track ? (
           <>
-            <MediaCover
-              src={track.thumbnail_url}
-              alt={track.title}
-              iconSize={18}
-              loading="eager"
-              className="h-12 w-12 rounded-sm bragi-surface shrink-0"
-            />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
+              aria-label={
+                lyricsOpen && stageMode === 'cover'
+                  ? 'Close now playing view'
+                  : 'Open full-screen now playing cover'
+              }
+              title={
+                lyricsOpen && stageMode === 'cover'
+                  ? 'Close now playing'
+                  : 'Open full-screen cover'
+              }
+              onClick={() => {
+                if (lyricsOpen && stageMode === 'cover') {
+                  setLyricsOpen(false);
+                } else {
+                  openStage('cover');
+                }
+              }}
+              className="group bragi-pressable min-w-0 flex items-center gap-3 text-left rounded-md p-1 -ml-1 hover:bg-bg-raised cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            >
+              <MediaCover
+                src={track.thumbnail_url}
+                alt={track.title}
+                iconSize={18}
+                loading="eager"
+                className="h-12 w-12 rounded-sm bragi-surface shrink-0"
+              />
+              <div className="min-w-0">
                 <Text as="div" size="md" weight="medium" tone="primary" truncate>
                   {track.title}
                 </Text>
-                {isLiked && (
-                  <span
-                    title="In your liked songs"
-                    aria-label="Liked song"
-                    className="text-accent shrink-0 inline-flex"
-                  >
-                    <Heart size={13} fill="currentColor" strokeWidth={0} />
-                  </span>
-                )}
+                <Text as="div" size="sm" tone="secondary" truncate>
+                  {track.artist}
+                </Text>
               </div>
-              <Text as="div" size="sm" tone="secondary" truncate>
-                {track.artist}
-              </Text>
-            </div>
+            </button>
+            <IconButton
+              label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
+              size="sm"
+              pressed={isLiked}
+              onClick={() => void toggleLikeTrack(track)}
+            >
+              <Heart
+                size={16}
+                fill={isLiked ? 'currentColor' : 'none'}
+                strokeWidth={isLiked ? 0 : 1.75}
+              />
+            </IconButton>
           </>
         ) : (
           <div className="flex items-center gap-3 min-w-0">
@@ -381,9 +407,15 @@ export function PlayerBar() {
 
         <IconButton
           label="Lyrics"
-          pressed={lyricsOpen}
+          pressed={lyricsOpen && stageMode === 'lyrics'}
           disabled={!track}
-          onClick={() => setLyricsOpen(!lyricsOpen)}
+          onClick={() => {
+            if (lyricsOpen && stageMode === 'lyrics') {
+              setLyricsOpen(false);
+            } else {
+              openStage('lyrics');
+            }
+          }}
         >
           <MicVocal size={18} strokeWidth={1.75} />
         </IconButton>

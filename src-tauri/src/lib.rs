@@ -241,6 +241,7 @@ pub fn run() {
             commands::get_player_state,
             commands::play_track,
             commands::load_more_radio,
+            commands::set_track_like,
             commands::toggle_play_pause,
             commands::seek_to,
             commands::set_volume,

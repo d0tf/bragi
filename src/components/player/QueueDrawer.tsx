@@ -1,19 +1,18 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { X, ListMusic } from 'lucide-react';
 import {
-  Button,
   Heading,
   IconButton,
   Label,
   Mono,
   QueueItem,
   Text,
-  Toggle,
 } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
 
 /**
- * 360px Up Next drawer on bg-deep with --ease-drawer entrance (DESIGN.md §7 & §8).
+ * 360px Up Next drawer on bg-deep with --ease-drawer entrance.
+ * Automatically discovers and appends similar YouTube Music Radio tracks as you scroll near the bottom.
  */
 export function QueueDrawer() {
   const open = useAppStore((s) => s.queueOpen);
@@ -22,8 +21,9 @@ export function QueueDrawer() {
   const config = useAppStore((s) => s.config);
   const playTrack = useAppStore((s) => s.playTrack);
   const loadMoreRadio = useAppStore((s) => s.loadMoreRadio);
-  const updateConfig = useAppStore((s) => s.updateConfig);
+
   const [discovering, setDiscovering] = useState(false);
+  const inFlightRef = useRef(false);
 
   if (!open) return null;
 
@@ -33,19 +33,17 @@ export function QueueDrawer() {
     .map((track, idx) => ({ track, idx }))
     .filter(({ idx }) => idx > player.queue_index);
 
-  const handleToggleAutoDiscover = (next: boolean) => {
-    if (!config) return;
-    const draft = structuredClone(config);
-    draft.general.auto_discover_radio = next;
-    void updateConfig(draft);
-  };
-
-  const handleDiscoverMore = async () => {
-    setDiscovering(true);
-    try {
-      await loadMoreRadio();
-    } finally {
-      setDiscovering(false);
+  const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (!autoDiscover || inFlightRef.current || player.queue.length === 0) return;
+    const el = e.currentTarget;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= 140) {
+      inFlightRef.current = true;
+      setDiscovering(true);
+      void loadMoreRadio().finally(() => {
+        inFlightRef.current = false;
+        setDiscovering(false);
+      });
     }
   };
 
@@ -89,50 +87,40 @@ export function QueueDrawer() {
             </div>
           )}
 
-          {/* Scrollable Next up list */}
-          <div className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+          {/* Full-height infinite auto-discover Next up list */}
+          <div
+            onScroll={handleListScroll}
+            className="flex-1 overflow-y-auto px-3 py-3 space-y-1"
+          >
             <Label className="px-2 pb-1">Next up</Label>
             {upcoming.length === 0 ? (
               <div className="px-2 py-4">
                 <Text size="sm" tone="secondary">
-                  End of queue.
+                  {discovering ? 'Finding similar songs...' : 'End of queue.'}
                 </Text>
               </div>
             ) : (
-              upcoming.map(({ track, idx }) => (
-                <QueueItem
-                  key={`${track.video_id}-${idx}`}
-                  title={track.title}
-                  artist={track.artist}
-                  durationSecs={track.duration_secs}
-                  thumbnailUrl={track.thumbnail_url}
-                  onClick={() => void playTrack(track, player.queue, idx)}
-                />
-              ))
+              <>
+                {upcoming.map(({ track, idx }) => (
+                  <QueueItem
+                    key={`${track.video_id}-${idx}`}
+                    title={track.title}
+                    artist={track.artist}
+                    durationSecs={track.duration_secs}
+                    thumbnailUrl={track.thumbnail_url}
+                    onClick={() => void playTrack(track, player.queue, idx)}
+                  />
+                ))}
+                {discovering && (
+                  <div className="py-3 flex items-center justify-center gap-2">
+                    <span className="h-3.5 w-3.5 rounded-full border-2 border-accent border-t-transparent animate-spin" />
+                    <Text as="span" size="xs" tone="muted">
+                      Loading similar songs...
+                    </Text>
+                  </div>
+                )}
+              </>
             )}
-          </div>
-
-          {/* Footer: auto-discover toggle + manual secondary action */}
-          <div className="border-t border-hairline p-4 space-y-3 shrink-0">
-            <div className="flex items-center justify-between gap-4">
-              <Text size="sm" tone="secondary">
-                When the queue ends, keep playing similar songs.
-              </Text>
-              <Toggle
-                label="Keep playing similar songs"
-                checked={autoDiscover}
-                onChange={handleToggleAutoDiscover}
-              />
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={discovering}
-              onClick={() => void handleDiscoverMore()}
-              className="w-full"
-            >
-              Discover more tracks
-            </Button>
           </div>
         </>
       )}

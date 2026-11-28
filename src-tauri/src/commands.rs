@@ -556,7 +556,7 @@ pub async fn play_track(
                             }
                             let mut added = 0usize;
                             for cand in related {
-                                if !ps.queue.iter().any(|q| q.video_id == cand.video_id) {
+                                if !ytm::is_duplicate_track(&ps.queue, &cand) {
                                     ps.queue.push(cand);
                                     added += 1;
                                 }
@@ -615,7 +615,7 @@ pub async fn load_more_radio(
     let snap = {
         let mut ps = state.player_state.lock();
         for cand in related {
-            if !ps.queue.iter().any(|q| q.video_id == cand.video_id) {
+            if !ytm::is_duplicate_track(&ps.queue, &cand) {
                 ps.queue.push(cand);
             }
         }
@@ -623,6 +623,21 @@ pub async fn load_more_radio(
     };
     let _ = app.emit("player:state", snap.clone());
     Ok(snap)
+}
+
+/// Like or unlike a track directly on YouTube Music (`WEB_REMIX`).
+#[tauri::command]
+pub async fn set_track_like(
+    state: State<'_, SharedAppState>,
+    video_id: String,
+    liked: bool,
+) -> Result<bool, String> {
+    let Some(cookie) = state.auth.get_ytm_cookie().await else {
+        return Err("Sign in with YouTube Music to like songs.".into());
+    };
+    let dnt_cfg = state.config.lock().do_not_track.clone();
+    ytm::set_track_like(&state.http, &cookie, &video_id, liked, &dnt_cfg, &state.dnt).await?;
+    Ok(liked)
 }
 
 #[tauri::command]

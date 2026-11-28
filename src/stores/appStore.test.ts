@@ -28,6 +28,7 @@ const mockBragiApi = {
   getCollectionDetail: vi.fn(),
   getPlayerState: vi.fn(),
   playTrack: vi.fn(),
+  setTrackLike: vi.fn(),
   togglePlayPause: vi.fn(),
   seekTo: vi.fn(),
   setVolume: vi.fn(),
@@ -198,6 +199,7 @@ describe('useAppStore', () => {
       initialized: false,
       activeTab: 'home',
       lyricsOpen: false,
+      stageMode: 'lyrics',
       queueOpen: false,
       authModalOpen: false,
       sidebarCollapsed: false,
@@ -556,5 +558,42 @@ describe('useAppStore', () => {
     expect(useAppStore.getState().recentSearches).toEqual(['joji']);
     useAppStore.getState().clearRecentSearches();
     expect(useAppStore.getState().recentSearches).toEqual([]);
+  });
+
+  it('optimistically toggles liked tracks, rolls back on error, and switches stage modes', async () => {
+    // Guest click prompts AuthModal
+    await useAppStore.getState().toggleLikeTrack(TRACK_A);
+    expect(useAppStore.getState().authModalOpen).toBe(true);
+    expect(mockBragiApi.setTrackLike).not.toHaveBeenCalled();
+
+    // Signed-in optimistic like & unlike
+    useAppStore.setState({
+      authModalOpen: false,
+      auth: { ...DEFAULT_AUTH, is_logged_in: true },
+      libraryData: {
+        liked_tracks: [],
+        playlists: [],
+        history: [],
+        local_recent: [],
+        sync_notice: null,
+      },
+    });
+    mockBragiApi.setTrackLike.mockResolvedValueOnce(true);
+    await useAppStore.getState().toggleLikeTrack(TRACK_A);
+    expect(mockBragiApi.setTrackLike).toHaveBeenLastCalledWith(TRACK_A.video_id, true);
+    expect(useAppStore.getState().libraryData?.liked_tracks).toEqual([TRACK_A]);
+
+    // Failure rolls back cleanly
+    mockBragiApi.setTrackLike.mockRejectedValueOnce(new Error('network down'));
+    await useAppStore.getState().toggleLikeTrack(TRACK_A);
+    expect(useAppStore.getState().libraryData?.liked_tracks).toEqual([TRACK_A]);
+    expect(useAppStore.getState().homeSyncError).toBe('network down');
+
+    // Stage mode transitions
+    useAppStore.getState().openStage('cover');
+    expect(useAppStore.getState().lyricsOpen).toBe(true);
+    expect(useAppStore.getState().stageMode).toBe('cover');
+    useAppStore.getState().openStage('lyrics');
+    expect(useAppStore.getState().stageMode).toBe('lyrics');
   });
 });
