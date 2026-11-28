@@ -10,12 +10,12 @@ Execute in the order below unless dependencies say otherwise. Each executor: rea
 
 | Plan | Title | Priority | Effort | Depends on | Status |
 |---|---|---|---|---|---|
-| [001](001-secure-oauth-token-storage.md) | Isolate OAuth tokens in Windows Credential Manager and fix >2 KB cache split-brain | P1 | S | — | TODO |
-| [002](002-harden-csp-and-input-boundaries.md) | Enable WebView CSP and validate IPC, subprocess, and API query boundaries | P1 | S | — | TODO |
-| [003](003-add-runtime-rust-and-vitest-tests.md) | Add characterization tests for Rust runtime modules and set up Vitest for the frontend | P1 | M | 001 | TODO |
-| [004](004-fix-repeat-one-and-eof-replay.md) | Fix Repeat-One and end-of-track replay in the audio engine and player store | P1 | S | 003 | TODO |
-| [005](005-add-async-generation-guards.md) | Add async generation guards to playback, quality switching, and OAuth polling | P1 | S | 003 | TODO |
-| [006](006-harden-audio-io-errors-and-discord-ipc.md) | Prevent audio engine I/O stalls and remove blocking 12.5 Hz Discord IPC calls | P2 | M | 003, 004 | TODO |
+| [001](001-secure-oauth-token-storage.md) | Isolate OAuth tokens in Windows Credential Manager and fix >2 KB cache split-brain | P1 | S | — | DONE |
+| [002](002-harden-csp-and-input-boundaries.md) | Enable WebView CSP and validate IPC, subprocess, and API query boundaries | P1 | S | — | DONE |
+| [003](003-add-runtime-rust-and-vitest-tests.md) | Add characterization tests for Rust runtime modules and set up Vitest for the frontend | P1 | M | 001 | DONE |
+| [004](004-fix-repeat-one-and-eof-replay.md) | Fix Repeat-One and end-of-track replay in the audio engine and player store | P1 | S | 003 | DONE |
+| [005](005-add-async-generation-guards.md) | Add async generation guards to playback, quality switching, and OAuth polling | P1 | S | 003 | DONE |
+| [006](006-harden-audio-io-errors-and-discord-ipc.md) | Prevent audio engine I/O stalls and remove blocking 12.5 Hz Discord IPC calls | P2 | M | 003, 004 | DONE |
 
 Status values: `TODO` | `IN PROGRESS` | `DONE` | `BLOCKED (reason)` | `REJECTED (rationale)`
 

@@ -19,12 +19,12 @@
 - **Risk**: MED
 - **Depends on**: plans/003-add-runtime-rust-and-vitest-tests.md, plans/004-fix-repeat-one-and-eof-replay.md
 - **Category**: bug
-- **Planned at**: commit `uninitialized (no git repo)`, 2026-11-28
+- **Planned at**: commit `a81c28f`, 2026-11-28
 
 ## Why this matters
 
 Three reliability defects currently affect long-running playback sessions:
-1. In `audio/engine.rs:516-524`, all non-`UnexpectedEof` decoder/IO errors fall into `Err(_) => {}`, so a dropped network connection or expired YouTube stream URL loops every 8 ms indefinitely without emitting `AudioEvent::Error` or stopping.
+1. In `audio/engine.rs:562-571`, all non-`UnexpectedEof` decoder/IO errors fall into `Err(_) => {}`, so a dropped network connection or expired YouTube stream URL loops every 8 ms indefinitely without emitting `AudioEvent::Error` or stopping.
 2. In `lib.rs:63-66` and `stream_source.rs:96-102`, the shared `reqwest::Client` has no connect/read timeout, and `fetch_range` executes `runtime.block_on(...)` synchronously on the single `bragi-audio-engine` thread — a single stalled CDN socket permanently freezes `Pause`, `Stop`, `Load`, and `SetVolume`.
 3. In `lib.rs:119-121` and `plugins/discord.rs:130-132`, the 80 ms UI position tick (~12.5 Hz) dispatches `DiscordCommand::UpdateTrack`, and when Discord RPC is enabled while Discord is closed, `discord.rs:131` bypasses the 5-second `RECONNECT_BACKOFF` timer and calls synchronous blocking `ipc.connect()` 12.5 times per second directly on a Tokio async worker thread.
 
@@ -43,7 +43,7 @@ Three reliability defects currently affect long-running playback sessions:
                                 st.discord.update_track(track, is_playing, position_secs, dur_final);
                             }
 ```
-- `src-tauri/src/audio/engine.rs:516-524`:
+- `src-tauri/src/audio/engine.rs:562-571`:
 ```rust
                     Err(symphonia::core::errors::Error::IoError(ref e))
                         if e.kind() == std::io::ErrorKind::UnexpectedEof =>
@@ -121,7 +121,7 @@ Three reliability defects currently affect long-running playback sessions:
 2. Define constants:
    - `const MAX_CONSECUTIVE_IO_ERRORS: u32 = 3;`
    - `const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 16;`
-3. In the `dec.format.next_packet()` match (`engine.rs:495-524`):
+3. In the `dec.format.next_packet()` match (`engine.rs:541-571`):
    - On `Ok(Some(packet))`: reset `dec.consecutive_errors = 0;` (keep existing decode logic).
    - On `Err(symphonia::core::errors::Error::IoError(ref e))` where `e.kind() != std::io::ErrorKind::UnexpectedEof`:
      - Increment `dec.consecutive_errors += 1;`.

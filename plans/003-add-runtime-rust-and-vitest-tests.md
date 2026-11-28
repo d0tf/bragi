@@ -19,11 +19,11 @@
 - **Risk**: LOW
 - **Depends on**: plans/001-secure-oauth-token-storage.md
 - **Category**: tests
-- **Planned at**: commit `uninitialized (no git repo)`, 2026-11-28
+- **Planned at**: commit `05590f2`, 2026-11-28
 
 ## Why this matters
 
-Bragi's 20 existing Rust tests cover pure DSP and parser helpers, while the highest-risk runtime code — `audio/engine.rs`, `audio/stream_source.rs`, `ytm::pick_preferred_stream`, `discord::pad_discord_text`, and the entire React/Zustand frontend (`src/stores/appStore.ts`, `src/components/LyricsStage.tsx`) — has zero automated test coverage. Two small safety bugs already hide in those untested helpers (`pick_preferred_stream` panics on an empty slice at `ytm/mod.rs:1265`, and `pad_discord_text` checks byte length `trimmed.len() > 128` at `discord.rs:202` rather than char count). Establishing these tests first creates a fast, deterministic safety net before Plans 004–006 modify playback and audio-engine state machines.
+Bragi's 27 existing Rust tests cover DSP, parser, auth-storage, and validator helpers, while the highest-risk runtime code — `audio/engine.rs`, `audio/stream_source.rs`, `ytm::pick_preferred_stream`, `discord::pad_discord_text`, and the entire React/Zustand frontend (`src/stores/appStore.ts`, `src/components/LyricsStage.tsx`) — has zero automated test coverage. Two small safety bugs already hide in those untested helpers (`pick_preferred_stream` panics on an empty slice at `ytm/mod.rs:1297`, and `pad_discord_text` checks byte length `trimmed.len() > 128` at `discord.rs:202` rather than char count). Establishing these tests first creates a fast, deterministic safety net before Plans 004–006 modify playback and audio-engine state machines.
 
 ## Current state
 
@@ -42,7 +42,7 @@ Bragi's 20 existing Rust tests cover pure DSP and parser helpers, while the high
 - `vite.config.ts:1-15` — uses Vite 6.3.5 + `@tailwindcss/vite` + `@vitejs/plugin-react` + `retouche-dev/vite` with `@` alias -> `./src`.
 - `src-tauri/src/audio/engine.rs:24-29` (`secs_to_time`) and `592-643` (`convert_and_resample_to_stereo`) — zero tests.
 - `src-tauri/src/audio/stream_source.rs:12-185` (`HttpRangeMediaSource`) — zero tests for range chunking, `SeekFrom::{Start,Current,End}`, negative seek rejection, and chunk-0 preservation on eviction.
-- `src-tauri/src/ytm/mod.rs:1227-1266` (`pick_preferred_stream`) — returns `ResolvedAudioStream` and panics on `candidates[0]` if `candidates` is empty (`line 1265`); zero tests.
+- `src-tauri/src/ytm/mod.rs:1259-1298` (`pick_preferred_stream`) — returns `ResolvedAudioStream` and panics on `candidates[0]` if `candidates` is empty (`line 1297`); zero tests.
 - `src-tauri/src/plugins/discord.rs:198-207` (`pad_discord_text`):
 ```rust
 fn pad_discord_text(text: &str) -> String {
@@ -104,7 +104,7 @@ fn pad_discord_text(text: &str) -> String {
    - `convert_and_resample_mono_to_stereo_duplicates_channel`: pass `[0.25, -0.5]`, `src_channels=1`, `48000 -> 48000`; assert `[0.25, 0.25, -0.5, -0.5]`.
    - `convert_and_resample_44100_to_48000_preserves_length_ratio`: pass 441 stereo frames (`882` floats), assert output frame count is within `478..=482` and all values finite.
 2. In `src-tauri/src/ytm/mod.rs`:
-   - Keep `pick_preferred_stream` safe by returning `Option<ResolvedAudioStream>` (update caller at `ytm/mod.rs:1222` to `.ok_or_else(...)`) so empty slices can never panic.
+   - Keep `pick_preferred_stream` safe by returning `Option<ResolvedAudioStream>` (update caller at `ytm/mod.rs:1254` to `.ok_or_else(...)`) so empty slices can never panic.
    - Add tests in `mod tests`: `pick_preferred_stream_respects_codec_and_quality_tiers` (test `Best`, `High`, `Medium`, `Low`, `CodecPreference::Opus`, `CodecPreference::Aac`, codec fallback when preferred codec absent, and empty slice returning `None`).
 3. In `src-tauri/src/plugins/discord.rs`:
    - Change `else if trimmed.len() > 128` (`line 202`) to `else if trimmed.chars().count() > 128`.

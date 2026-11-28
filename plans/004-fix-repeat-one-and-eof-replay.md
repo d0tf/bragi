@@ -19,7 +19,7 @@
 - **Risk**: LOW
 - **Depends on**: plans/003-add-runtime-rust-and-vitest-tests.md
 - **Category**: bug
-- **Planned at**: commit `uninitialized (no git repo)`, 2026-11-28
+- **Planned at**: commit `f526ac6`, 2026-11-28
 
 ## Why this matters
 
