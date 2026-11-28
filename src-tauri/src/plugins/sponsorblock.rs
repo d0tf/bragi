@@ -20,6 +20,21 @@ struct HashPrefixVideoEntry {
     segments: Vec<RawSkipSegment>,
 }
 
+pub fn validate_sponsorblock_url(raw: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|e| format!("Invalid SponsorBlock API URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("SponsorBlock API URL must use https".into());
+    }
+    if matches!(parsed.host_str(), None | Some("")) {
+        return Err("SponsorBlock API URL must include a host".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("SponsorBlock API URL must not contain credentials".into());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 /// Fetch skip segments for `video_id` from SponsorBlock API.
 /// When Do-Not-Track hash-prefix mode is enabled, uses `/api/skipSegments/{sha256_prefix}`
 /// so the full video ID is never sent to SponsorBlock in plaintext.
@@ -34,7 +49,9 @@ pub async fn fetch_segments(
         return Vec::new();
     }
 
-    let base = sb_cfg.api_url.trim_end_matches('/');
+    let Ok(base) = validate_sponsorblock_url(&sb_cfg.api_url) else {
+        return Vec::new();
+    };
     let categories_json =
         serde_json::to_string(&sb_cfg.categories).unwrap_or_else(|_| "[]".into());
     let headers = dnt_guard.privacy_headers(dnt_cfg);
@@ -163,5 +180,22 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].start, 1.0);
         assert_eq!(merged[0].end, 10.0);
+    }
+
+    #[test]
+    fn validate_sponsorblock_url_requires_https() {
+        assert_eq!(
+            validate_sponsorblock_url("https://sponsor.ajay.app").unwrap(),
+            "https://sponsor.ajay.app"
+        );
+        assert_eq!(
+            validate_sponsorblock_url("https://sponsor.ajay.app/").unwrap(),
+            "https://sponsor.ajay.app"
+        );
+
+        assert!(validate_sponsorblock_url("http://sponsor.ajay.app").is_err());
+        assert!(validate_sponsorblock_url("file:///etc/passwd").is_err());
+        assert!(validate_sponsorblock_url("https://user:pass@example.com").is_err());
+        assert!(validate_sponsorblock_url("").is_err());
     }
 }

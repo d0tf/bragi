@@ -13,6 +13,32 @@ const YTM_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prett
 const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const YT_DATA_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
 
+pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
+    if custom_path.chars().any(|c| c.is_control()) {
+        return Err("yt-dlp path must not contain control characters".into());
+    }
+    let trimmed = custom_path.trim();
+    if trimmed.is_empty() {
+        return Ok("yt-dlp".to_string());
+    }
+    let stem = std::path::Path::new(trimmed)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match stem.as_deref() {
+        Some("yt-dlp") | Some("yt-dlp_x86") => Ok(trimmed.to_string()),
+        _ => Err("Custom yt-dlp path must point to a yt-dlp executable".into()),
+    }
+}
+
+pub fn is_valid_youtube_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn best_thumbnail(thumbs: &[Thumbnail]) -> String {
     thumbs
         .iter()
@@ -400,10 +426,16 @@ async fn fetch_data_api_playlist_tracks(
     access_token: &str,
     playlist_id: &str,
 ) -> Result<Vec<TrackItem>, String> {
+    if !is_valid_youtube_id(playlist_id) {
+        return Err("Invalid playlist ID".into());
+    }
     let resp = http
-        .get(format!(
-            "{YT_DATA_API_BASE}/playlistItems?part=snippet,contentDetails&playlistId={playlist_id}&maxResults=50"
-        ))
+        .get(format!("{YT_DATA_API_BASE}/playlistItems"))
+        .query(&[
+            ("part", "snippet,contentDetails"),
+            ("playlistId", playlist_id),
+            ("maxResults", "50"),
+        ])
         .header("Authorization", format!("Bearer {access_token}"))
         .send()
         .await
@@ -1269,15 +1301,14 @@ async fn resolve_via_yt_dlp(
     video_id: &str,
     custom_path: &str,
 ) -> Result<Vec<ResolvedAudioStream>, String> {
-    let bin = if custom_path.trim().is_empty() {
-        "yt-dlp"
-    } else {
-        custom_path.trim()
-    };
+    if !is_valid_youtube_id(video_id) {
+        return Err("Invalid video ID".into());
+    }
+    let bin = validate_yt_dlp_path(custom_path)?;
 
     let url = format!("https://music.youtube.com/watch?v={video_id}");
-    let output = tokio::process::Command::new(bin)
-        .args(["-J", "--no-playlist", "--no-warnings", &url])
+    let output = tokio::process::Command::new(&bin)
+        .args(["-J", "--no-playlist", "--no-warnings", "--", &url])
         .output()
         .await
         .map_err(|e| format!("yt-dlp not available: {e}"))?;
@@ -1419,5 +1450,36 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].artist, "Wardruna");
         assert_eq!(tracks[0].video_id, "vid999");
+    }
+
+    #[test]
+    fn validate_yt_dlp_path_allows_default_and_named_binary_only() {
+        assert_eq!(validate_yt_dlp_path("").unwrap(), "yt-dlp");
+        assert_eq!(validate_yt_dlp_path("yt-dlp").unwrap(), "yt-dlp");
+        assert_eq!(
+            validate_yt_dlp_path(r"C:\tools\yt-dlp.exe").unwrap(),
+            r"C:\tools\yt-dlp.exe"
+        );
+        assert_eq!(
+            validate_yt_dlp_path(r"C:\tools\yt-dlp_x86.exe").unwrap(),
+            r"C:\tools\yt-dlp_x86.exe"
+        );
+
+        assert!(validate_yt_dlp_path("cmd.exe").is_err());
+        assert!(validate_yt_dlp_path(r"C:\Windows\System32\powershell.exe").is_err());
+        assert!(validate_yt_dlp_path("yt-dlp\n--exec").is_err());
+    }
+
+    #[test]
+    fn is_valid_youtube_id_rejects_query_injection() {
+        assert!(is_valid_youtube_id("PL12345_abc-XYZ"));
+        assert!(is_valid_youtube_id("LM"));
+        assert!(is_valid_youtube_id("dQw4w9WgXcQ"));
+
+        assert!(!is_valid_youtube_id(""));
+        assert!(!is_valid_youtube_id("LM&mine=true"));
+        assert!(!is_valid_youtube_id("../etc"));
+        assert!(!is_valid_youtube_id("id with spaces"));
+        assert!(!is_valid_youtube_id(&"a".repeat(65)));
     }
 }
