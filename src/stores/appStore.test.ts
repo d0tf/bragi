@@ -697,4 +697,104 @@ describe('useAppStore', () => {
     await pending;
     expect(useAppStore.getState().activeCollection).toBeNull();
   });
+
+  it('ignores stale loadLyrics response and preserves lyricsLoading when switching provider on same track', async () => {
+    let resolveFirst!: (value: LyricsResult | null) => void;
+    let resolveSecond!: (value: LyricsResult | null) => void;
+    const firstDeferred = new Promise<LyricsResult | null>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const secondDeferred = new Promise<LyricsResult | null>((resolve) => {
+      resolveSecond = resolve;
+    });
+
+    mockBragiApi.getSyncedLyrics
+      .mockImplementationOnce(() => firstDeferred)
+      .mockImplementationOnce(() => secondDeferred);
+
+    useAppStore.setState({
+      player: makePlayer({ current_track: TRACK_A }),
+      lyrics: null,
+      lyricsLoading: false,
+    });
+
+    const p1 = useAppStore.getState().loadLyrics(null);
+    const p2 = useAppStore.getState().loadLyrics('ytmusic');
+    expect(useAppStore.getState().lyricsLoading).toBe(true);
+
+    resolveFirst({
+      provider: 'lrclib',
+      title: TRACK_A.title,
+      artist: TRACK_A.artist,
+      synced: true,
+      inexact: false,
+      instrumental: false,
+      lines: [{ time_ms: 0, duration_ms: 1000, text: 'LRCLIB line', words: [] }],
+      plain_text: 'LRCLIB line',
+    });
+    await p1;
+
+    expect(useAppStore.getState().lyricsLoading).toBe(true);
+    expect(useAppStore.getState().lyrics).toBeNull();
+
+    resolveSecond({
+      provider: 'ytmusic',
+      title: TRACK_A.title,
+      artist: TRACK_A.artist,
+      synced: false,
+      inexact: false,
+      instrumental: false,
+      lines: [],
+      plain_text: 'YT Music lyrics',
+    });
+    await p2;
+
+    expect(useAppStore.getState().lyricsLoading).toBe(false);
+    expect(useAppStore.getState().lyrics?.provider).toBe('ytmusic');
+    expect(useAppStore.getState().lyrics?.plain_text).toBe('YT Music lyrics');
+  });
+
+  it('prevents in-flight player:tick from bouncing position_secs backward during seekTo', async () => {
+    await useAppStore.getState().init();
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_A,
+        position_secs: 20,
+        duration_secs: 200,
+        is_playing: true,
+      }),
+    });
+
+    let resolveSeek!: (value: PlayerStateSnapshot) => void;
+    mockBragiApi.seekTo.mockImplementationOnce(
+      () =>
+        new Promise<PlayerStateSnapshot>((resolve) => {
+          resolveSeek = resolve;
+        }),
+    );
+
+    const seekPromise = useAppStore.getState().seekTo(120);
+    expect(useAppStore.getState().player.position_secs).toBe(120);
+
+    eventHandlers.get('player:tick')?.({
+      payload: {
+        position_secs: 20.08,
+        duration_secs: 200,
+        is_playing: true,
+        is_buffering: false,
+      },
+    });
+    expect(useAppStore.getState().player.position_secs).toBe(120);
+
+    resolveSeek(
+      makePlayer({
+        current_track: TRACK_A,
+        position_secs: 120,
+        duration_secs: 200,
+        is_playing: true,
+      }),
+    );
+    await seekPromise;
+    expect(useAppStore.getState().player.position_secs).toBe(120);
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   SkipBack,
@@ -35,6 +35,7 @@ import {
   formatTime,
   upgradeArtworkUrl,
 } from '@/lib/tauri';
+import { useSeekScrubber } from '@/lib/useSeekScrubber';
 import { useAppStore, type StageMode } from '@/stores/appStore';
 import type { AmbientVideoInfo, LyricLine, LyricsProviderId } from '@/types/bragi';
 
@@ -79,10 +80,8 @@ export function LyricsStage() {
   const prevStageModeRef = useRef<StageMode | null>(null);
   const prevOpenRef = useRef(false);
   const modeSwitchSeqRef = useRef(0);
-  const scrubValueRef = useRef<number | null>(null);
 
   const [isRendered, setIsRendered] = useState(open);
-  const [isScrubbing, setIsScrubbing] = useState(false);
   const [userScrolled, setUserScrolled] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<LyricsProviderId | null>(null);
   const [ambientVideo, setAmbientVideo] = useState<AmbientVideoInfo | null>(null);
@@ -98,33 +97,13 @@ export function LyricsStage() {
   latestPosRef.current = player.position_secs;
 
   // Keep DOM mounted synchronously when opening; exit animation unmounts on completion
-  if (open && player.current_track && !isRendered) {
-    setIsRendered(true);
-  }
-
-  const commitScrub = useCallback(() => {
-    const target = scrubValueRef.current;
-    scrubValueRef.current = null;
-    setIsScrubbing(false);
-    if (target !== null) {
-      void seekTo(target);
-    } else if (useAppStore.getState().seekPreviewSecs !== null) {
-      setSeekPreviewSecs(null);
+  useLayoutEffect(() => {
+    if (open && player.current_track) {
+      setIsRendered(true);
     }
-  }, [seekTo, setSeekPreviewSecs]);
+  }, [open, player.current_track]);
 
-  useEffect(() => {
-    if (!isScrubbing) return;
-    const onRelease = () => commitScrub();
-    window.addEventListener('pointerup', onRelease);
-    window.addEventListener('pointercancel', onRelease);
-    window.addEventListener('blur', onRelease);
-    return () => {
-      window.removeEventListener('pointerup', onRelease);
-      window.removeEventListener('pointercancel', onRelease);
-      window.removeEventListener('blur', onRelease);
-    };
-  }, [isScrubbing, commitScrub]);
+  const { rangeProps: seekRangeProps } = useSeekScrubber({ seekTo, setSeekPreviewSecs });
 
   const track = player.current_track;
   const showTimeCodes = config?.synced_lyrics.show_time_codes ?? false;
@@ -541,7 +520,8 @@ export function LyricsStage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [open, setOpen]);
 
-  if (!isRendered || !track) return null;
+  const shouldRender = isRendered || Boolean(open && player.current_track);
+  if (!shouldRender || !track) return null;
 
   const isCover = stageMode === 'cover';
   const rawDuration = Math.max(player.duration_secs, track.duration_secs ?? 0);
@@ -805,23 +785,7 @@ export function LyricsStage() {
                 step={0.1}
                 value={hasDuration ? currentPos : 0}
                 disabled={!hasDuration}
-                onPointerDown={() => setIsScrubbing(true)}
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  scrubValueRef.current = v;
-                  setIsScrubbing(true);
-                  setSeekPreviewSecs(v);
-                }}
-                onPointerUp={() => commitScrub()}
-                onPointerCancel={() => commitScrub()}
-                onKeyUp={(e) => {
-                  const v = Number((e.target as HTMLInputElement).value);
-                  scrubValueRef.current = v;
-                  commitScrub();
-                }}
-                onBlur={() => {
-                  if (scrubValueRef.current !== null) commitScrub();
-                }}
+                {...seekRangeProps}
                 className="bragi-range absolute inset-0 w-full opacity-0 cursor-pointer"
               />
             </div>

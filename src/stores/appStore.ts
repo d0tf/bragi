@@ -192,6 +192,9 @@ let hudTimer: ReturnType<typeof setTimeout> | null = null;
 let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
 let collectionRequestSeq = 0;
+let lyricsRequestSeq = 0;
+let seekFlightCount = 0;
+let seekGraceUntilMs = 0;
 
 const MAX_NAV_HISTORY = 50;
 
@@ -264,6 +267,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   init: async () => {
     if (get().initialized) return;
+    if (seekFlightCount === 0) seekGraceUntilMs = 0;
     set({ initialized: true });
 
     try {
@@ -287,10 +291,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
       is_playing: boolean;
       is_buffering: boolean;
     }>('player:tick', (ev) => {
+      const ignoreStalePos = seekFlightCount > 0 || Date.now() < seekGraceUntilMs;
       set((s) => ({
         player: {
           ...s.player,
-          position_secs: ev.payload.position_secs,
+          position_secs: ignoreStalePos ? s.player.position_secs : ev.payload.position_secs,
           duration_secs: ev.payload.duration_secs || s.player.duration_secs,
           is_playing: ev.payload.is_playing,
           is_buffering: ev.payload.is_buffering,
@@ -299,7 +304,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
 
     await listen<PlayerStateSnapshot>('player:state', (ev) => {
-      set({ player: ev.payload });
+      const prevId = get().player.current_track?.video_id;
+      const nextId = ev.payload.current_track?.video_id;
+      if (prevId !== nextId) {
+        lyricsRequestSeq += 1;
+        seekGraceUntilMs = 0;
+        set({ player: ev.payload, lyricsLoading: false });
+      } else {
+        set({ player: ev.payload });
+      }
     });
 
     await listen<AppConfig>('config:updated', (ev) => {
@@ -609,7 +622,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   playTrack: async (track, queue, queueIndex) => {
-    set({ lyrics: null, seekPreviewSecs: null });
+    if (get().player.current_track?.video_id !== track.video_id) {
+      lyricsRequestSeq += 1;
+    }
+    seekGraceUntilMs = 0;
+    set({ lyrics: null, lyricsLoading: false, seekPreviewSecs: null });
     try {
       const snap = await bragiApi.playTrack(track, queue, queueIndex);
       set({ player: snap });
@@ -730,12 +747,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   seekTo: async (secs) => {
+    seekFlightCount += 1;
+    seekGraceUntilMs = Date.now() + 350;
     set((s) => ({
       seekPreviewSecs: null,
       player: { ...s.player, position_secs: secs },
     }));
-    const snap = await bragiApi.seekTo(secs);
-    set({ player: snap });
+    try {
+      const snap = await bragiApi.seekTo(secs);
+      set({ player: snap });
+    } finally {
+      seekFlightCount = Math.max(0, seekFlightCount - 1);
+      seekGraceUntilMs = Date.now() + 120;
+    }
   },
 
   setVolume: async (percent, muted) => {
@@ -789,6 +813,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const durationSecs = Math.round(
       Math.max(player.duration_secs || 0, track.duration_secs || 0),
     );
+    const reqId = ++lyricsRequestSeq;
     set({ lyricsLoading: true });
     try {
       const res = await bragiApi.getSyncedLyrics({
@@ -799,12 +824,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         durationSecs,
         forcedProvider,
       });
-      // Guard against stale track responses
-      if (get().player.current_track?.video_id === track.video_id) {
-        set({ lyrics: res });
+      // Guard against stale track or superseded provider responses
+      if (
+        reqId === lyricsRequestSeq &&
+        get().player.current_track?.video_id === track.video_id
+      ) {
+        set({ lyrics: res, lyricsLoading: false });
       }
     } finally {
-      set({ lyricsLoading: false });
+      if (reqId === lyricsRequestSeq && get().lyricsLoading) {
+        set({ lyricsLoading: false });
+      }
     }
   },
 
