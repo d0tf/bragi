@@ -482,6 +482,20 @@ impl AppConfig {
         };
         // Do Not Track privacy protections are always active by default and cannot be disabled.
         cfg.do_not_track = DoNotTrackConfig::default();
+        if crate::ytm::validate_yt_dlp_path(&cfg.quality_changer.yt_dlp_path).is_err() {
+            tracing::warn!(
+                "Ignoring invalid persisted yt_dlp_path in config; resetting to default"
+            );
+            cfg.quality_changer.yt_dlp_path.clear();
+        }
+        if crate::plugins::sponsorblock::validate_sponsorblock_url(&cfg.sponsorblock.api_url)
+            .is_err()
+        {
+            tracing::warn!(
+                "Ignoring invalid persisted SponsorBlock URL in config; resetting to default"
+            );
+            cfg.sponsorblock.api_url = SponsorBlockConfig::default().api_url;
+        }
         cfg
     }
 
@@ -627,6 +641,27 @@ mod tests {
         let loaded = AppConfig::load_from_file(&cfg_path);
         assert!(!loaded.general.resume_last_session);
         assert_eq!(loaded.audio_cache, AudioCacheConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_file_sanitizes_invalid_yt_dlp_path_and_sponsorblock_url() {
+        let dir = make_temp_dir("sanitize-security-fields");
+        let cfg_path = dir.join("config.json");
+        let tampered_json = r#"{
+            "quality_changer": {
+                "yt_dlp_path": "\\\\evil\\share\\yt-dlp.exe"
+            },
+            "sponsorblock": {
+                "api_url": "http://127.0.0.1:8080"
+            }
+        }"#;
+        atomic_write_file(&cfg_path, tampered_json.as_bytes()).expect("write tampered config");
+
+        let loaded = AppConfig::load_from_file(&cfg_path);
+        assert_eq!(loaded.quality_changer.yt_dlp_path, "");
+        assert_eq!(loaded.sponsorblock.api_url, "https://sponsor.ajay.app");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
