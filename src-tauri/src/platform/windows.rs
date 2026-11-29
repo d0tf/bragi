@@ -6,6 +6,25 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 
+fn apply_smtc_set_position(ps: &mut crate::models::PlayerStateSnapshot, secs: f64) -> f64 {
+    let clamped = if secs.is_finite() {
+        secs.clamp(0.0, ps.duration_secs.max(0.0))
+    } else {
+        0.0
+    };
+    ps.position_secs = clamped;
+    clamped
+}
+
+fn apply_smtc_seek_delta(ps: &mut crate::models::PlayerStateSnapshot, delta_secs: f64) -> f64 {
+    let next = if delta_secs.is_finite() {
+        ps.position_secs + delta_secs
+    } else {
+        ps.position_secs
+    };
+    apply_smtc_set_position(ps, next)
+}
+
 fn sync_smtc_and_discord(state: &SharedAppState, is_playing: bool, position_secs: f64) {
     state.update_smtc_playback(is_playing, position_secs);
     let (track_opt, dur) = {
@@ -72,7 +91,9 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
         MediaControlEvent::Pause => {
             let (snap, pos) = {
                 let mut ps = state.player_state.lock();
-                ps.is_playing = false;
+                if crate::commands::apply_pause_state(&mut ps) {
+                    let _ = state.next_playback_generation();
+                }
                 (ps.clone(), ps.position_secs)
             };
             state.audio.send(AudioCommand::Pause);
@@ -82,31 +103,38 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
         }
         MediaControlEvent::Toggle => {
             let needs_cold_load = state.current_streams.lock().is_empty();
-            let (next_playing, snap, pos) = {
+            let (transition, snap) = {
                 let mut ps = state.player_state.lock();
-                if ps.current_track.is_none() {
+                let Some(transition) =
+                    crate::commands::apply_toggle_play_pause_state(&mut ps, needs_cold_load)
+                else {
                     return;
+                };
+                if !transition.next_playing && transition.cancelled_buffering {
+                    let _ = state.next_playback_generation();
                 }
-                ps.is_playing = !ps.is_playing;
-                if ps.is_playing && needs_cold_load {
-                    ps.is_buffering = true;
-                }
-                (ps.is_playing, ps.clone(), ps.position_secs)
+                (transition, ps.clone())
             };
-            if next_playing && needs_cold_load {
+            if transition.next_playing && needs_cold_load {
                 let app_h = app_handle.clone();
                 let st = state.clone();
                 tauri::async_runtime::spawn(async move {
                     crate::commands::resume_restored_track(app_h, st).await;
                 });
             } else {
-                state.audio.send(if next_playing {
+                state.audio.send(if transition.next_playing {
                     AudioCommand::Play
                 } else {
                     AudioCommand::Pause
                 });
-                sync_smtc_and_discord(&state, next_playing, pos);
-                if !next_playing {
+                state.update_smtc_playback(transition.next_playing, transition.position_secs);
+                state.discord.update_track(
+                    transition.track,
+                    transition.next_playing,
+                    transition.position_secs,
+                    transition.duration_secs,
+                );
+                if !transition.next_playing {
                     state.persist_session();
                 }
             }
@@ -119,22 +147,24 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             let _ = app_handle.emit("player:media-key", "previous");
         }
         MediaControlEvent::Stop => {
+            let _ = state.next_playback_generation();
+            state.current_streams.lock().clear();
             let snap = {
                 let mut ps = state.player_state.lock();
-                ps.is_playing = false;
+                crate::commands::apply_stop_state(&mut ps);
                 ps.clone()
             };
             state.audio.send(AudioCommand::Stop);
             state.update_smtc_stopped();
             state.discord.clear();
+            state.persist_session();
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::SetPosition(pos) => {
             let has_loaded_stream = !state.current_streams.lock().is_empty();
             let (clamped, is_playing, snap) = {
                 let mut ps = state.player_state.lock();
-                let secs = pos.0.as_secs_f64().clamp(0.0, ps.duration_secs.max(0.0));
-                ps.position_secs = secs;
+                let secs = apply_smtc_set_position(&mut ps, pos.0.as_secs_f64());
                 (secs, ps.is_playing, ps.clone())
             };
             if has_loaded_stream {
@@ -152,8 +182,7 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             };
             let (clamped, is_playing, snap) = {
                 let mut ps = state.player_state.lock();
-                let secs = (ps.position_secs + delta).clamp(0.0, ps.duration_secs.max(0.0));
-                ps.position_secs = secs;
+                let secs = apply_smtc_seek_delta(&mut ps, delta);
                 (secs, ps.is_playing, ps.clone())
             };
             if has_loaded_stream {
@@ -171,8 +200,7 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             };
             let (clamped, is_playing, snap) = {
                 let mut ps = state.player_state.lock();
-                let secs = (ps.position_secs + delta).clamp(0.0, ps.duration_secs.max(0.0));
-                ps.position_secs = secs;
+                let secs = apply_smtc_seek_delta(&mut ps, delta);
                 (secs, ps.is_playing, ps.clone())
             };
             if has_loaded_stream {
@@ -228,31 +256,39 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
             "tray_show" => toggle_main_window(app),
             "tray_play_pause" => {
                 let needs_cold_load = state_menu.current_streams.lock().is_empty();
-                let (next_playing, pos, snap) = {
+                let (transition, snap) = {
                     let mut ps = state_menu.player_state.lock();
-                    if ps.current_track.is_none() {
+                    let Some(transition) =
+                        crate::commands::apply_toggle_play_pause_state(&mut ps, needs_cold_load)
+                    else {
                         return;
+                    };
+                    if !transition.next_playing && transition.cancelled_buffering {
+                        let _ = state_menu.next_playback_generation();
                     }
-                    ps.is_playing = !ps.is_playing;
-                    if ps.is_playing && needs_cold_load {
-                        ps.is_buffering = true;
-                    }
-                    (ps.is_playing, ps.position_secs, ps.clone())
+                    (transition, ps.clone())
                 };
-                if next_playing && needs_cold_load {
+                if transition.next_playing && needs_cold_load {
                     let app_h = app.clone();
                     let st = state_menu.clone();
                     tauri::async_runtime::spawn(async move {
                         crate::commands::resume_restored_track(app_h, st).await;
                     });
                 } else {
-                    state_menu.audio.send(if next_playing {
+                    state_menu.audio.send(if transition.next_playing {
                         AudioCommand::Play
                     } else {
                         AudioCommand::Pause
                     });
-                    sync_smtc_and_discord(&state_menu, next_playing, pos);
-                    if !next_playing {
+                    state_menu
+                        .update_smtc_playback(transition.next_playing, transition.position_secs);
+                    state_menu.discord.update_track(
+                        transition.track,
+                        transition.next_playing,
+                        transition.position_secs,
+                        transition.duration_secs,
+                    );
+                    if !transition.next_playing {
                         state_menu.persist_session();
                     }
                 }
@@ -303,5 +339,110 @@ pub fn toggle_main_window(app: &AppHandle) {
             let _ = win.unminimize();
             let _ = win.set_focus();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_smtc_seek_delta, apply_smtc_set_position};
+    use crate::commands::{apply_pause_state, apply_stop_state, apply_toggle_play_pause_state};
+    use crate::models::{PlayerStateSnapshot, TrackItem};
+
+    fn sample_track() -> TrackItem {
+        TrackItem {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Sample Track".into(),
+            artist: "Sample Artist".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: 200,
+            thumbnail_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn smtc_seek_helpers_clamp_bounds_and_ignore_non_finite_values() {
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(sample_track()),
+            is_playing: true,
+            position_secs: 50.0,
+            duration_secs: 200.0,
+            ..Default::default()
+        };
+
+        assert_eq!(apply_smtc_set_position(&mut ps, -15.0), 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+
+        assert_eq!(apply_smtc_set_position(&mut ps, 350.0), 200.0);
+        assert_eq!(ps.position_secs, 200.0);
+
+        assert_eq!(apply_smtc_set_position(&mut ps, 75.5), 75.5);
+        assert_eq!(ps.position_secs, 75.5);
+
+        assert_eq!(apply_smtc_set_position(&mut ps, f64::NAN), 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+
+        assert_eq!(apply_smtc_set_position(&mut ps, f64::INFINITY), 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+
+        // Delta seeking forwards, backwards, clamping to [0, duration], and preserving position on non-finite deltas.
+        ps.position_secs = 195.0;
+        assert_eq!(apply_smtc_seek_delta(&mut ps, 10.0), 200.0);
+        assert_eq!(ps.position_secs, 200.0);
+
+        assert_eq!(apply_smtc_seek_delta(&mut ps, -10.0), 190.0);
+        assert_eq!(ps.position_secs, 190.0);
+
+        assert_eq!(apply_smtc_seek_delta(&mut ps, -500.0), 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+
+        ps.position_secs = 42.0;
+        assert_eq!(apply_smtc_seek_delta(&mut ps, f64::NAN), 42.0);
+        assert_eq!(ps.position_secs, 42.0);
+
+        assert_eq!(apply_smtc_seek_delta(&mut ps, f64::INFINITY), 42.0);
+        assert_eq!(ps.position_secs, 42.0);
+
+        assert_eq!(apply_smtc_seek_delta(&mut ps, f64::NEG_INFINITY), 42.0);
+        assert_eq!(ps.position_secs, 42.0);
+    }
+
+    #[test]
+    fn smtc_stop_and_pause_transitions_reset_buffering_and_allow_clean_cold_reload() {
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(sample_track()),
+            is_playing: true,
+            is_buffering: true,
+            position_secs: 64.5,
+            duration_secs: 200.0,
+            ..Default::default()
+        };
+
+        // Explicit Stop clears playing, buffering, and resets position to 0.0.
+        apply_stop_state(&mut ps);
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+        assert_eq!(ps.position_secs, 0.0);
+
+        // Next Play after Stop (with cleared streams -> needs_cold_load = true) triggers cold reload.
+        let resumed = apply_toggle_play_pause_state(&mut ps, true)
+            .expect("cold reload after SMTC Stop should transition");
+        assert!(resumed.next_playing);
+        assert!(!resumed.cancelled_buffering);
+        assert!(ps.is_playing);
+        assert!(ps.is_buffering);
+        assert_eq!(resumed.position_secs, 0.0);
+
+        // Explicit SMTC Pause while still buffering cancels buffering and clears both flags.
+        assert!(apply_pause_state(&mut ps));
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+
+        // Pausing when not buffering returns false.
+        ps.is_playing = true;
+        assert!(!apply_pause_state(&mut ps));
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
     }
 }
