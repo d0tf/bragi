@@ -246,6 +246,23 @@ fn pad_discord_text(text: &str) -> String {
     }
 }
 
+fn build_discord_watch_url(video_id: &str) -> Option<String> {
+    if crate::ytm::is_valid_youtube_id(video_id) {
+        Some(format!("https://music.youtube.com/watch?v={video_id}"))
+    } else {
+        None
+    }
+}
+
+fn select_discord_large_image(thumbnail_url: &str) -> &str {
+    let trimmed = thumbnail_url.trim();
+    if crate::ytm::is_valid_https_stream_url(trimmed) {
+        trimmed
+    } else {
+        "bragi_logo"
+    }
+}
+
 fn send_presence(
     client: &mut Option<DiscordIpcClient>,
     cfg: &DiscordConfig,
@@ -260,7 +277,7 @@ fn send_presence(
 
     let details = pad_discord_text(&track.title);
     let state = pad_discord_text(&track.artist);
-    let watch_url = format!("https://music.youtube.com/watch?v={}", track.video_id);
+    let watch_url = build_discord_watch_url(&track.video_id);
     let large_text = if !is_playing {
         "Paused".to_string()
     } else {
@@ -272,12 +289,10 @@ fn send_presence(
             .unwrap_or_else(|| "Bragi".to_string())
     };
 
-    let mut assets = activity::Assets::new().large_text(&large_text);
-    if !track.thumbnail_url.is_empty() {
-        assets = assets.large_image(&track.thumbnail_url);
-    } else {
-        assets = assets.large_image("bragi_logo");
-    }
+    let large_image = select_discord_large_image(&track.thumbnail_url);
+    let assets = activity::Assets::new()
+        .large_text(&large_text)
+        .large_image(large_image);
 
     let status_type = match cfg.status_display_type {
         DiscordStatusDisplay::App => activity::StatusDisplayType::Name,
@@ -289,9 +304,12 @@ fn send_presence(
         .activity_type(activity::ActivityType::Listening)
         .status_display_type(status_type)
         .details(&details)
-        .details_url(&watch_url)
         .state(&state)
         .assets(assets);
+
+    if let Some(ref url) = watch_url {
+        payload = payload.details_url(url);
+    }
 
     if is_playing && !cfg.hide_duration_left && duration_secs > 1.0 {
         if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -302,9 +320,11 @@ fn send_presence(
         }
     }
 
-    let buttons = vec![activity::Button::new("Listen on YouTube Music", &watch_url)];
     if cfg.show_listen_button {
-        payload = payload.buttons(buttons);
+        if let Some(ref url) = watch_url {
+            let buttons = vec![activity::Button::new("Listen on YouTube Music", url)];
+            payload = payload.buttons(buttons);
+        }
     }
 
     ipc.set_activity(payload).is_ok()
@@ -348,5 +368,38 @@ mod tests {
             t0 + Duration::from_secs(5),
             backoff
         ));
+    }
+
+    #[test]
+    fn discord_url_helpers_reject_invalid_ids_and_non_https_artwork() {
+        assert_eq!(
+            build_discord_watch_url("dQw4w9WgXcQ").as_deref(),
+            Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+        assert_eq!(build_discord_watch_url("bad&id=1"), None);
+        assert_eq!(build_discord_watch_url("../x"), None);
+        assert_eq!(build_discord_watch_url(""), None);
+
+        assert_eq!(
+            select_discord_large_image("https://i.ytimg.com/vi/abc/hqdefault.jpg"),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+        );
+        assert_eq!(
+            select_discord_large_image("  https://i.ytimg.com/vi/abc/hqdefault.jpg  "),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+        );
+        assert_eq!(
+            select_discord_large_image("http://i.ytimg.com/a.jpg"),
+            "bragi_logo"
+        );
+        assert_eq!(
+            select_discord_large_image("https://127.0.0.1/img.png"),
+            "bragi_logo"
+        );
+        assert_eq!(
+            select_discord_large_image("javascript:alert(1)"),
+            "bragi_logo"
+        );
+        assert_eq!(select_discord_large_image(""), "bragi_logo");
     }
 }
