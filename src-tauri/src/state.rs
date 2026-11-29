@@ -212,13 +212,7 @@ impl AppState {
 
     pub fn update_smtc_metadata(&self, track: &TrackItem) {
         if let Some(controls) = self.smtc.lock().as_mut() {
-            let trimmed_cover = track.thumbnail_url.trim();
-            let cover =
-                if trimmed_cover.starts_with("https://") || trimmed_cover.starts_with("http://") {
-                    Some(trimmed_cover)
-                } else {
-                    None
-                };
+            let cover = sanitize_artwork_url(&track.thumbnail_url);
             let dur = if track.duration_secs > 0 {
                 Some(std::time::Duration::from_secs(track.duration_secs as u64))
             } else {
@@ -334,12 +328,29 @@ pub fn build_last_session_snapshot(ps: &PlayerStateSnapshot) -> Option<LastSessi
     })
 }
 
+fn sanitize_artwork_url(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if crate::ytm::is_valid_https_stream_url(trimmed) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 pub fn load_last_session(path: &Path) -> Option<LastSessionSnapshot> {
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<LastSessionSnapshot>(&raw).ok()
+    let session = serde_json::from_str::<LastSessionSnapshot>(&raw).ok()?;
+    if !crate::ytm::is_valid_youtube_id(&session.current_track.video_id) {
+        return None;
+    }
+    Some(session)
 }
 
 pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnapshot) {
+    if !crate::ytm::is_valid_youtube_id(&session.current_track.video_id) {
+        return;
+    }
+
     let dur = session
         .duration_secs
         .max(session.current_track.duration_secs as f64);
@@ -352,12 +363,27 @@ pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnap
         session.position_secs
     };
 
-    let queue = if session.queue.is_empty() {
+    let filtered_queue: Vec<TrackItem> = session
+        .queue
+        .into_iter()
+        .filter(|t| crate::ytm::is_valid_youtube_id(&t.video_id))
+        .collect();
+    let queue = if filtered_queue.is_empty() {
         vec![session.current_track.clone()]
     } else {
-        session.queue
+        filtered_queue
     };
-    let queue_index = session.queue_index.min(queue.len().saturating_sub(1));
+    let queue_index = if queue
+        .get(session.queue_index)
+        .is_some_and(|t| t.video_id == session.current_track.video_id)
+    {
+        session.queue_index
+    } else {
+        queue
+            .iter()
+            .position(|t| t.video_id == session.current_track.video_id)
+            .unwrap_or_else(|| session.queue_index.min(queue.len().saturating_sub(1)))
+    };
 
     ps.current_track = Some(session.current_track);
     ps.is_playing = false;
@@ -377,7 +403,7 @@ pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnap
 mod tests {
     use super::{
         FetchCache, MAX_CACHED_COLLECTIONS, MAX_CACHED_SEARCHES, PlaybackGeneration,
-        apply_last_session, build_last_session_snapshot,
+        apply_last_session, build_last_session_snapshot, load_last_session, sanitize_artwork_url,
     };
     use crate::models::{
         CollectionDetail, LastSessionSnapshot, PlayerStateSnapshot, ShelfItem, TrackItem,
@@ -610,5 +636,93 @@ mod tests {
         );
         assert_eq!(ps.position_secs, 42.0);
         assert_eq!(ps.repeat_mode, "one");
+    }
+
+    #[test]
+    fn apply_last_session_rejects_invalid_video_ids_and_filters_invalid_queue_entries() {
+        let mut invalid_track = make_track(1);
+        invalid_track.video_id = "abc&evil=1".into();
+
+        let mut ps = PlayerStateSnapshot::default();
+        let invalid_session = LastSessionSnapshot {
+            current_track: invalid_track.clone(),
+            position_secs: 15.0,
+            duration_secs: 200.0,
+            queue: vec![invalid_track.clone(), make_track(2)],
+            queue_index: 0,
+            repeat_mode: "all".into(),
+            shuffle: true,
+        };
+        apply_last_session(&mut ps, invalid_session.clone());
+        assert!(ps.current_track.is_none());
+        assert!(ps.queue.is_empty());
+
+        // load_last_session also rejects a persisted snapshot with an invalid current_track.video_id
+        let temp_path = std::env::temp_dir().join(format!(
+            "bragi-invalid-last-session-{}.json",
+            std::process::id()
+        ));
+        let serialized = serde_json::to_string(&invalid_session).expect("serialize session");
+        std::fs::write(&temp_path, serialized).expect("write temp session");
+        let loaded = load_last_session(&temp_path);
+        let _ = std::fs::remove_file(&temp_path);
+        assert!(loaded.is_none());
+
+        // Valid current track with a mixed queue drops invalid items and keeps a valid queue_index.
+        let valid_a = make_track(10);
+        let valid_b = make_track(11);
+        let mut bad_q = make_track(12);
+        bad_q.video_id = "../traverse".into();
+
+        let mixed_session = LastSessionSnapshot {
+            current_track: valid_b.clone(),
+            position_secs: 30.0,
+            duration_secs: 200.0,
+            queue: vec![
+                bad_q.clone(),
+                valid_a.clone(),
+                valid_b.clone(),
+                invalid_track,
+            ],
+            queue_index: 2,
+            repeat_mode: "off".into(),
+            shuffle: false,
+        };
+        apply_last_session(&mut ps, mixed_session);
+        assert_eq!(
+            ps.current_track.as_ref().map(|t| t.video_id.as_str()),
+            Some("vid_0011")
+        );
+        assert_eq!(ps.queue.len(), 2);
+        assert_eq!(ps.queue[0].video_id, "vid_0010");
+        assert_eq!(ps.queue[1].video_id, "vid_0011");
+        assert_eq!(ps.queue_index, 1);
+
+        // If every queue item is invalid, fallback to single-item queue containing current_track.
+        let all_bad_queue_session = LastSessionSnapshot {
+            current_track: valid_a.clone(),
+            position_secs: 12.0,
+            duration_secs: 200.0,
+            queue: vec![bad_q],
+            queue_index: 0,
+            repeat_mode: "off".into(),
+            shuffle: false,
+        };
+        apply_last_session(&mut ps, all_bad_queue_session);
+        assert_eq!(ps.queue.len(), 1);
+        assert_eq!(ps.queue[0].video_id, "vid_0010");
+        assert_eq!(ps.queue_index, 0);
+    }
+
+    #[test]
+    fn sanitize_artwork_url_allows_public_https_and_rejects_http_or_loopback() {
+        assert_eq!(
+            sanitize_artwork_url("  https://lh3.googleusercontent.com/cover  "),
+            Some("https://lh3.googleusercontent.com/cover")
+        );
+        assert_eq!(sanitize_artwork_url("http://i.ytimg.com/a.jpg"), None);
+        assert_eq!(sanitize_artwork_url("https://127.0.0.1/a.png"), None);
+        assert_eq!(sanitize_artwork_url("file:///C:/a.png"), None);
+        assert_eq!(sanitize_artwork_url(""), None);
     }
 }
