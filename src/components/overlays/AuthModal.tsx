@@ -30,6 +30,7 @@ import { useAppStore } from '@/stores/appStore';
 
 type CookieGuideTab = 'file' | 'devtools';
 
+const MAX_COOKIE_FILE_BYTES = 512 * 1024;
 const YTM_WEB_URL = 'https://music.youtube.com';
 const CHROME_COOKIES_EXT_URL =
   'https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc';
@@ -51,10 +52,13 @@ export function AuthModal() {
 
   // Close modal automatically once sign-in succeeds
   useEffect(() => {
-    if (open && auth.is_logged_in && waitingPopup) {
-      setWaitingPopup(false);
-      setError(null);
-      setOpen(false);
+    if (auth.is_logged_in) {
+      setCookieInput('');
+      if (open && waitingPopup) {
+        setWaitingPopup(false);
+        setError(null);
+        setOpen(false);
+      }
     }
   }, [open, auth.is_logged_in, waitingPopup, setOpen]);
 
@@ -89,6 +93,7 @@ export function AuthModal() {
           void bragiApi.cancelYtmLogin();
           setWaitingPopup(false);
         }
+        setCookieInput('');
         setError(null);
         setOpen(false);
       }
@@ -104,6 +109,7 @@ export function AuthModal() {
       void bragiApi.cancelYtmLogin();
       setWaitingPopup(false);
     }
+    setCookieInput('');
     setError(null);
     setOpen(false);
   };
@@ -124,6 +130,12 @@ export function AuthModal() {
   const submitCookiePayload = async (raw: string) => {
     if (!raw.trim()) {
       setError('Clipboard or input is empty. Copy a request or import a cookies.txt file first.');
+      return;
+    }
+    if (raw.length > MAX_COOKIE_FILE_BYTES) {
+      setError(
+        'Cookie input is too large (max 512 KB). Export only music.youtube.com cookies and try again.',
+      );
       return;
     }
     setLoading(true);
@@ -149,7 +161,6 @@ export function AuthModal() {
         setError('Your clipboard is empty. Copy as cURL from music.youtube.com first.');
         return;
       }
-      setCookieInput(clipText);
       await submitCookiePayload(clipText);
     } catch {
       setError('Could not read clipboard automatically — paste manually into the box below.');
@@ -160,6 +171,12 @@ export function AuthModal() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > MAX_COOKIE_FILE_BYTES) {
+      setError(
+        'The selected file is too large (max 512 KB). Export only music.youtube.com cookies and try again.',
+      );
+      return;
+    }
     try {
       const text = await file.text();
       await submitCookiePayload(text);
