@@ -279,7 +279,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setSeekPreviewSecs: (secs) => set({ seekPreviewSecs: secs }),
   setContextMenuTarget: (target) => set({ contextMenuTarget: target }),
-  copyShareLink: async (url, label = 'Clean link copied') => {
+  copyShareLink: async (url, label = 'Link copied') => {
     try {
       await navigator.clipboard?.writeText(url);
       set({ shareToast: label });

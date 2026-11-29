@@ -231,7 +231,7 @@ export function CollectionPage() {
                   return shareUrl ? (
                     <Button
                       variant="secondary"
-                      title="Copy clean YouTube Music link"
+                      title="Copy link"
                       onClick={() => void copyShareLink(shareUrl)}
                     >
                       <Share2 size={14} strokeWidth={1.75} />
