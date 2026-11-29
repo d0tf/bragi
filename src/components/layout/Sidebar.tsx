@@ -16,7 +16,8 @@ export function Sidebar() {
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const config = useAppStore((s) => s.config);
-  const player = useAppStore((s) => s.player);
+  const activeStream = useAppStore((s) => s.player.active_stream);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
 
   const navRef = useRef<HTMLElement>(null);
   const indicatorRef = useRef<HTMLDivElement>(null);
@@ -117,18 +118,18 @@ export function Sidebar() {
           <Text as="span" size="xs" tone="muted" weight="medium">
             Audio engine
           </Text>
-          <Badge variant={player.active_stream ? 'accent' : 'neutral'} mono>
+          <Badge variant={activeStream ? 'accent' : 'neutral'} mono>
             <Disc3
               size={11}
               strokeWidth={1.75}
-              className={player.is_playing ? 'animate-spin' : ''}
+              className={isPlaying ? 'animate-spin' : ''}
             />
-            {player.active_stream ? player.active_stream.codec : 'Idle'}
+            {activeStream ? activeStream.codec : 'Idle'}
           </Badge>
         </div>
         <Mono as="div" tone="secondary" className="truncate">
-          {player.active_stream
-            ? `${player.active_stream.bitrate_kbps} kbps · ${(player.active_stream.sample_rate / 1000).toFixed(1)} kHz`
+          {activeStream
+            ? `${activeStream.bitrate_kbps} kbps · ${(activeStream.sample_rate / 1000).toFixed(1)} kHz`
             : 'Ready'}
         </Mono>
       </div>

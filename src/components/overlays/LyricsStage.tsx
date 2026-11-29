@@ -85,11 +85,9 @@ export function LyricsStage() {
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [userScrolled, setUserScrolled] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<LyricsProviderId | null>(null);
-  const [interpolatedMs, setInterpolatedMs] = useState(0);
   const [ambientVideo, setAmbientVideo] = useState<AmbientVideoInfo | null>(null);
   const [ambientVideoReady, setAmbientVideoReady] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(() => prefersReducedMotion());
-  const anchorRef = useRef<{ posMs: number; wallMs: number }>({ posMs: 0, wallMs: 0 });
   const programmaticScrollUntil = useRef(0);
   const videoReqSeq = useRef(0);
   const latestPosRef = useRef(0);
@@ -452,30 +450,12 @@ export function LyricsStage() {
     return libraryData.liked_tracks.some((t) => t.video_id === track.video_id);
   }, [track, libraryData]);
 
-  useEffect(() => {
-    const posMs = player.position_secs * 1000;
-    anchorRef.current = { posMs, wallMs: performance.now() };
-    setInterpolatedMs(posMs);
-  }, [player.position_secs, track?.video_id]);
-
   const hasWordSync = useMemo(
     () => Boolean(lyrics?.synced && lyrics.lines.some((l) => l.words.length > 0)),
     [lyrics],
   );
 
-  useEffect(() => {
-    if (!open || stageMode !== 'lyrics' || !player.is_playing || !hasWordSync) return;
-    let rafId = 0;
-    const step = () => {
-      const elapsed = Math.min(250, Math.max(0, performance.now() - anchorRef.current.wallMs));
-      setInterpolatedMs(anchorRef.current.posMs + elapsed);
-      rafId = requestAnimationFrame(step);
-    };
-    rafId = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(rafId);
-  }, [open, stageMode, player.is_playing, hasWordSync]);
-
-  const currentMs = hasWordSync ? interpolatedMs : player.position_secs * 1000;
+  const currentMs = (seekPreviewSecs ?? player.position_secs) * 1000;
 
   const activeIndex = useMemo(() => {
     if (!lyrics?.synced || lyrics.lines.length === 0) return -1;
@@ -1027,6 +1007,8 @@ export function LyricsStage() {
                           isNeighbor={isNeighbor}
                           isPast={isPast}
                           currentMs={currentMs}
+                          isPlaying={open && stageMode === 'lyrics' && player.is_playing && seekPreviewSecs === null}
+                          videoId={track.video_id}
                         />
                         {showRomanization &&
                           line.romanized &&
@@ -1094,34 +1076,25 @@ function KaraokeLineText({
   isNeighbor,
   isPast,
   currentMs,
+  isPlaying,
+  videoId,
 }: {
   line: LyricLine;
   isActive: boolean;
   isNeighbor: boolean;
   isPast: boolean;
   currentMs: number;
+  isPlaying: boolean;
+  videoId: string;
 }) {
   if (isActive && line.words.length > 0) {
     return (
-      <LyricActive className="flex flex-wrap gap-x-[0.28em] gap-y-1">
-        {line.words.map((w, i) => {
-          const span = Math.max(80, w.end_ms - w.time_ms);
-          const pct = Math.min(100, Math.max(0, ((currentMs - w.time_ms) / span) * 100));
-          const lit = pct > 0 && pct < 100;
-          return (
-            <span
-              key={`${w.time_ms}-${i}`}
-              className="karaoke-line-fill transition-transform duration-150 ease-[var(--ease-out)]"
-              style={{
-                transform: lit ? 'translateY(-1.5px)' : undefined,
-                backgroundImage: `linear-gradient(90deg, var(--bragi-ink-primary) ${pct}%, var(--bragi-ink-muted) ${pct}%)`,
-              }}
-            >
-              {w.word}
-            </span>
-          );
-        })}
-      </LyricActive>
+      <ActiveWordSyncedLine
+        line={line}
+        basePosMs={currentMs}
+        isPlaying={isPlaying}
+        videoId={videoId}
+      />
     );
   }
 
@@ -1130,6 +1103,60 @@ function KaraokeLineText({
   }
 
   return <Lyric tone={isPast ? 'muted' : isNeighbor ? 'secondary' : 'muted'}>{line.text}</Lyric>;
+}
+
+function ActiveWordSyncedLine({
+  line,
+  basePosMs,
+  isPlaying,
+  videoId,
+}: {
+  line: LyricLine;
+  basePosMs: number;
+  isPlaying: boolean;
+  videoId: string;
+}) {
+  const anchorRef = useRef({ posMs: basePosMs, wallMs: performance.now() });
+  const [liveMs, setLiveMs] = useState(basePosMs);
+
+  useEffect(() => {
+    anchorRef.current = { posMs: basePosMs, wallMs: performance.now() };
+    setLiveMs(basePosMs);
+  }, [basePosMs, videoId]);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const step = () => {
+      const elapsed = Math.min(250, Math.max(0, performance.now() - anchorRef.current.wallMs));
+      setLiveMs(anchorRef.current.posMs + elapsed);
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying]);
+
+  return (
+    <LyricActive className="flex flex-wrap gap-x-[0.28em] gap-y-1">
+      {line.words.map((w, i) => {
+        const span = Math.max(80, w.end_ms - w.time_ms);
+        const pct = Math.min(100, Math.max(0, ((liveMs - w.time_ms) / span) * 100));
+        const lit = pct > 0 && pct < 100;
+        return (
+          <span
+            key={`${w.time_ms}-${i}`}
+            className="karaoke-line-fill transition-transform duration-150 ease-[var(--ease-out)]"
+            style={{
+              transform: lit ? 'translateY(-1.5px)' : undefined,
+              backgroundImage: `linear-gradient(90deg, var(--bragi-ink-primary) ${pct}%, var(--bragi-ink-muted) ${pct}%)`,
+            }}
+          >
+            {w.word}
+          </span>
+        );
+      })}
+    </LyricActive>
+  );
 }
 
 function InstrumentalDots({ progress }: { progress: number }) {

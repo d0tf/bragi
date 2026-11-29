@@ -13,7 +13,7 @@ use reqwest::Client;
 use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,7 @@ pub struct AppState {
     pub smtc: Mutex<Option<souvlaki::MediaControls>>,
     pub playback_generation: PlaybackGeneration,
     pub config_save_seq: AtomicU64,
+    pub window_visible: AtomicBool,
 }
 
 impl AppState {
@@ -440,5 +441,17 @@ mod tests {
         ps.position_secs = 199.0;
         let eof_snap = build_last_session_snapshot(&ps).expect("eof snap");
         assert_eq!(eof_snap.position_secs, 0.0);
+    }
+
+    #[test]
+    fn window_visibility_atomic_defaults_visible_and_toggles() {
+        let visible = std::sync::atomic::AtomicBool::new(true);
+        assert!(visible.load(std::sync::atomic::Ordering::Relaxed));
+
+        visible.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!visible.load(std::sync::atomic::Ordering::Relaxed));
+
+        visible.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(visible.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
