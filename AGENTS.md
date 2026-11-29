@@ -39,7 +39,7 @@ src/
 src-tauri/
 ├── icons/                # 6 active Tauri runtime, installer, and system tray icons
 └── src/
-    ├── audio/            # Pure-Rust audio engine, HTTP range MediaSource, 64-bit Biquad EQ DSP
+    ├── audio/            # Pure-Rust audio engine, bounded offline LRU cache (cache.rs), HTTP range MediaSource, 64-bit Biquad EQ DSP
     ├── auth/             # Modular auth (auth/{mod,storage,cookies,profile}.rs): Ephemeral WebView2 + Cookie auth + Windows Credential Manager cache
     ├── platform/         # Windows SMTC (souvlaki) & System Tray integration
     ├── plugins/          # Curated plugins (discord, do_not_track, lyrics/ incl. romanize.rs, precise_volume, sponsorblock)

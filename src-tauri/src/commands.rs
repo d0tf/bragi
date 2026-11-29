@@ -1,10 +1,12 @@
 use crate::audio::engine::AudioCommand;
 use crate::config::{
-    AppConfig, EqPreset, EqualizerConfig, LyricsProviderId, QualityPreference, builtin_eq_presets,
+    AppConfig, DoNotTrackConfig, EqPreset, EqualizerConfig, LyricsProviderId, QualityPreference,
+    SponsorBlockConfig, builtin_eq_presets,
 };
 use crate::models::{
-    AmbientVideoInfo, AuthState, CollectionDetail, DeviceLoginPrompt, HomeShelf, LibraryData,
-    LyricsResult, PlayerStateSnapshot, PrivacyStats, ShelfItem, TrackItem,
+    AmbientVideoInfo, AudioCacheStats, AuthState, CollectionDetail, DeviceLoginPrompt, HomeShelf,
+    LibraryData, LyricsResult, PlayerStateSnapshot, PrivacyStats, ResolvedAudioStream, ShelfItem,
+    TrackItem,
 };
 use crate::plugins::precise_volume::step_volume;
 use crate::plugins::sponsorblock;
@@ -56,6 +58,13 @@ pub fn update_config(
 
     // Sync Discord Rich Presence live
     state.discord.update_config(new_config.discord.clone());
+
+    // Sync offline audio cache budget if changed
+    if prev.audio_cache.max_size_mb != new_config.audio_cache.max_size_mb {
+        state
+            .audio_cache
+            .set_max_bytes(new_config.audio_cache.max_bytes());
+    }
 
     // Sync Windows Start-at-Login if changed
     if prev.general.start_at_login != new_config.general.start_at_login {
@@ -617,6 +626,55 @@ fn apply_clear_upcoming_queue(ps: &mut PlayerStateSnapshot) -> bool {
     true
 }
 
+fn spawn_background_cache_download(
+    state: &SharedAppState,
+    video_id: String,
+    stream: ResolvedAudioStream,
+) {
+    if stream.url.is_empty() {
+        return;
+    }
+    let Some(guard) = state.audio_cache.try_begin_download(&video_id) else {
+        return;
+    };
+    let cache = state.audio_cache.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        cache.download_and_store(video_id, stream).await;
+    });
+}
+
+fn spawn_opportunistic_sponsorblock(
+    app: AppHandle,
+    state: SharedAppState,
+    video_id: String,
+    generation: u64,
+    sb_cfg: SponsorBlockConfig,
+    dnt_cfg: DoNotTrackConfig,
+) {
+    if !sb_cfg.enabled || sb_cfg.categories.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let segments =
+            sponsorblock::fetch_segments(&state.http, &video_id, &sb_cfg, &dnt_cfg, &state.dnt)
+                .await;
+        if segments.is_empty() || !state.is_playback_generation_current(generation) {
+            return;
+        }
+        let snap = {
+            let mut ps = state.player_state.lock();
+            if !state.is_playback_generation_current(generation) {
+                return;
+            }
+            ps.sponsor_segments = segments.clone();
+            ps.clone()
+        };
+        state.audio.send(AudioCommand::SetSponsorSegments(segments));
+        let _ = app.emit("player:state", snap);
+    });
+}
+
 #[tauri::command]
 pub fn get_player_state(state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
     state.player_state.lock().clone()
@@ -645,27 +703,51 @@ pub async fn play_track(
     state.update_smtc_metadata(&track);
     let _ = app.emit("player:state", state.player_state.lock().clone());
 
-    let is_logged_in = state.auth.get_state().await.is_logged_in;
-    let (quality_cfg, sb_cfg, dnt_cfg) = {
+    let (quality_cfg, sb_cfg, dnt_cfg, cache_enabled) = {
         let cfg = state.config.lock();
         (
             cfg.quality_changer.clone(),
             cfg.sponsorblock.clone(),
             cfg.do_not_track.clone(),
+            cfg.audio_cache.enabled,
         )
     };
 
-    // Resolve adaptive audio streams + SponsorBlock segments in parallel
-    let (stream_res, segments) = tokio::join!(
-        ytm::resolve_audio_streams(
-            &state.http,
-            &state.rustypipe,
-            &track.video_id,
-            &quality_cfg,
-            is_logged_in
-        ),
-        sponsorblock::fetch_segments(&state.http, &track.video_id, &sb_cfg, &dnt_cfg, &state.dnt)
-    );
+    let cached_hit = if cache_enabled {
+        state.audio_cache.get(&track.video_id)
+    } else {
+        None
+    };
+
+    let (stream_res, local_path, segments) = if let Some((cached_path, cached_stream)) = cached_hit
+    {
+        let available = vec![cached_stream.info.clone()];
+        (
+            Ok((cached_stream, available)),
+            Some(cached_path),
+            Vec::new(),
+        )
+    } else {
+        let is_logged_in = state.auth.get_state().await.is_logged_in;
+        // Resolve adaptive audio streams + SponsorBlock segments in parallel
+        let (res, segs) = tokio::join!(
+            ytm::resolve_audio_streams(
+                &state.http,
+                &state.rustypipe,
+                &track.video_id,
+                &quality_cfg,
+                is_logged_in
+            ),
+            sponsorblock::fetch_segments(
+                &state.http,
+                &track.video_id,
+                &sb_cfg,
+                &dnt_cfg,
+                &state.dnt
+            )
+        );
+        (res, None, segs)
+    };
 
     if !state.is_playback_generation_current(generation) {
         return Ok(state.player_state.lock().clone());
@@ -720,12 +802,27 @@ pub async fn play_track(
             let full_list = vec![chosen.clone()];
             *state.current_streams.lock() = full_list;
 
+            let is_cache_hit = local_path.is_some();
             state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
-                stream: chosen,
+                stream: chosen.clone(),
+                local_path,
                 start_secs: 0.0,
                 auto_play: true,
             });
+
+            if is_cache_hit {
+                spawn_opportunistic_sponsorblock(
+                    app.clone(),
+                    state.inner().clone(),
+                    track.video_id.clone(),
+                    generation,
+                    sb_cfg,
+                    dnt_cfg,
+                );
+            } else if cache_enabled {
+                spawn_background_cache_download(state.inner(), track.video_id.clone(), chosen);
+            }
 
             // Promote Bragi as the active Windows SMTC media session so hardware media keys route here
             state.update_smtc_metadata(&enriched_track);
@@ -947,26 +1044,50 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
     };
 
     let generation = state.next_playback_generation();
-    let (q_cfg, sb_cfg, dnt_cfg) = {
+    let (q_cfg, sb_cfg, dnt_cfg, cache_enabled) = {
         let cfg = state.config.lock();
         (
             cfg.quality_changer.clone(),
             cfg.sponsorblock.clone(),
             cfg.do_not_track.clone(),
+            cfg.audio_cache.enabled,
         )
     };
-    let is_logged_in = state.auth.get_state().await.is_logged_in;
 
-    let (stream_res, segments) = tokio::join!(
-        ytm::resolve_audio_streams(
-            &state.http,
-            &state.rustypipe,
-            &track.video_id,
-            &q_cfg,
-            is_logged_in
-        ),
-        sponsorblock::fetch_segments(&state.http, &track.video_id, &sb_cfg, &dnt_cfg, &state.dnt)
-    );
+    let cached_hit = if cache_enabled {
+        state.audio_cache.get(&track.video_id)
+    } else {
+        None
+    };
+
+    let (stream_res, local_path, segments) = if let Some((cached_path, cached_stream)) = cached_hit
+    {
+        let available = vec![cached_stream.info.clone()];
+        (
+            Ok((cached_stream, available)),
+            Some(cached_path),
+            Vec::new(),
+        )
+    } else {
+        let is_logged_in = state.auth.get_state().await.is_logged_in;
+        let (res, segs) = tokio::join!(
+            ytm::resolve_audio_streams(
+                &state.http,
+                &state.rustypipe,
+                &track.video_id,
+                &q_cfg,
+                is_logged_in
+            ),
+            sponsorblock::fetch_segments(
+                &state.http,
+                &track.video_id,
+                &sb_cfg,
+                &dnt_cfg,
+                &state.dnt
+            )
+        );
+        (res, None, segs)
+    };
 
     if !state.is_playback_generation_current(generation) {
         return;
@@ -1003,13 +1124,27 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
                 ps.clone()
             };
 
+            let is_cache_hit = local_path.is_some();
             *state.current_streams.lock() = vec![chosen.clone()];
             state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
-                stream: chosen,
+                stream: chosen.clone(),
+                local_path,
                 start_secs: clamped_start,
                 auto_play: true,
             });
+            if is_cache_hit {
+                spawn_opportunistic_sponsorblock(
+                    app.clone(),
+                    state.clone(),
+                    track.video_id.clone(),
+                    generation,
+                    sb_cfg,
+                    dnt_cfg,
+                );
+            } else if cache_enabled {
+                spawn_background_cache_download(&state, track.video_id.clone(), chosen);
+            }
             state.update_smtc_metadata(&track);
             state.update_smtc_playback(true, clamped_start);
             state
@@ -1187,12 +1322,17 @@ pub async fn switch_audio_quality(
                     ps.available_streams = available;
                     (ps.position_secs, ps.is_playing)
                 };
+                let cache_enabled = state.config.lock().audio_cache.enabled;
                 *state.current_streams.lock() = vec![chosen.clone()];
                 state.audio.send(AudioCommand::Load {
-                    stream: chosen,
+                    stream: chosen.clone(),
+                    local_path: None,
                     start_secs: live_pos,
                     auto_play: was_playing,
                 });
+                if cache_enabled {
+                    spawn_background_cache_download(state.inner(), track.video_id.clone(), chosen);
+                }
             }
             Err(err) => {
                 return Err(format!(
@@ -1272,6 +1412,18 @@ pub fn get_privacy_stats(state: State<'_, SharedAppState>) -> PrivacyStats {
 pub fn sanitize_share_url(state: State<'_, SharedAppState>, url: String) -> String {
     let cfg = state.config.lock().do_not_track.clone();
     state.dnt.sanitize_url(&url, &cfg)
+}
+
+// --- Offline Audio Cache ---
+
+#[tauri::command]
+pub fn get_audio_cache_stats(state: State<'_, SharedAppState>) -> AudioCacheStats {
+    state.audio_cache.stats()
+}
+
+#[tauri::command]
+pub fn clear_audio_cache(state: State<'_, SharedAppState>) -> AudioCacheStats {
+    state.audio_cache.clear()
 }
 
 #[cfg(test)]

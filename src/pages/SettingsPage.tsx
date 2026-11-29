@@ -23,9 +23,12 @@ import {
   resolvePlaybackShortcuts,
   type PlaybackShortcutAction,
 } from '@/lib/shortcuts';
+import { bragiApi } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type {
   AppConfig,
+  AudioCacheConfig,
+  AudioCacheStats,
   CodecPreference,
   DiscordStatusDisplay,
   LyricsProviderId,
@@ -61,6 +64,17 @@ const SPONSOR_CATEGORIES = [
   { id: 'selfpromo', label: 'Self-promo' },
 ];
 
+const DEFAULT_AUDIO_CACHE: AudioCacheConfig = {
+  enabled: true,
+  max_size_mb: 512,
+};
+
+function formatMb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
+}
+
 export function SettingsPage() {
   const config = useAppStore((s) => s.config);
   const updateConfig = useAppStore((s) => s.updateConfig);
@@ -74,12 +88,24 @@ export function SettingsPage() {
     tone: 'ember' | 'secondary';
     text: string;
   } | null>(null);
+  const [cacheStats, setCacheStats] = useState<AudioCacheStats | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const lockUntilRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+    bragiApi
+      .getAudioCacheStats()
+      .then((stats) => {
+        if (!cancelled) setCacheStats(stats);
+      })
+      .catch(() => {
+        // Ignore when running outside Tauri runtime
+      });
     return () => {
+      cancelled = true;
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
     };
   }, []);
@@ -222,6 +248,33 @@ export function SettingsPage() {
       d.shortcuts = { ...DEFAULT_PLAYBACK_SHORTCUTS };
       return d;
     });
+  };
+
+  const audioCache = config.audio_cache ?? DEFAULT_AUDIO_CACHE;
+
+  const handleCacheLimitChange = async (nextMb: number) => {
+    const next = structuredClone(config);
+    next.audio_cache = { ...audioCache, max_size_mb: nextMb };
+    await updateConfig(next);
+    try {
+      const refreshed = await bragiApi.getAudioCacheStats();
+      setCacheStats(refreshed);
+    } catch {
+      // Ignore when running outside Tauri runtime
+    }
+  };
+
+  const handleClearCache = async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    try {
+      const cleared = await bragiApi.clearAudioCache();
+      setCacheStats(cleared);
+    } catch {
+      // Ignore when running outside Tauri runtime
+    } finally {
+      setClearingCache(false);
+    }
   };
 
   const toggleSponsorCategory = (cat: string) => {
@@ -596,7 +649,7 @@ export function SettingsPage() {
           </section>
 
           {/* 4. Audio quality */}
-          <section id="settings-quality" className="space-y-3 scroll-mt-6">
+          <section id="settings-quality" className="space-y-4 scroll-mt-6">
             <Heading level={3}>Audio quality</Heading>
             <Card padding="none">
               <SettingRow
@@ -657,6 +710,71 @@ export function SettingsPage() {
                       })
                     }
                   />
+                }
+              />
+            </Card>
+
+            {/* Offline audio cache */}
+            <Card padding="none">
+              <SettingRow
+                title="Offline audio cache"
+                description="Cache played songs locally for instant replay and offline playback."
+                control={
+                  <Toggle
+                    label="Offline audio cache"
+                    checked={audioCache.enabled}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.audio_cache = {
+                          ...(d.audio_cache ?? DEFAULT_AUDIO_CACHE),
+                          enabled: v,
+                        };
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
+                title="Cache size limit"
+                description="Maximum disk space used for cached tracks; oldest songs are evicted automatically."
+                control={
+                  <Select
+                    aria-label="Cache size limit"
+                    disabled={!audioCache.enabled}
+                    value={String(audioCache.max_size_mb)}
+                    onChange={(e) => void handleCacheLimitChange(Number(e.target.value))}
+                  >
+                    <option value="128">128 MB</option>
+                    <option value="256">256 MB</option>
+                    <option value="512">512 MB</option>
+                    <option value="1024">1 GB</option>
+                    <option value="2048">2 GB</option>
+                    <option value="4096">4 GB</option>
+                  </Select>
+                }
+              />
+
+              <SettingRow
+                title="Cached storage"
+                description="Locally cached audio stored on this device."
+                control={
+                  <div className="flex items-center gap-3">
+                    <Mono tone="secondary">
+                      {cacheStats
+                        ? `${formatMb(cacheStats.total_bytes)} / ${Math.round(cacheStats.max_bytes / 1048576)} MB · ${cacheStats.entry_count} ${cacheStats.entry_count === 1 ? 'track' : 'tracks'}`
+                        : `0 MB / ${audioCache.max_size_mb} MB · 0 tracks`}
+                    </Mono>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={clearingCache || !cacheStats || cacheStats.entry_count === 0}
+                      onClick={() => void handleClearCache()}
+                    >
+                      Clear cache
+                    </Button>
+                  </div>
                 }
               />
             </Card>

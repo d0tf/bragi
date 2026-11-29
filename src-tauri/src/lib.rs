@@ -8,6 +8,7 @@ pub mod plugins;
 pub mod state;
 pub mod ytm;
 
+use crate::audio::cache::AudioCache;
 use crate::audio::engine::{AudioEngineHandle, AudioEvent};
 use crate::auth::{AuthManager, SecureCacheStorage};
 use crate::config::AppConfig;
@@ -349,6 +350,11 @@ pub fn run() {
                 .clone()
                 .map(|t| (t, initial_player.position_secs));
 
+            let audio_cache = AudioCache::new(
+                app_data_dir.join("audio-cache"),
+                initial_config.audio_cache.max_bytes(),
+            );
+
             let state: SharedAppState = Arc::new(AppState {
                 config: Mutex::new(initial_config.clone()),
                 app_data_dir,
@@ -359,6 +365,7 @@ pub fn run() {
                 rustypipe,
                 auth: AuthManager::new(rp_cache_path, webview_profile_dir),
                 audio,
+                audio_cache,
                 lyrics: LyricsService::new(),
                 discord,
                 dnt: DoNotTrackGuard::new(),
@@ -469,6 +476,8 @@ pub fn run() {
             commands::get_synced_lyrics,
             commands::get_privacy_stats,
             commands::sanitize_share_url,
+            commands::get_audio_cache_stats,
+            commands::clear_audio_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Bragi");

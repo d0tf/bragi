@@ -436,6 +436,28 @@ impl Default for PlaybackShortcutsConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AudioCacheConfig {
+    pub enabled: bool,
+    pub max_size_mb: u32,
+}
+
+impl Default for AudioCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_size_mb: 512,
+        }
+    }
+}
+
+impl AudioCacheConfig {
+    pub fn max_bytes(&self) -> u64 {
+        (self.max_size_mb.clamp(64, 4096) as u64) * 1024 * 1024
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -449,6 +471,7 @@ pub struct AppConfig {
     pub discord: DiscordConfig,
     pub do_not_track: DoNotTrackConfig,
     pub shortcuts: PlaybackShortcutsConfig,
+    pub audio_cache: AudioCacheConfig,
 }
 
 impl AppConfig {
@@ -470,7 +493,7 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, PlaybackShortcutsConfig, atomic_write_file};
+    use super::{AppConfig, AudioCacheConfig, PlaybackShortcutsConfig, atomic_write_file};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -573,6 +596,37 @@ mod tests {
             reloaded.shortcuts.prev_track,
             PlaybackShortcutsConfig::default().prev_track
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_cache_config_clamps_budget_and_deserializes_legacy_defaults() {
+        let low = AudioCacheConfig {
+            enabled: true,
+            max_size_mb: 10,
+        };
+        assert_eq!(low.max_bytes(), 64 * 1024 * 1024);
+
+        let high = AudioCacheConfig {
+            enabled: true,
+            max_size_mb: 99_999,
+        };
+        assert_eq!(high.max_bytes(), 4096 * 1024 * 1024);
+
+        let mid = AudioCacheConfig::default();
+        assert!(mid.enabled);
+        assert_eq!(mid.max_size_mb, 512);
+        assert_eq!(mid.max_bytes(), 512 * 1024 * 1024);
+
+        let dir = make_temp_dir("legacy-audio-cache");
+        let cfg_path = dir.join("config.json");
+        let legacy_json = r#"{ "general": { "resume_last_session": false } }"#;
+        atomic_write_file(&cfg_path, legacy_json.as_bytes()).expect("write legacy config");
+
+        let loaded = AppConfig::load_from_file(&cfg_path);
+        assert!(!loaded.general.resume_last_session);
+        assert_eq!(loaded.audio_cache, AudioCacheConfig::default());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
