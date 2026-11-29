@@ -46,8 +46,31 @@ export function TitleBar() {
   const [highlightedIdx, setHighlightedIdx] = useState(-1);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
     const win = getCurrentWindow();
-    void win.isMaximized().then(setMaximized).catch(() => {});
+    const syncMaximized = () => {
+      void win
+        .isMaximized()
+        .then((val) => {
+          if (!disposed) setMaximized(val);
+        })
+        .catch(() => {});
+    };
+    syncMaximized();
+    void win
+      .onResized(() => {
+        syncMaximized();
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   // Instant Ctrl+K global search shortcut (zero animation — DESIGN.md §6)

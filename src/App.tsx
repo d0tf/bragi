@@ -131,6 +131,12 @@ export default function App() {
         return;
       }
 
+      if (!e.shiftKey && lowerKey === 'r') {
+        e.preventDefault();
+        window.location.reload();
+        return;
+      }
+
       if (e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd') {
         e.preventDefault();
         stepUiZoom(0.1);

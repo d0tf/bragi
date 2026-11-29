@@ -23,6 +23,7 @@ import {
   Text,
 } from '@/components/ui';
 import { cleanArtistName, formatTime } from '@/lib/tauri';
+import { useSeekScrubber } from '@/lib/useSeekScrubber';
 import { useAppStore } from '@/stores/appStore';
 import type { QualityPreference } from '@/types/bragi';
 
@@ -65,35 +66,9 @@ export function PlayerBar() {
   const cycleRepeat = useAppStore((s) => s.cycleRepeat);
 
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
-  const [isScrubbing, setIsScrubbing] = useState(false);
   const [hoverSeek, setHoverSeek] = useState<{ pct: number; secs: number } | null>(null);
   const qualityMenuRef = useRef<HTMLDivElement>(null);
-  const scrubValueRef = useRef<number | null>(null);
-
-  const commitScrub = () => {
-    const target = scrubValueRef.current;
-    scrubValueRef.current = null;
-    setIsScrubbing(false);
-    if (target !== null) {
-      void seekTo(target);
-    } else if (seekPreviewSecs !== null) {
-      setSeekPreviewSecs(null);
-    }
-  };
-
-  useEffect(() => {
-    if (!isScrubbing) return;
-    const onRelease = () => commitScrub();
-    window.addEventListener('pointerup', onRelease);
-    window.addEventListener('pointercancel', onRelease);
-    window.addEventListener('blur', onRelease);
-    return () => {
-      window.removeEventListener('pointerup', onRelease);
-      window.removeEventListener('pointercancel', onRelease);
-      window.removeEventListener('blur', onRelease);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isScrubbing]);
+  const { rangeProps: seekRangeProps } = useSeekScrubber({ seekTo, setSeekPreviewSecs });
 
   useEffect(() => {
     if (!qualityMenuOpen) return;
@@ -246,23 +221,7 @@ export function PlayerBar() {
           step={0.1}
           value={hasDuration ? currentPos : 0}
           disabled={!track || !hasDuration}
-          onPointerDown={() => setIsScrubbing(true)}
-          onChange={(e) => {
-            const v = Number(e.target.value);
-            scrubValueRef.current = v;
-            setIsScrubbing(true);
-            setSeekPreviewSecs(v);
-          }}
-          onPointerUp={() => commitScrub()}
-          onPointerCancel={() => commitScrub()}
-          onKeyUp={(e) => {
-            const v = Number((e.target as HTMLInputElement).value);
-            scrubValueRef.current = v;
-            commitScrub();
-          }}
-          onBlur={() => {
-            if (scrubValueRef.current !== null) commitScrub();
-          }}
+          {...seekRangeProps}
           className="bragi-range absolute inset-0 w-full opacity-0 cursor-pointer z-30"
         />
       </div>
