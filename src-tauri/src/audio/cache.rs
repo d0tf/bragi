@@ -608,6 +608,7 @@ impl AudioCache {
         let built = reqwest::Client::builder()
             .connect_timeout(CACHE_DOWNLOAD_CONNECT_TIMEOUT)
             .timeout(CACHE_DOWNLOAD_TIMEOUT)
+            .redirect(crate::ytm::build_safe_redirect_policy())
             .build()
             .ok()?;
         let _ = self.inner.http.set(built);
@@ -626,7 +627,7 @@ impl AudioCache {
         }
         let start_epoch = self.inner.clear_epoch.load(Ordering::SeqCst);
 
-        if !is_valid_youtube_id(&video_id) || stream.url.is_empty() {
+        if !is_valid_youtube_id(&video_id) || !crate::ytm::is_valid_https_stream_url(&stream.url) {
             return;
         }
         let max_budget = self.inner.index.lock().max_bytes;
@@ -1195,6 +1196,70 @@ mod tests {
             CacheLookup::Miss
         ));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_and_store_rejects_non_https_and_loopback_stream_urls() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = make_temp_dir("reject-unsafe-urls");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback cache test listener");
+        let port = listener.local_addr().expect("listener addr").port();
+
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            let webm_body: [u8; 8] = [0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04];
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    webm_body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&webm_body).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let mut http_stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+        http_stream.url = format!("http://127.0.0.1:{port}/audio.webm");
+        http_stream.content_length = 8;
+        cache
+            .download_and_store(
+                "dQw4w9WgXcQ".into(),
+                http_stream,
+                QualityPreference::Best,
+                CodecPreference::Opus,
+            )
+            .await;
+
+        let mut loopback_https_stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+        loopback_https_stream.url = format!("https://127.0.0.1:{port}/audio.webm");
+        loopback_https_stream.content_length = 8;
+        cache
+            .download_and_store(
+                "9bZkp7q19f0".into(),
+                loopback_https_stream,
+                QualityPreference::Best,
+                CodecPreference::Opus,
+            )
+            .await;
+
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
