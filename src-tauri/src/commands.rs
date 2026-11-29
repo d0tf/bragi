@@ -242,7 +242,17 @@ pub async fn start_ytm_webview_login(
     .inner_size(520.0, 700.0)
     .center()
     .data_directory(profile_dir)
-    .on_navigation(crate::auth::is_allowed_login_navigation_url)
+    .on_navigation(|url| {
+        let allowed = crate::auth::is_allowed_login_navigation_url(url);
+        if !allowed {
+            tracing::warn!(
+                "Blocked unexpected navigation in ytm-login popup: {}://{:?}",
+                url.scheme(),
+                url.host_str()
+            );
+        }
+        allowed
+    })
     .build()
     .map_err(|e| format!("Failed to open YouTube Music sign-in window: {e}"))?;
 
