@@ -1,7 +1,8 @@
+use crate::audio::cache::CacheLookup;
 use crate::audio::engine::AudioCommand;
 use crate::config::{
-    AppConfig, DoNotTrackConfig, EqPreset, EqualizerConfig, LyricsProviderId, QualityPreference,
-    SponsorBlockConfig, builtin_eq_presets,
+    AppConfig, DoNotTrackConfig, EqPreset, EqualizerConfig, LyricsProviderId, QualityChangerConfig,
+    QualityPreference, SponsorBlockConfig, builtin_eq_presets,
 };
 use crate::models::{
     AmbientVideoInfo, AudioCacheStats, AuthState, CollectionDetail, DeviceLoginPrompt, HomeShelf,
@@ -59,7 +60,12 @@ pub fn update_config(
     // Sync Discord Rich Presence live
     state.discord.update_config(new_config.discord.clone());
 
-    // Sync offline audio cache budget if changed
+    // Sync offline audio cache enabled state & budget if changed
+    if prev.audio_cache.enabled != new_config.audio_cache.enabled {
+        state
+            .audio_cache
+            .set_enabled(new_config.audio_cache.enabled);
+    }
     if prev.audio_cache.max_size_mb != new_config.audio_cache.max_size_mb {
         state
             .audio_cache
@@ -630,6 +636,7 @@ fn spawn_background_cache_download(
     state: &SharedAppState,
     video_id: String,
     stream: ResolvedAudioStream,
+    quality_cfg: QualityChangerConfig,
 ) {
     if stream.url.is_empty() {
         return;
@@ -640,7 +647,14 @@ fn spawn_background_cache_download(
     let cache = state.audio_cache.clone();
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
-        cache.download_and_store(video_id, stream).await;
+        cache
+            .download_and_store(
+                video_id,
+                stream,
+                quality_cfg.preference,
+                quality_cfg.codec_preference,
+            )
+            .await;
     });
 }
 
@@ -713,40 +727,75 @@ pub async fn play_track(
         )
     };
 
-    let cached_hit = if cache_enabled {
-        state.audio_cache.get(&track.video_id)
+    let cache_lookup = if cache_enabled {
+        state
+            .audio_cache
+            .get_for_quality(&track.video_id, &quality_cfg)
     } else {
-        None
+        CacheLookup::Miss
     };
 
-    let (stream_res, local_path, segments) = if let Some((cached_path, cached_stream)) = cached_hit
-    {
-        let available = vec![cached_stream.info.clone()];
-        (
-            Ok((cached_stream, available)),
-            Some(cached_path),
-            Vec::new(),
-        )
-    } else {
-        let is_logged_in = state.auth.get_state().await.is_logged_in;
-        // Resolve adaptive audio streams + SponsorBlock segments in parallel
-        let (res, segs) = tokio::join!(
-            ytm::resolve_audio_streams(
-                &state.http,
-                &state.rustypipe,
-                &track.video_id,
-                &quality_cfg,
-                is_logged_in
-            ),
-            sponsorblock::fetch_segments(
-                &state.http,
-                &track.video_id,
-                &sb_cfg,
-                &dnt_cfg,
-                &state.dnt
+    let (stream_res, local_path, segments) = match cache_lookup {
+        CacheLookup::ExactHit(cached_path, cached_stream) => {
+            let available = vec![cached_stream.info.clone()];
+            (
+                Ok((cached_stream, available)),
+                Some(cached_path),
+                Vec::new(),
             )
-        );
-        (res, None, segs)
+        }
+        CacheLookup::StaleQualityHit(fallback_path, fallback_stream) => {
+            let is_logged_in = state.auth.get_state().await.is_logged_in;
+            // Attempt live resolution for updated quality/codec; fall back to cached copy if offline.
+            let (res, segs) = tokio::join!(
+                ytm::resolve_audio_streams(
+                    &state.http,
+                    &state.rustypipe,
+                    &track.video_id,
+                    &quality_cfg,
+                    is_logged_in
+                ),
+                sponsorblock::fetch_segments(
+                    &state.http,
+                    &track.video_id,
+                    &sb_cfg,
+                    &dnt_cfg,
+                    &state.dnt
+                )
+            );
+            match res {
+                Ok(ok) => (Ok(ok), None, segs),
+                Err(err) => {
+                    tracing::debug!(
+                        "Live stream resolution failed for {} ({err}); falling back to cached audio",
+                        track.video_id
+                    );
+                    let available = vec![fallback_stream.info.clone()];
+                    (Ok((fallback_stream, available)), Some(fallback_path), segs)
+                }
+            }
+        }
+        CacheLookup::Miss => {
+            let is_logged_in = state.auth.get_state().await.is_logged_in;
+            // Resolve adaptive audio streams + SponsorBlock segments in parallel
+            let (res, segs) = tokio::join!(
+                ytm::resolve_audio_streams(
+                    &state.http,
+                    &state.rustypipe,
+                    &track.video_id,
+                    &quality_cfg,
+                    is_logged_in
+                ),
+                sponsorblock::fetch_segments(
+                    &state.http,
+                    &track.video_id,
+                    &sb_cfg,
+                    &dnt_cfg,
+                    &state.dnt
+                )
+            );
+            (res, None, segs)
+        }
     };
 
     if !state.is_playback_generation_current(generation) {
@@ -803,6 +852,7 @@ pub async fn play_track(
             *state.current_streams.lock() = full_list;
 
             let is_cache_hit = local_path.is_some();
+            let had_segments = !segments.is_empty();
             state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
                 stream: chosen.clone(),
@@ -812,16 +862,23 @@ pub async fn play_track(
             });
 
             if is_cache_hit {
-                spawn_opportunistic_sponsorblock(
-                    app.clone(),
-                    state.inner().clone(),
-                    track.video_id.clone(),
-                    generation,
-                    sb_cfg,
-                    dnt_cfg,
-                );
+                if !had_segments {
+                    spawn_opportunistic_sponsorblock(
+                        app.clone(),
+                        state.inner().clone(),
+                        track.video_id.clone(),
+                        generation,
+                        sb_cfg,
+                        dnt_cfg,
+                    );
+                }
             } else if cache_enabled {
-                spawn_background_cache_download(state.inner(), track.video_id.clone(), chosen);
+                spawn_background_cache_download(
+                    state.inner(),
+                    track.video_id.clone(),
+                    chosen,
+                    quality_cfg,
+                );
             }
 
             // Promote Bragi as the active Windows SMTC media session so hardware media keys route here
@@ -1054,39 +1111,71 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
         )
     };
 
-    let cached_hit = if cache_enabled {
-        state.audio_cache.get(&track.video_id)
+    let cache_lookup = if cache_enabled {
+        state.audio_cache.get_for_quality(&track.video_id, &q_cfg)
     } else {
-        None
+        CacheLookup::Miss
     };
 
-    let (stream_res, local_path, segments) = if let Some((cached_path, cached_stream)) = cached_hit
-    {
-        let available = vec![cached_stream.info.clone()];
-        (
-            Ok((cached_stream, available)),
-            Some(cached_path),
-            Vec::new(),
-        )
-    } else {
-        let is_logged_in = state.auth.get_state().await.is_logged_in;
-        let (res, segs) = tokio::join!(
-            ytm::resolve_audio_streams(
-                &state.http,
-                &state.rustypipe,
-                &track.video_id,
-                &q_cfg,
-                is_logged_in
-            ),
-            sponsorblock::fetch_segments(
-                &state.http,
-                &track.video_id,
-                &sb_cfg,
-                &dnt_cfg,
-                &state.dnt
+    let (stream_res, local_path, segments) = match cache_lookup {
+        CacheLookup::ExactHit(cached_path, cached_stream) => {
+            let available = vec![cached_stream.info.clone()];
+            (
+                Ok((cached_stream, available)),
+                Some(cached_path),
+                Vec::new(),
             )
-        );
-        (res, None, segs)
+        }
+        CacheLookup::StaleQualityHit(fallback_path, fallback_stream) => {
+            let is_logged_in = state.auth.get_state().await.is_logged_in;
+            let (res, segs) = tokio::join!(
+                ytm::resolve_audio_streams(
+                    &state.http,
+                    &state.rustypipe,
+                    &track.video_id,
+                    &q_cfg,
+                    is_logged_in
+                ),
+                sponsorblock::fetch_segments(
+                    &state.http,
+                    &track.video_id,
+                    &sb_cfg,
+                    &dnt_cfg,
+                    &state.dnt
+                )
+            );
+            match res {
+                Ok(ok) => (Ok(ok), None, segs),
+                Err(err) => {
+                    tracing::debug!(
+                        "Live stream resolution failed for {} ({err}); falling back to cached audio",
+                        track.video_id
+                    );
+                    let available = vec![fallback_stream.info.clone()];
+                    (Ok((fallback_stream, available)), Some(fallback_path), segs)
+                }
+            }
+        }
+        CacheLookup::Miss => {
+            let is_logged_in = state.auth.get_state().await.is_logged_in;
+            let (res, segs) = tokio::join!(
+                ytm::resolve_audio_streams(
+                    &state.http,
+                    &state.rustypipe,
+                    &track.video_id,
+                    &q_cfg,
+                    is_logged_in
+                ),
+                sponsorblock::fetch_segments(
+                    &state.http,
+                    &track.video_id,
+                    &sb_cfg,
+                    &dnt_cfg,
+                    &state.dnt
+                )
+            );
+            (res, None, segs)
+        }
     };
 
     if !state.is_playback_generation_current(generation) {
@@ -1125,6 +1214,7 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
             };
 
             let is_cache_hit = local_path.is_some();
+            let had_segments = !segments.is_empty();
             *state.current_streams.lock() = vec![chosen.clone()];
             state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
@@ -1134,16 +1224,18 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
                 auto_play: true,
             });
             if is_cache_hit {
-                spawn_opportunistic_sponsorblock(
-                    app.clone(),
-                    state.clone(),
-                    track.video_id.clone(),
-                    generation,
-                    sb_cfg,
-                    dnt_cfg,
-                );
+                if !had_segments {
+                    spawn_opportunistic_sponsorblock(
+                        app.clone(),
+                        state.clone(),
+                        track.video_id.clone(),
+                        generation,
+                        sb_cfg,
+                        dnt_cfg,
+                    );
+                }
             } else if cache_enabled {
-                spawn_background_cache_download(&state, track.video_id.clone(), chosen);
+                spawn_background_cache_download(&state, track.video_id.clone(), chosen, q_cfg);
             }
             state.update_smtc_metadata(&track);
             state.update_smtc_playback(true, clamped_start);
@@ -1331,7 +1423,12 @@ pub async fn switch_audio_quality(
                     auto_play: was_playing,
                 });
                 if cache_enabled {
-                    spawn_background_cache_download(state.inner(), track.video_id.clone(), chosen);
+                    spawn_background_cache_download(
+                        state.inner(),
+                        track.video_id.clone(),
+                        chosen,
+                        q_cfg,
+                    );
                 }
             }
             Err(err) => {

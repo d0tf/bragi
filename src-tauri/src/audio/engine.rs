@@ -363,15 +363,21 @@ fn run_audio_thread(
                         is_buffering: true,
                     });
 
+                    let local_file_path = local_path.clone();
+                    let mut used_local_file = false;
                     let source_res: Result<Box<dyn MediaSource>, std::io::Error> = match local_path
                     {
                         Some(path) => match std::fs::File::open(&path) {
-                            Ok(file) => Ok(Box::new(file)),
+                            Ok(file) => {
+                                used_local_file = true;
+                                Ok(Box::new(file))
+                            }
                             Err(file_err) => {
                                 tracing::warn!(
                                     "Failed to open cached audio file {}: {file_err}",
                                     path.display()
                                 );
+                                let _ = std::fs::remove_file(&path);
                                 if !stream.url.is_empty() {
                                     HttpRangeMediaSource::open(
                                         stream.url.clone(),
@@ -395,6 +401,9 @@ fn run_audio_thread(
                         )
                         .map(|s| Box::new(s) as Box<dyn MediaSource>),
                     };
+
+                    const CORRUPT_CACHE_ERROR: &str =
+                        "Cached audio file was unreadable and removed — play again to re-stream";
 
                     match source_res {
                         Ok(source) => {
@@ -495,25 +504,82 @@ fn run_audio_thread(
                                                         is_buffering: false,
                                                     });
                                                 }
-                                                Err(e) => event_cb(AudioEvent::Error(format!(
-                                                    "Audio codec init failed ({}): {e}",
-                                                    stream.info.codec
-                                                ))),
+                                                Err(e) => {
+                                                    // Drop FormatReader first so Windows releases the file handle before unlink.
+                                                    drop(format);
+                                                    if used_local_file {
+                                                        if let Some(ref path) = local_file_path {
+                                                            tracing::warn!(
+                                                                "Removing unreadable cached audio file {} after codec init error ({}): {e}",
+                                                                path.display(),
+                                                                stream.info.codec
+                                                            );
+                                                            let _ = std::fs::remove_file(path);
+                                                        }
+                                                    }
+                                                    let msg = if used_local_file
+                                                        && stream.url.is_empty()
+                                                    {
+                                                        CORRUPT_CACHE_ERROR.into()
+                                                    } else {
+                                                        format!(
+                                                            "Audio codec init failed ({}): {e}",
+                                                            stream.info.codec
+                                                        )
+                                                    };
+                                                    event_cb(AudioEvent::Error(msg));
+                                                }
                                             }
                                         }
-                                        None => event_cb(AudioEvent::Error(
-                                            "No decodable audio track in stream".into(),
-                                        )),
+                                        None => {
+                                            // Drop FormatReader first so Windows releases the file handle before unlink.
+                                            drop(format);
+                                            if used_local_file {
+                                                if let Some(ref path) = local_file_path {
+                                                    tracing::warn!(
+                                                        "Removing cached audio file {} with no decodable audio track",
+                                                        path.display()
+                                                    );
+                                                    let _ = std::fs::remove_file(path);
+                                                }
+                                            }
+                                            let msg = if used_local_file && stream.url.is_empty() {
+                                                CORRUPT_CACHE_ERROR.into()
+                                            } else {
+                                                "No decodable audio track in stream".into()
+                                            };
+                                            event_cb(AudioEvent::Error(msg));
+                                        }
                                     }
                                 }
-                                Err(e) => event_cb(AudioEvent::Error(format!(
-                                    "Failed to probe audio container: {e}"
-                                ))),
+                                Err(e) => {
+                                    // `probe` consumed and dropped `mss`, so the file handle is closed.
+                                    if used_local_file {
+                                        if let Some(ref path) = local_file_path {
+                                            tracing::warn!(
+                                                "Removing unreadable cached audio file {} after probe error: {e}",
+                                                path.display()
+                                            );
+                                            let _ = std::fs::remove_file(path);
+                                        }
+                                    }
+                                    let msg = if used_local_file && stream.url.is_empty() {
+                                        CORRUPT_CACHE_ERROR.into()
+                                    } else {
+                                        format!("Failed to probe audio container: {e}")
+                                    };
+                                    event_cb(AudioEvent::Error(msg));
+                                }
                             }
                         }
-                        Err(e) => event_cb(AudioEvent::Error(format!(
-                            "Failed to open audio stream: {e}"
-                        ))),
+                        Err(e) => {
+                            let msg = if local_file_path.is_some() && stream.url.is_empty() {
+                                CORRUPT_CACHE_ERROR.into()
+                            } else {
+                                format!("Failed to open audio stream: {e}")
+                            };
+                            event_cb(AudioEvent::Error(msg));
+                        }
                     }
                 }
                 AudioCommand::Play => {

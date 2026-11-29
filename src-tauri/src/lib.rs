@@ -322,13 +322,25 @@ pub fn run() {
                             let _ = app_handle_audio.emit("sponsorblock:skipped", skip_evt);
                         }
                         AudioEvent::Error(msg) => {
-                            let (snap, pos) = {
+                            let (snap, pos, corrupt_vid) = {
                                 let mut ps = st.player_state.lock();
                                 ps.is_buffering = false;
                                 ps.is_playing = false;
                                 ps.error_message = Some(msg);
-                                (ps.clone(), ps.position_secs)
+                                let corrupt_vid = if ps
+                                    .active_stream
+                                    .as_ref()
+                                    .is_some_and(|s| s.source == "cache")
+                                {
+                                    ps.current_track.as_ref().map(|t| t.video_id.clone())
+                                } else {
+                                    None
+                                };
+                                (ps.clone(), ps.position_secs, corrupt_vid)
                             };
+                            if let Some(vid) = corrupt_vid {
+                                st.audio_cache.remove(&vid);
+                            }
                             st.update_smtc_playback(false, pos);
                             let _ = app_handle_audio.emit("player:state", snap);
                         }
@@ -354,6 +366,7 @@ pub fn run() {
                 app_data_dir.join("audio-cache"),
                 initial_config.audio_cache.max_bytes(),
             );
+            audio_cache.set_enabled(initial_config.audio_cache.enabled);
 
             let state: SharedAppState = Arc::new(AppState {
                 config: Mutex::new(initial_config.clone()),
