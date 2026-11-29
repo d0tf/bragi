@@ -69,7 +69,8 @@ pub fn update_config(
     }
 
     // Re-register global volume hotkeys if changed
-    if prev.precise_volume.global_volume_up != new_config.precise_volume.global_volume_up
+    if prev.precise_volume.enabled != new_config.precise_volume.enabled
+        || prev.precise_volume.global_volume_up != new_config.precise_volume.global_volume_up
         || prev.precise_volume.global_volume_down != new_config.precise_volume.global_volume_down
     {
         sync_global_volume_shortcuts(&app, &state, &new_config);
@@ -96,6 +97,10 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
+    if !cfg.precise_volume.enabled {
+        return;
+    }
+
     let up_key = cfg.precise_volume.global_volume_up.trim().to_string();
     if !up_key.is_empty() {
         let st = state.clone();
@@ -109,6 +114,7 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
                 };
                 let next = step_volume(cur, step, true);
                 st.apply_volume(next, muted && next <= 0.0);
+                st.schedule_persist_config();
                 let _ = app_h.emit("volume:hud", next);
                 let _ = app_h.emit("player:state", st.player_state.lock().clone());
             }
@@ -128,6 +134,7 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
                 };
                 let next = step_volume(cur, step, false);
                 st.apply_volume(next, muted && next <= 0.0);
+                st.schedule_persist_config();
                 let _ = app_h.emit("volume:hud", next);
                 let _ = app_h.emit("player:state", st.player_state.lock().clone());
             }
@@ -900,7 +907,7 @@ pub fn set_volume(
 ) -> PlayerStateSnapshot {
     let is_muted = muted.unwrap_or_else(|| state.player_state.lock().is_muted);
     state.apply_volume(volume_percent, is_muted);
-    state.persist_config();
+    state.inner().schedule_persist_config();
     let snap = state.player_state.lock().clone();
     let _ = app.emit("player:state", snap.clone());
     snap
@@ -919,7 +926,7 @@ pub fn step_precise_volume(
     };
     let next = step_volume(cur, step, increase);
     state.apply_volume(next, false);
-    state.persist_config();
+    state.inner().schedule_persist_config();
     let _ = app.emit("volume:hud", next);
     let _ = app.emit("player:state", state.player_state.lock().clone());
     next

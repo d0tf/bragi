@@ -133,17 +133,22 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::SetPosition(pos) => {
+            let has_loaded_stream = !state.current_streams.lock().is_empty();
             let (clamped, is_playing, snap) = {
                 let mut ps = state.player_state.lock();
                 let secs = pos.0.as_secs_f64().clamp(0.0, ps.duration_secs.max(0.0));
                 ps.position_secs = secs;
                 (secs, ps.is_playing, ps.clone())
             };
-            state.audio.send(AudioCommand::Seek(clamped));
+            if has_loaded_stream {
+                state.audio.send(AudioCommand::Seek(clamped));
+            }
             sync_smtc_and_discord(&state, is_playing, clamped);
+            state.persist_session();
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Seek(dir) => {
+            let has_loaded_stream = !state.current_streams.lock().is_empty();
             let delta = match dir {
                 SeekDirection::Forward => 10.0,
                 SeekDirection::Backward => -10.0,
@@ -154,11 +159,15 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
                 ps.position_secs = secs;
                 (secs, ps.is_playing, ps.clone())
             };
-            state.audio.send(AudioCommand::Seek(clamped));
+            if has_loaded_stream {
+                state.audio.send(AudioCommand::Seek(clamped));
+            }
             sync_smtc_and_discord(&state, is_playing, clamped);
+            state.persist_session();
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::SeekBy(dir, dur) => {
+            let has_loaded_stream = !state.current_streams.lock().is_empty();
             let delta = match dir {
                 SeekDirection::Forward => dur.as_secs_f64(),
                 SeekDirection::Backward => -dur.as_secs_f64(),
@@ -169,8 +178,11 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
                 ps.position_secs = secs;
                 (secs, ps.is_playing, ps.clone())
             };
-            state.audio.send(AudioCommand::Seek(clamped));
+            if has_loaded_stream {
+                state.audio.send(AudioCommand::Seek(clamped));
+            }
             sync_smtc_and_discord(&state, is_playing, clamped);
+            state.persist_session();
             let _ = app_handle.emit("player:state", snap);
         }
         _ => {}
@@ -254,6 +266,7 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
                 let _ = app.emit("player:media-key", "previous");
             }
             "tray_quit" => {
+                state_menu.persist_config();
                 state_menu.persist_session();
                 state_menu.discord.clear();
                 app.exit(0);

@@ -21,6 +21,7 @@ use crate::state::{
 use parking_lot::Mutex;
 use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
@@ -367,6 +368,7 @@ pub fn run() {
                 local_recent: Mutex::new(local_recent),
                 smtc: Mutex::new(None),
                 playback_generation: PlaybackGeneration::new(),
+                config_save_seq: AtomicU64::new(0),
             });
 
             *shared_state_cell.lock() = Some(state.clone());
@@ -390,6 +392,7 @@ pub fn run() {
                 let win_clone = win.clone();
                 win.on_window_event(move |event| match event {
                     WindowEvent::CloseRequested { api, .. } => {
+                        state_win.persist_config();
                         state_win.persist_session();
                         let close_to_tray = state_win.config.lock().general.close_to_tray;
                         if close_to_tray {

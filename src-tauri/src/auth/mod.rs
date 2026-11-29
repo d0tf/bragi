@@ -247,13 +247,9 @@ impl SecureCacheStorage {
     fn write_sanitized_file(&self, obj: &serde_json::Map<String, Value>) {
         match serde_json::to_string(&Value::Object(obj.clone())) {
             Ok(serialized) => {
-                if let Some(parent) = self.fallback_file.parent() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        tracing::warn!("Failed to create RustyPipe cache directory: {e}");
-                        return;
-                    }
-                }
-                if let Err(e) = std::fs::write(&self.fallback_file, serialized) {
+                if let Err(e) =
+                    crate::config::atomic_write_file(&self.fallback_file, serialized.as_bytes())
+                {
                     tracing::warn!("Failed to write sanitized RustyPipe cache file: {e}");
                 }
             }

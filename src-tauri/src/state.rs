@@ -122,6 +122,7 @@ pub struct AppState {
     pub local_recent: Mutex<Vec<TrackItem>>,
     pub smtc: Mutex<Option<souvlaki::MediaControls>>,
     pub playback_generation: PlaybackGeneration,
+    pub config_save_seq: AtomicU64,
 }
 
 impl AppState {
@@ -164,6 +165,17 @@ impl AppState {
         }
     }
 
+    pub fn schedule_persist_config(self: &Arc<Self>) {
+        let seq = self.config_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let st = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if st.config_save_seq.load(Ordering::SeqCst) == seq {
+                st.persist_config();
+            }
+        });
+    }
+
     pub fn persist_session(&self) {
         let resume_enabled = self.config.lock().general.resume_last_session;
         if !resume_enabled {
@@ -178,10 +190,9 @@ impl AppState {
             return;
         };
         if let Ok(json) = serde_json::to_string(&session) {
-            if let Some(parent) = self.session_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Err(e) = crate::config::atomic_write_file(&self.session_path, json.as_bytes()) {
+                tracing::warn!("Failed to persist session: {e}");
             }
-            let _ = std::fs::write(&self.session_path, json);
         }
     }
 
@@ -191,10 +202,9 @@ impl AppState {
         recent.insert(0, track);
         recent.truncate(30);
         if let Ok(json) = serde_json::to_string_pretty(&*recent) {
-            if let Some(parent) = self.recent_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Err(e) = crate::config::atomic_write_file(&self.recent_path, json.as_bytes()) {
+                tracing::warn!("Failed to persist recent tracks: {e}");
             }
-            let _ = std::fs::write(&self.recent_path, json);
         }
     }
 
