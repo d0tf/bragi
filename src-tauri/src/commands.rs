@@ -589,17 +589,51 @@ fn apply_play_track_state(
     }
 }
 
-fn apply_toggle_play_pause_state(
+pub(crate) struct TogglePlayPauseTransition {
+    pub next_playing: bool,
+    pub cancelled_buffering: bool,
+    pub track: TrackItem,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+}
+
+pub(crate) fn apply_toggle_play_pause_state(
     ps: &mut PlayerStateSnapshot,
     needs_cold_load: bool,
-) -> Option<(bool, TrackItem, f64, f64)> {
+) -> Option<TogglePlayPauseTransition> {
     let track = ps.current_track.clone()?;
+    let was_buffering = ps.is_buffering;
     ps.is_playing = !ps.is_playing;
+    let mut cancelled_buffering = false;
     if ps.is_playing && needs_cold_load {
         ps.is_buffering = true;
         ps.error_message = None;
+    } else if !ps.is_playing && was_buffering {
+        ps.is_buffering = false;
+        cancelled_buffering = true;
     }
-    Some((ps.is_playing, track, ps.position_secs, ps.duration_secs))
+    Some(TogglePlayPauseTransition {
+        next_playing: ps.is_playing,
+        cancelled_buffering,
+        track,
+        position_secs: ps.position_secs,
+        duration_secs: ps.duration_secs,
+    })
+}
+
+/// Pause playback cleanly; returns `true` when an in-flight buffering load was cancelled.
+pub(crate) fn apply_pause_state(ps: &mut PlayerStateSnapshot) -> bool {
+    let cancelled_buffering = ps.is_buffering;
+    ps.is_playing = false;
+    ps.is_buffering = false;
+    cancelled_buffering
+}
+
+/// Reset playback state after an explicit Stop command (`AudioCommand::Stop`).
+pub(crate) fn apply_stop_state(ps: &mut PlayerStateSnapshot) {
+    ps.is_playing = false;
+    ps.is_buffering = false;
+    ps.position_secs = 0.0;
 }
 
 fn apply_seek_state(
@@ -1317,29 +1351,37 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
 #[tauri::command]
 pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
     let needs_cold_load = state.current_streams.lock().is_empty();
-    let (next_playing, track, pos, dur) = {
+    let transition = {
         let mut ps = state.player_state.lock();
-        match apply_toggle_play_pause_state(&mut ps, needs_cold_load) {
-            Some(transition) => transition,
-            None => return ps.clone(),
+        let Some(transition) = apply_toggle_play_pause_state(&mut ps, needs_cold_load) else {
+            return ps.clone();
+        };
+        if !transition.next_playing && transition.cancelled_buffering {
+            let _ = state.next_playback_generation();
         }
+        transition
     };
 
-    if next_playing && needs_cold_load {
+    if transition.next_playing && needs_cold_load {
         let app_h = app.clone();
         let st = state.inner().clone();
         tauri::async_runtime::spawn(async move {
             resume_restored_track(app_h, st).await;
         });
     } else {
-        state.audio.send(if next_playing {
+        state.audio.send(if transition.next_playing {
             AudioCommand::Play
         } else {
             AudioCommand::Pause
         });
-        state.update_smtc_playback(next_playing, pos);
-        state.discord.update_track(track, next_playing, pos, dur);
-        if !next_playing {
+        state.update_smtc_playback(transition.next_playing, transition.position_secs);
+        state.discord.update_track(
+            transition.track,
+            transition.next_playing,
+            transition.position_secs,
+            transition.duration_secs,
+        );
+        if !transition.next_playing {
             state.persist_session();
         }
     }
@@ -1428,18 +1470,13 @@ pub async fn switch_audio_quality(
     state.persist_config();
     let _ = app.emit("config:updated", state.config.lock().clone());
 
-    let (generation, track_opt) = {
-        let ps = state.player_state.lock();
-        (
-            state.current_playback_generation(),
-            ps.current_track.clone(),
-        )
-    };
+    let track_opt = state.player_state.lock().current_track.clone();
 
     if let Some(track) = track_opt {
         if !ytm::is_valid_youtube_id(&track.video_id) {
             return Err("Invalid YouTube video ID".into());
         }
+        let generation = state.next_playback_generation();
         let is_logged_in = state.auth.get_state().await.is_logged_in;
         let q_cfg = state.config.lock().quality_changer.clone();
         let stream_res = ytm::resolve_audio_streams(
@@ -1578,9 +1615,9 @@ pub fn clear_audio_cache(state: State<'_, SharedAppState>) -> AudioCacheStats {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_clear_upcoming_queue, apply_enqueue_track, apply_play_track_state,
+        apply_clear_upcoming_queue, apply_enqueue_track, apply_pause_state, apply_play_track_state,
         apply_remove_from_queue, apply_reorder_queue, apply_repeat_shuffle_state, apply_seek_state,
-        apply_toggle_play_pause_state, merge_config_update,
+        apply_stop_state, apply_toggle_play_pause_state, merge_config_update,
     };
     use crate::config::AppConfig;
     use crate::models::{PlayerStateSnapshot, SponsorSegment, TrackItem};
@@ -1674,30 +1711,59 @@ mod tests {
         };
 
         // Cold resume: paused -> playing with empty stream sets buffering and clears stale error.
-        let (playing, resumed_track, pos, dur) =
-            apply_toggle_play_pause_state(&mut ps, true).expect("active track transition");
-        assert!(playing);
-        assert_eq!(resumed_track.video_id, "dQw4w9WgXcQ");
-        assert_eq!(pos, 35.0);
-        assert_eq!(dur, 213.0);
+        let cold = apply_toggle_play_pause_state(&mut ps, true).expect("active track transition");
+        assert!(cold.next_playing);
+        assert!(!cold.cancelled_buffering);
+        assert_eq!(cold.track.video_id, "dQw4w9WgXcQ");
+        assert_eq!(cold.position_secs, 35.0);
+        assert_eq!(cold.duration_secs, 213.0);
         assert!(ps.is_playing);
         assert!(ps.is_buffering);
         assert!(ps.error_message.is_none());
 
-        // Normal pause: playing -> paused does not trigger cold-load buffering.
-        ps.is_buffering = false;
-        let (playing_after_pause, _, _, _) =
-            apply_toggle_play_pause_state(&mut ps, false).expect("pause transition");
-        assert!(!playing_after_pause);
+        // Pausing while buffering clears is_buffering and signals cancellation.
+        let paused_while_buffering =
+            apply_toggle_play_pause_state(&mut ps, true).expect("pause while buffering transition");
+        assert!(!paused_while_buffering.next_playing);
+        assert!(paused_while_buffering.cancelled_buffering);
         assert!(!ps.is_playing);
         assert!(!ps.is_buffering);
 
-        // Normal resume (stream already loaded): paused -> playing keeps buffering false and preserves error state untouched.
-        let (playing_warm, _, _, _) =
-            apply_toggle_play_pause_state(&mut ps, false).expect("warm resume transition");
-        assert!(playing_warm);
+        // Normal resume (stream already loaded): paused -> playing keeps buffering false.
+        let warm = apply_toggle_play_pause_state(&mut ps, false).expect("warm resume transition");
+        assert!(warm.next_playing);
+        assert!(!warm.cancelled_buffering);
         assert!(ps.is_playing);
         assert!(!ps.is_buffering);
+
+        // Normal pause: playing -> paused does not trigger cold-load buffering or cancellation.
+        let normal_pause = apply_toggle_play_pause_state(&mut ps, false).expect("pause transition");
+        assert!(!normal_pause.next_playing);
+        assert!(!normal_pause.cancelled_buffering);
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+
+        // apply_pause_state clears is_playing/is_buffering and reports cancelled buffering accurately.
+        ps.is_playing = true;
+        ps.is_buffering = false;
+        assert!(!apply_pause_state(&mut ps));
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+
+        ps.is_playing = true;
+        ps.is_buffering = true;
+        assert!(apply_pause_state(&mut ps));
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+
+        // apply_stop_state clears is_playing, is_buffering, and resets position_secs to 0.0.
+        ps.is_playing = true;
+        ps.is_buffering = true;
+        ps.position_secs = 92.5;
+        apply_stop_state(&mut ps);
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+        assert_eq!(ps.position_secs, 0.0);
     }
 
     #[test]
