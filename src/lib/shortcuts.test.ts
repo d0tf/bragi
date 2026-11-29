@@ -9,6 +9,7 @@ import {
   keyboardEventToShortcut,
   matchesShortcut,
   normalizeShortcut,
+  shouldSuppressBrowserShortcut,
   type ShortcutKeyEvent,
 } from './shortcuts';
 
@@ -170,6 +171,77 @@ describe('shortcuts', () => {
         } as unknown as EventTarget),
       ).toBe(false);
       expect(isEditableEventTarget(null)).toBe(false);
+    });
+  });
+
+  describe('shouldSuppressBrowserShortcut', () => {
+    it('blocks WebView2 browser chrome shortcuts including Ctrl+F, F3, F5, F7, Alt+D, and prod DevTools/reload', () => {
+      const alwaysBlocked: ShortcutKeyEvent[] = [
+        makeKeyEvent({ key: 'f', code: 'KeyF', ctrlKey: true }),
+        makeKeyEvent({ key: 'F', code: 'KeyF', ctrlKey: true, shiftKey: true }),
+        makeKeyEvent({ key: 'g', code: 'KeyG', ctrlKey: true }),
+        makeKeyEvent({ key: 'h', code: 'KeyH', ctrlKey: true }),
+        makeKeyEvent({ key: 'j', code: 'KeyJ', ctrlKey: true }),
+        makeKeyEvent({ key: 'l', code: 'KeyL', ctrlKey: true }),
+        makeKeyEvent({ key: 'e', code: 'KeyE', ctrlKey: true }),
+        makeKeyEvent({ key: 'n', code: 'KeyN', ctrlKey: true }),
+        makeKeyEvent({ key: 'o', code: 'KeyO', ctrlKey: true }),
+        makeKeyEvent({ key: 'p', code: 'KeyP', ctrlKey: true }),
+        makeKeyEvent({ key: 's', code: 'KeyS', ctrlKey: true }),
+        makeKeyEvent({ key: 't', code: 'KeyT', ctrlKey: true }),
+        makeKeyEvent({ key: 'u', code: 'KeyU', ctrlKey: true }),
+        makeKeyEvent({ key: 'w', code: 'KeyW', ctrlKey: true }),
+        makeKeyEvent({ key: 'd', code: 'KeyD', altKey: true }),
+        makeKeyEvent({ key: 'F1', code: 'F1' }),
+        makeKeyEvent({ key: 'F3', code: 'F3' }),
+        makeKeyEvent({ key: 'F5', code: 'F5' }),
+        makeKeyEvent({ key: 'F6', code: 'F6' }),
+        makeKeyEvent({ key: 'F7', code: 'F7' }),
+        makeKeyEvent({ key: 'F11', code: 'F11' }),
+      ];
+
+      for (const ev of alwaysBlocked) {
+        expect(shouldSuppressBrowserShortcut(ev, false)).toBe(true);
+        expect(shouldSuppressBrowserShortcut(ev, true)).toBe(true);
+      }
+
+      const prodOnlyBlocked: ShortcutKeyEvent[] = [
+        makeKeyEvent({ key: 'F12', code: 'F12' }),
+        makeKeyEvent({ key: 'r', code: 'KeyR', ctrlKey: true }),
+        makeKeyEvent({ key: 'I', code: 'KeyI', ctrlKey: true, shiftKey: true }),
+        makeKeyEvent({ key: 'J', code: 'KeyJ', ctrlKey: true, shiftKey: true }),
+        makeKeyEvent({ key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true }),
+      ];
+
+      for (const ev of prodOnlyBlocked) {
+        expect(shouldSuppressBrowserShortcut(ev, false)).toBe(true);
+        expect(shouldSuppressBrowserShortcut(ev, true)).toBe(false);
+      }
+    });
+
+    it('preserves text editing, Bragi chrome shortcuts, and playback shortcuts', () => {
+      const allowed: ShortcutKeyEvent[] = [
+        makeKeyEvent({ key: 'c', code: 'KeyC', ctrlKey: true }),
+        makeKeyEvent({ key: 'v', code: 'KeyV', ctrlKey: true }),
+        makeKeyEvent({ key: 'x', code: 'KeyX', ctrlKey: true }),
+        makeKeyEvent({ key: 'a', code: 'KeyA', ctrlKey: true }),
+        makeKeyEvent({ key: 'z', code: 'KeyZ', ctrlKey: true }),
+        makeKeyEvent({ key: 'y', code: 'KeyY', ctrlKey: true }),
+        makeKeyEvent({ key: 'Z', code: 'KeyZ', ctrlKey: true, shiftKey: true }),
+        makeKeyEvent({ key: 'k', code: 'KeyK', ctrlKey: true }),
+        makeKeyEvent({ key: 'b', code: 'KeyB', ctrlKey: true }),
+        makeKeyEvent({ key: ',', code: 'Comma', ctrlKey: true }),
+        makeKeyEvent({ key: '=', code: 'Equal', ctrlKey: true }),
+        makeKeyEvent({ key: '-', code: 'Minus', ctrlKey: true }),
+        makeKeyEvent({ key: '0', code: 'Digit0', ctrlKey: true }),
+        makeKeyEvent({ key: 'ArrowLeft', code: 'ArrowLeft', altKey: true }),
+        makeKeyEvent({ key: 'ArrowRight', code: 'ArrowRight', ctrlKey: true }),
+        makeKeyEvent({ key: ' ', code: 'Space' }),
+      ];
+
+      for (const ev of allowed) {
+        expect(shouldSuppressBrowserShortcut(ev, false)).toBe(false);
+      }
     });
   });
 });

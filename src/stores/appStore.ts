@@ -313,14 +313,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
 
     await listen<PlayerStateSnapshot>('player:state', (ev) => {
-      const prevId = get().player.current_track?.video_id;
+      const state = get();
+      const prevId = state.player.current_track?.video_id;
       const nextId = ev.payload.current_track?.video_id;
+      const nextConfig =
+        state.config && state.config.precise_volume.saved_volume !== ev.payload.volume_percent
+          ? {
+              ...state.config,
+              precise_volume: {
+                ...state.config.precise_volume,
+                saved_volume: ev.payload.volume_percent,
+              },
+            }
+          : undefined;
       if (prevId !== nextId) {
         lyricsRequestSeq += 1;
         seekGraceUntilMs = 0;
-        set({ player: ev.payload, lyricsLoading: false });
+        set({
+          player: ev.payload,
+          lyricsLoading: false,
+          ...(nextConfig ? { config: nextConfig } : {}),
+        });
       } else {
-        set({ player: ev.payload });
+        set({
+          player: ev.payload,
+          ...(nextConfig ? { config: nextConfig } : {}),
+        });
       }
     });
 
@@ -827,7 +845,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setVolume: async (percent, muted) => {
     const snap = await bragiApi.setVolume(percent, muted);
-    set({ player: snap });
+    set((s) => ({
+      player: snap,
+      ...(s.config && s.config.precise_volume.saved_volume !== snap.volume_percent
+        ? {
+            config: {
+              ...s.config,
+              precise_volume: {
+                ...s.config.precise_volume,
+                saved_volume: snap.volume_percent,
+              },
+            },
+          }
+        : {}),
+    }));
   },
 
   stepVolume: async (increase) => {

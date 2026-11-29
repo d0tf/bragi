@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Search } from 'lucide-react';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
+import { shouldSuppressBrowserShortcut } from '@/lib/shortcuts';
 import { TitleBar } from '@/components/layout/TitleBar';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { PlayerBar } from '@/components/player/PlayerBar';
@@ -99,8 +100,8 @@ export default function App() {
         return;
       }
 
-      // Suppress irrelevant browser shortcuts (Print, Save As, View Source; DevTools in production)
-      if (!import.meta.env.DEV && e.key === 'F12') {
+      // Suppress unnecessary native WebView2 / Edge browser shortcuts (Ctrl+F Find bar, F3/F5/F7, Print, Save, etc.)
+      if (shouldSuppressBrowserShortcut(e, import.meta.env.DEV)) {
         e.preventDefault();
         return;
       }
@@ -108,15 +109,6 @@ export default function App() {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
 
       const lowerKey = e.key.toLowerCase();
-      if (
-        lowerKey === 'p' ||
-        lowerKey === 's' ||
-        lowerKey === 'u' ||
-        (!import.meta.env.DEV && e.shiftKey && (lowerKey === 'i' || lowerKey === 'j' || lowerKey === 'c'))
-      ) {
-        e.preventDefault();
-        return;
-      }
 
       if (e.key === ',' || e.code === 'Comma') {
         e.preventDefault();
@@ -125,13 +117,13 @@ export default function App() {
         return;
       }
 
-      if (!e.shiftKey && e.key.toLowerCase() === 'b') {
+      if (!e.shiftKey && lowerKey === 'b') {
         e.preventDefault();
         toggleSidebar();
         return;
       }
 
-      if (!e.shiftKey && lowerKey === 'r') {
+      if (import.meta.env.DEV && !e.shiftKey && lowerKey === 'r') {
         e.preventDefault();
         window.location.reload();
         return;
@@ -156,7 +148,21 @@ export default function App() {
     };
 
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 3 || e.button === 4) {
+      // Block middle-click browser autoscroll circle and Mouse4/Mouse5 browser history triggers
+      if (e.button === 1 || e.button === 3 || e.button === 4) {
+        e.preventDefault();
+      }
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (e.button === 1) {
+        e.preventDefault();
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      // Block WebView2 native Ctrl+Wheel browser zoom (Bragi controls zoom via uiZoom)
+      if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
       }
     };
@@ -171,12 +177,16 @@ export default function App() {
       }
     };
 
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, { capture: true });
     window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('auxclick', onAuxClick);
+    window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('mouseup', onMouseUp);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, { capture: true });
       window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('auxclick', onAuxClick);
+      window.removeEventListener('wheel', onWheel);
       window.removeEventListener('mouseup', onMouseUp);
     };
   }, [

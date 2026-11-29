@@ -161,6 +161,8 @@ export function AmbientBackdrop({
               preload="auto"
               onLoadedMetadata={(e) => {
                 const el = e.currentTarget;
+                el.muted = true;
+                el.volume = 0;
                 if (
                   !initialSeekDoneRef.current &&
                   Number.isFinite(el.duration) &&
@@ -177,6 +179,8 @@ export function AmbientBackdrop({
               }}
               onCanPlay={(e) => {
                 const el = e.currentTarget;
+                el.muted = true;
+                el.volume = 0;
                 if (isPlaying && el.paused) {
                   void el.play().catch(() => {});
                 }

@@ -90,4 +90,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn main_window_config_enables_html5_drag_and_disables_browser_chrome() {
+        let conf: Value = serde_json::from_str(include_str!("../../tauri.conf.json"))
+            .expect("tauri.conf.json must be valid JSON");
+
+        let main_win = conf["app"]["windows"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|w| w["label"] == "main"))
+            .expect("tauri.conf.json must define a main window");
+
+        assert_eq!(
+            main_win["dragDropEnabled"],
+            Value::Bool(false),
+            "dragDropEnabled must be false so WebView2 HTML5 queue drag-and-drop works on Windows"
+        );
+        assert_eq!(
+            main_win["zoomHotkeysEnabled"],
+            Value::Bool(false),
+            "zoomHotkeysEnabled must be false so Bragi uiZoom owns zoom behavior"
+        );
+        assert_eq!(
+            main_win["browserExtensionsEnabled"],
+            Value::Bool(false),
+            "browserExtensionsEnabled must be false on main WebView2 window"
+        );
+    }
 }
