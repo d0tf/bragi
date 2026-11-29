@@ -1,4 +1,4 @@
-use crate::config::atomic_write_file;
+use crate::config::{CodecPreference, QualityChangerConfig, QualityPreference, atomic_write_file};
 use crate::models::{AudioCacheStats, AudioStreamInfo, ResolvedAudioStream};
 use crate::ytm::is_valid_youtube_id;
 use parking_lot::Mutex;
@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +24,17 @@ struct CachedTrackMeta {
     duration_secs: f64,
     size_bytes: u64,
     last_accessed_unix: u64,
+    #[serde(default)]
+    preference: Option<QualityPreference>,
+    #[serde(default)]
+    codec_preference: Option<CodecPreference>,
+}
+
+#[derive(Debug)]
+pub enum CacheLookup {
+    ExactHit(PathBuf, ResolvedAudioStream),
+    StaleQualityHit(PathBuf, ResolvedAudioStream),
+    Miss,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -60,6 +72,8 @@ struct AudioCacheInner {
     index: Mutex<CacheIndex>,
     in_flight: Mutex<HashSet<String>>,
     http: OnceLock<reqwest::Client>,
+    clear_epoch: AtomicU64,
+    enabled: AtomicBool,
 }
 
 /// Pure-Rust bounded offline audio cache backed by `%APPDATA%\com.bragi.desktop\audio-cache\`.
@@ -93,6 +107,104 @@ fn is_safe_cache_file_name(video_id: &str, file_name: &str) -> bool {
         return false;
     }
     file_name == format!("{video_id}.webm") || file_name == format!("{video_id}.m4a")
+}
+
+fn is_allowed_audio_content_type(content_type: &str) -> bool {
+    let normalized = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if normalized.starts_with("text/")
+        || normalized.starts_with("image/")
+        || normalized == "application/json"
+        || normalized == "application/xml"
+    {
+        return false;
+    }
+    normalized.starts_with("audio/")
+        || normalized == "video/webm"
+        || normalized == "video/mp4"
+        || normalized == "application/octet-stream"
+}
+
+fn validate_downloaded_payload(
+    content_type: Option<&str>,
+    expected_len: Option<u64>,
+    bytes: &[u8],
+    ext: &str,
+) -> Result<(), &'static str> {
+    if bytes.is_empty() {
+        return Err("Audio payload is empty");
+    }
+
+    if let Some(ct) = content_type {
+        if !is_allowed_audio_content_type(ct) {
+            return Err("Unexpected non-audio Content-Type");
+        }
+    }
+
+    if let Some(expected) = expected_len {
+        if expected > 0 && bytes.len() as u64 != expected {
+            return Err("Downloaded payload length does not match expected Content-Length");
+        }
+    }
+
+    match ext {
+        "webm" => {
+            if bytes.len() < 4 || bytes[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+                return Err("Invalid WebM/EBML container header");
+            }
+        }
+        "m4a" => {
+            if bytes.len() < 12 || !matches!(&bytes[4..8], b"ftyp" | b"styp" | b"moov" | b"mdat") {
+                return Err("Invalid MP4/M4A container header");
+            }
+        }
+        _ => return Err("Unsupported audio cache container extension"),
+    }
+
+    Ok(())
+}
+
+fn matches_quality_prefs(meta: &CachedTrackMeta, quality: &QualityChangerConfig) -> bool {
+    let pref_matches = match &meta.preference {
+        Some(p) => *p == quality.preference,
+        None => quality.preference == QualityPreference::Auto,
+    };
+    if !pref_matches {
+        return false;
+    }
+
+    match quality.codec_preference {
+        CodecPreference::Auto => true,
+        CodecPreference::Opus => {
+            meta.codec_preference == Some(CodecPreference::Opus)
+                || meta.info.codec.to_ascii_lowercase().contains("opus")
+        }
+        CodecPreference::Aac => {
+            meta.codec_preference == Some(CodecPreference::Aac)
+                || meta.info.codec.to_ascii_lowercase().contains("aac")
+                || meta.info.codec.to_ascii_lowercase().contains("mp4a")
+        }
+    }
+}
+
+fn build_cached_resolved_stream(meta: &CachedTrackMeta, file_len: u64) -> ResolvedAudioStream {
+    let mut info = meta.info.clone();
+    info.source = "cache".into();
+    ResolvedAudioStream {
+        info,
+        url: String::new(),
+        content_length: file_len,
+        mime_type: meta.mime_type.clone(),
+        user_agent: None,
+        duration_secs: meta.duration_secs,
+    }
 }
 
 fn save_index(cache_dir: &Path, index: &CacheIndex) {
@@ -205,8 +317,14 @@ impl AudioCache {
                 index: Mutex::new(index),
                 in_flight: Mutex::new(HashSet::new()),
                 http: OnceLock::new(),
+                clear_epoch: AtomicU64::new(0),
+                enabled: AtomicBool::new(true),
             }),
         }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.inner.enabled.store(enabled, Ordering::SeqCst);
     }
 
     pub fn get(&self, video_id: &str) -> Option<(PathBuf, ResolvedAudioStream)> {
@@ -238,19 +356,60 @@ impl AudioCache {
         entry.last_accessed_unix = next_ts;
         entry.size_bytes = file_len;
 
-        let mut info = entry.info.clone();
-        info.source = "cache".into();
-        let resolved = ResolvedAudioStream {
-            info,
-            url: String::new(),
-            content_length: file_len,
-            mime_type: entry.mime_type.clone(),
-            user_agent: None,
-            duration_secs: entry.duration_secs,
-        };
+        let resolved = build_cached_resolved_stream(entry, file_len);
 
         save_index(&self.inner.cache_dir, &index);
         Some((path, resolved))
+    }
+
+    pub fn get_for_quality(&self, video_id: &str, quality: &QualityChangerConfig) -> CacheLookup {
+        if !is_valid_youtube_id(video_id) {
+            return CacheLookup::Miss;
+        }
+
+        let mut index = self.inner.index.lock();
+        let Some(file_name) = index.entries.get(video_id).map(|e| e.file_name.clone()) else {
+            return CacheLookup::Miss;
+        };
+        if !is_safe_cache_file_name(video_id, &file_name) {
+            index.entries.remove(video_id);
+            save_index(&self.inner.cache_dir, &index);
+            return CacheLookup::Miss;
+        }
+
+        let path = self.inner.cache_dir.join(&file_name);
+        let file_len = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => meta.len(),
+            _ => {
+                // Self-heal missing or zero-length backing files.
+                index.entries.remove(video_id);
+                save_index(&self.inner.cache_dir, &index);
+                return CacheLookup::Miss;
+            }
+        };
+
+        let is_exact = index
+            .entries
+            .get(video_id)
+            .is_some_and(|meta| matches_quality_prefs(meta, quality));
+
+        if is_exact {
+            let next_ts = index.next_timestamp();
+            let Some(entry) = index.entries.get_mut(video_id) else {
+                return CacheLookup::Miss;
+            };
+            entry.last_accessed_unix = next_ts;
+            entry.size_bytes = file_len;
+            let resolved = build_cached_resolved_stream(entry, file_len);
+            save_index(&self.inner.cache_dir, &index);
+            CacheLookup::ExactHit(path, resolved)
+        } else {
+            let Some(entry) = index.entries.get(video_id) else {
+                return CacheLookup::Miss;
+            };
+            let resolved = build_cached_resolved_stream(entry, file_len);
+            CacheLookup::StaleQualityHit(path, resolved)
+        }
     }
 
     pub fn put_bytes(
@@ -259,6 +418,36 @@ impl AudioCache {
         stream: &ResolvedAudioStream,
         bytes: &[u8],
     ) -> io::Result<()> {
+        self.put_bytes_with_prefs(
+            video_id,
+            stream,
+            bytes,
+            QualityPreference::Auto,
+            CodecPreference::Auto,
+        )
+    }
+
+    pub fn put_bytes_with_prefs(
+        &self,
+        video_id: &str,
+        stream: &ResolvedAudioStream,
+        bytes: &[u8],
+        preference: QualityPreference,
+        codec_preference: CodecPreference,
+    ) -> io::Result<()> {
+        self.put_bytes_guarded(video_id, stream, bytes, preference, codec_preference, None)
+            .map(|_| ())
+    }
+
+    fn put_bytes_guarded(
+        &self,
+        video_id: &str,
+        stream: &ResolvedAudioStream,
+        bytes: &[u8],
+        preference: QualityPreference,
+        codec_preference: CodecPreference,
+        expected_epoch: Option<u64>,
+    ) -> io::Result<bool> {
         if !is_valid_youtube_id(video_id) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -279,6 +468,14 @@ impl AudioCache {
             ));
         }
 
+        if let Some(epoch) = expected_epoch {
+            if !self.inner.enabled.load(Ordering::SeqCst)
+                || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch
+            {
+                return Ok(false);
+            }
+        }
+
         let ext = safe_extension_for_mime(&stream.mime_type);
         let file_name = format!("{video_id}.{ext}");
         let target_path = self.inner.cache_dir.join(&file_name);
@@ -286,6 +483,15 @@ impl AudioCache {
         atomic_write_file(&target_path, bytes)?;
 
         let mut index = self.inner.index.lock();
+        if let Some(epoch) = expected_epoch {
+            if !self.inner.enabled.load(Ordering::SeqCst)
+                || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch
+            {
+                let _ = std::fs::remove_file(&target_path);
+                return Ok(false);
+            }
+        }
+
         if let Some(prev) = index.entries.get(video_id) {
             if prev.file_name != file_name
                 && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
@@ -305,12 +511,29 @@ impl AudioCache {
                 duration_secs: stream.duration_secs,
                 size_bytes: byte_len,
                 last_accessed_unix: ts,
+                preference: Some(preference),
+                codec_preference: Some(codec_preference),
             },
         );
 
         evict_to_budget(&self.inner.cache_dir, &mut index, Some(video_id));
         save_index(&self.inner.cache_dir, &index);
-        Ok(())
+        Ok(true)
+    }
+
+    pub fn remove(&self, video_id: &str) -> bool {
+        if !is_valid_youtube_id(video_id) {
+            return false;
+        }
+        let mut index = self.inner.index.lock();
+        let Some(removed) = index.entries.remove(video_id) else {
+            return false;
+        };
+        if is_safe_cache_file_name(&removed.video_id, &removed.file_name) {
+            let _ = std::fs::remove_file(self.inner.cache_dir.join(&removed.file_name));
+        }
+        save_index(&self.inner.cache_dir, &index);
+        true
     }
 
     pub fn set_max_bytes(&self, max_bytes: u64) {
@@ -332,6 +555,7 @@ impl AudioCache {
 
     pub fn clear(&self) -> AudioCacheStats {
         let mut index = self.inner.index.lock();
+        self.inner.clear_epoch.fetch_add(1, Ordering::SeqCst);
         for entry in index.entries.values() {
             if is_safe_cache_file_name(&entry.video_id, &entry.file_name) {
                 let _ = std::fs::remove_file(self.inner.cache_dir.join(&entry.file_name));
@@ -363,7 +587,7 @@ impl AudioCache {
     }
 
     pub fn try_begin_download(&self, video_id: &str) -> Option<DownloadGuard> {
-        if !is_valid_youtube_id(video_id) {
+        if !is_valid_youtube_id(video_id) || !self.inner.enabled.load(Ordering::SeqCst) {
             return None;
         }
         let mut in_flight = self.inner.in_flight.lock();
@@ -390,7 +614,18 @@ impl AudioCache {
         self.inner.http.get()
     }
 
-    pub async fn download_and_store(&self, video_id: String, stream: ResolvedAudioStream) {
+    pub async fn download_and_store(
+        &self,
+        video_id: String,
+        stream: ResolvedAudioStream,
+        preference: QualityPreference,
+        codec_preference: CodecPreference,
+    ) {
+        if !self.inner.enabled.load(Ordering::SeqCst) {
+            return;
+        }
+        let start_epoch = self.inner.clear_epoch.load(Ordering::SeqCst);
+
         if !is_valid_youtube_id(&video_id) || stream.url.is_empty() {
             return;
         }
@@ -432,7 +667,22 @@ impl AudioCache {
             return;
         }
 
-        if let Some(cl) = resp.content_length() {
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if let Some(ref ct) = content_type {
+            if !is_allowed_audio_content_type(ct) {
+                tracing::debug!(
+                    "Skipping audio cache download for {video_id}: unexpected Content-Type '{ct}'"
+                );
+                return;
+            }
+        }
+
+        let resp_content_len = resp.content_length();
+        if let Some(cl) = resp_content_len {
             if cl > max_allowed {
                 tracing::debug!(
                     "Skipping audio cache download for {video_id}: response length {cl} exceeds limit {max_allowed}"
@@ -440,14 +690,20 @@ impl AudioCache {
                 return;
             }
         }
+        let expected_len = resp_content_len
+            .or_else(|| (stream.content_length > 0).then_some(stream.content_length));
 
-        let initial_cap = resp
-            .content_length()
+        let initial_cap = resp_content_len
             .unwrap_or(stream.content_length)
             .min(max_allowed) as usize;
         let mut buf = Vec::with_capacity(initial_cap);
 
         loop {
+            if !self.inner.enabled.load(Ordering::SeqCst)
+                || self.inner.clear_epoch.load(Ordering::SeqCst) != start_epoch
+            {
+                return;
+            }
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
                     if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_allowed {
@@ -466,19 +722,39 @@ impl AudioCache {
             }
         }
 
-        if buf.is_empty() {
+        let ext = safe_extension_for_mime(&stream.mime_type);
+        if let Err(reason) =
+            validate_downloaded_payload(content_type.as_deref(), expected_len, &buf, ext)
+        {
+            tracing::debug!("Rejecting downloaded audio cache payload for {video_id}: {reason}");
             return;
         }
 
-        if let Err(err) = self.put_bytes(&video_id, &stream, &buf) {
-            tracing::debug!("Failed to store cached audio for {video_id}: {err}");
+        match self.put_bytes_guarded(
+            &video_id,
+            &stream,
+            &buf,
+            preference,
+            codec_preference,
+            Some(start_epoch),
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    "Discarded in-flight audio cache download for {video_id}: cache was cleared or disabled"
+                );
+            }
+            Err(err) => {
+                tracing::debug!("Failed to store cached audio for {video_id}: {err}");
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::AudioCache;
+    use super::{AudioCache, CacheLookup, validate_downloaded_payload};
+    use crate::config::{CodecPreference, QualityChangerConfig, QualityPreference};
     use crate::models::{AudioStreamInfo, ResolvedAudioStream};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -677,6 +953,247 @@ mod tests {
             .expect("video_id released after guard drop");
         drop(reacquired);
         drop(other_guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_downloaded_audio_payload_headers_content_type_and_length() {
+        let mut valid_webm = vec![0x1A, 0x45, 0xDF, 0xA3];
+        valid_webm.extend_from_slice(&[0u8; 64]);
+        assert!(
+            validate_downloaded_payload(
+                Some("audio/webm; codecs=\"opus\""),
+                Some(valid_webm.len() as u64),
+                &valid_webm,
+                "webm",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_downloaded_payload(
+                Some("application/octet-stream"),
+                None,
+                &valid_webm,
+                "webm"
+            )
+            .is_ok()
+        );
+
+        let mut valid_m4a = vec![0x00, 0x00, 0x00, 0x18];
+        valid_m4a.extend_from_slice(b"ftypM4A \x00\x00\x00\x00");
+        assert!(
+            validate_downloaded_payload(
+                Some("audio/mp4; codecs=\"mp4a.40.2\""),
+                Some(valid_m4a.len() as u64),
+                &valid_m4a,
+                "m4a",
+            )
+            .is_ok()
+        );
+
+        // Reject empty payload
+        assert!(validate_downloaded_payload(Some("audio/webm"), Some(0), &[], "webm").is_err());
+
+        // Reject HTML / JSON / image Content-Type even with valid container bytes
+        assert!(
+            validate_downloaded_payload(
+                Some("text/html; charset=utf-8"),
+                Some(valid_webm.len() as u64),
+                &valid_webm,
+                "webm",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_downloaded_payload(
+                Some("application/json"),
+                Some(valid_m4a.len() as u64),
+                &valid_m4a,
+                "m4a",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_downloaded_payload(
+                Some("image/jpeg"),
+                Some(valid_webm.len() as u64),
+                &valid_webm,
+                "webm",
+            )
+            .is_err()
+        );
+
+        // Reject truncated transfer (length mismatch)
+        assert!(
+            validate_downloaded_payload(
+                Some("audio/webm"),
+                Some((valid_webm.len() + 128) as u64),
+                &valid_webm,
+                "webm",
+            )
+            .is_err()
+        );
+
+        // Reject invalid / garbage container headers
+        let garbage = b"<html><body>403 Forbidden</body></html>";
+        assert!(
+            validate_downloaded_payload(
+                Some("audio/webm"),
+                Some(garbage.len() as u64),
+                garbage,
+                "webm",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_downloaded_payload(
+                Some("audio/mp4"),
+                Some(garbage.len() as u64),
+                garbage,
+                "m4a",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn clear_epoch_and_disable_block_stale_in_flight_writes() {
+        let dir = make_temp_dir("clear-epoch");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+        let stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+        let payload = vec![0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x02, 0x03, 0x04];
+
+        // Capture epoch before a user-triggered clear
+        let stale_epoch = cache.inner.clear_epoch.load(Ordering::SeqCst);
+        cache.clear();
+
+        // Stale in-flight write must be rejected without touching index or leaving a file on disk
+        let stored_after_clear = cache
+            .put_bytes_guarded(
+                "dQw4w9WgXcQ",
+                &stream,
+                &payload,
+                QualityPreference::Best,
+                CodecPreference::Opus,
+                Some(stale_epoch),
+            )
+            .expect("guarded put after clear should return Ok(false)");
+        assert!(!stored_after_clear);
+        assert_eq!(cache.stats().entry_count, 0);
+        assert!(!dir.join("dQw4w9WgXcQ.webm").exists());
+
+        // Current epoch succeeds while enabled
+        let current_epoch = cache.inner.clear_epoch.load(Ordering::SeqCst);
+        let stored_when_enabled = cache
+            .put_bytes_guarded(
+                "dQw4w9WgXcQ",
+                &stream,
+                &payload,
+                QualityPreference::Best,
+                CodecPreference::Opus,
+                Some(current_epoch),
+            )
+            .expect("guarded put with current epoch should succeed");
+        assert!(stored_when_enabled);
+        assert_eq!(cache.stats().entry_count, 1);
+
+        // Disabling cache blocks guarded writes and new download acquisitions
+        cache.set_enabled(false);
+        assert!(cache.try_begin_download("9bZkp7q19f0").is_none());
+        let stored_when_disabled = cache
+            .put_bytes_guarded(
+                "9bZkp7q19f0",
+                &stream,
+                &payload,
+                QualityPreference::Best,
+                CodecPreference::Opus,
+                Some(current_epoch),
+            )
+            .expect("guarded put while disabled should return Ok(false)");
+        assert!(!stored_when_disabled);
+        assert_eq!(cache.stats().entry_count, 1);
+        assert!(!dir.join("9bZkp7q19f0.webm").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_for_quality_distinguishes_exact_hit_from_stale_quality_hit_and_remove_evicts() {
+        let dir = make_temp_dir("quality-lookup");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+        let low_opus = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+
+        cache
+            .put_bytes_with_prefs(
+                "dQw4w9WgXcQ",
+                &low_opus,
+                &[0x1A, 0x45, 0xDF, 0xA3, 9, 9, 9, 9],
+                QualityPreference::Low,
+                CodecPreference::Opus,
+            )
+            .expect("store low opus track");
+
+        // Matching quality & codec => ExactHit
+        let low_opus_cfg = QualityChangerConfig {
+            preference: QualityPreference::Low,
+            codec_preference: CodecPreference::Opus,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.get_for_quality("dQw4w9WgXcQ", &low_opus_cfg),
+            CacheLookup::ExactHit(_, _)
+        ));
+
+        // Matching quality with Auto codec => ExactHit
+        let low_auto_cfg = QualityChangerConfig {
+            preference: QualityPreference::Low,
+            codec_preference: CodecPreference::Auto,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.get_for_quality("dQw4w9WgXcQ", &low_auto_cfg),
+            CacheLookup::ExactHit(_, _)
+        ));
+
+        // Higher quality preference => StaleQualityHit (allows live upgrade + offline fallback)
+        let best_opus_cfg = QualityChangerConfig {
+            preference: QualityPreference::Best,
+            codec_preference: CodecPreference::Opus,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.get_for_quality("dQw4w9WgXcQ", &best_opus_cfg),
+            CacheLookup::StaleQualityHit(_, _)
+        ));
+
+        // Different codec preference (AAC vs cached Opus) => StaleQualityHit
+        let low_aac_cfg = QualityChangerConfig {
+            preference: QualityPreference::Low,
+            codec_preference: CodecPreference::Aac,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.get_for_quality("dQw4w9WgXcQ", &low_aac_cfg),
+            CacheLookup::StaleQualityHit(_, _)
+        ));
+
+        // Missing track => Miss
+        assert!(matches!(
+            cache.get_for_quality("9bZkp7q19f0", &low_opus_cfg),
+            CacheLookup::Miss
+        ));
+
+        // remove() evicts index entry and backing file
+        assert!(cache.remove("dQw4w9WgXcQ"));
+        assert!(!cache.remove("dQw4w9WgXcQ"));
+        assert!(!cache.remove("../evil"));
+        assert!(!dir.join("dQw4w9WgXcQ.webm").exists());
+        assert_eq!(cache.stats().entry_count, 0);
+        assert!(matches!(
+            cache.get_for_quality("dQw4w9WgXcQ", &low_opus_cfg),
+            CacheLookup::Miss
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
