@@ -91,7 +91,9 @@ pub fn clean_lyrics_title(raw: &str) -> String {
                 }
             }
         }
-        let next_char = raw[i..].chars().next().unwrap();
+        let Some(next_char) = raw[i..].chars().next() else {
+            break;
+        };
         out.push(next_char);
         i += next_char.len_utf8();
     }
@@ -390,6 +392,20 @@ mod tests {
             clean_lyrics_title("Exit Music (For A Film)"),
             "Exit Music (For A Film)"
         );
+    }
+
+    #[test]
+    fn cleans_multibyte_utf8_titles_with_noise_tags_without_panicking() {
+        assert_eq!(
+            clean_lyrics_title("夜に駆ける (Official Music Video) —"),
+            "夜に駆ける"
+        );
+        assert_eq!(
+            clean_lyrics_title("夜に駆ける [Remastered 2024]"),
+            "夜に駆ける"
+        );
+        assert_eq!(clean_lyrics_title("봄날 [feat. Artist] (HD)"), "봄날");
+        assert_eq!(clean_lyrics_title("🎵 Runaway (Lyrics)"), "🎵 Runaway");
     }
 
     #[test]

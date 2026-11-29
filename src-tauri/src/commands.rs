@@ -86,8 +86,8 @@ pub fn update_equalizer(
     eq: EqualizerConfig,
 ) -> EqualizerConfig {
     state.config.lock().equalizer = eq.clone();
-    state.persist_config();
     state.audio.send(AudioCommand::UpdateEq(eq.clone()));
+    state.inner().schedule_persist_config();
     let _ = app.emit("config:updated", state.config.lock().clone());
     eq
 }
