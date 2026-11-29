@@ -983,6 +983,7 @@ export interface MediaCardProps {
   rounded?: 'square' | 'circle';
   onClick: () => void;
   onSubtitleClick?: () => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
 }
 
 export function MediaCard({
@@ -994,6 +995,7 @@ export function MediaCard({
   rounded = 'square',
   onClick,
   onSubtitleClick,
+  onContextMenu,
 }: MediaCardProps) {
   const coverAndTitle = (
     <>
@@ -1032,7 +1034,7 @@ export function MediaCard({
 
   if (onSubtitleClick && subtitle) {
     return (
-      <div className="group w-full text-left">
+      <div className="group w-full text-left" onContextMenu={onContextMenu}>
         <button
           type="button"
           onClick={onClick}
@@ -1055,6 +1057,7 @@ export function MediaCard({
     <button
       type="button"
       onClick={onClick}
+      onContextMenu={onContextMenu}
       className={clsx(
         'group bragi-pressable w-full text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-lg',
       )}

@@ -384,6 +384,11 @@ function DiscographyShelf({
             thumbnailUrl={item.thumbnail_url}
             rounded={rounded}
             onClick={() => onOpen(item)}
+            onContextMenu={() =>
+              useAppStore.getState().setContextMenuTarget({
+                collection: { id: item.id, kind: item.kind, title: item.title },
+              })
+            }
           />
         ))}
       </div>

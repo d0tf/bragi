@@ -10,7 +10,6 @@ import {
   VolumeX,
   MicVocal,
   ListMusic,
-  SlidersHorizontal,
   Heart,
   Share2,
   Music,
@@ -49,7 +48,6 @@ const QUALITY_OPTIONS: { id: QualityPreference; label: string; desc: string }[] 
 export function PlayerBar() {
   const player = useAppStore((s) => s.player);
   const config = useAppStore((s) => s.config);
-  const activeTab = useAppStore((s) => s.activeTab);
   const lyricsOpen = useAppStore((s) => s.lyricsOpen);
   const stageMode = useAppStore((s) => s.stageMode);
   const queueOpen = useAppStore((s) => s.queueOpen);
@@ -58,7 +56,6 @@ export function PlayerBar() {
   const openStage = useAppStore((s) => s.openStage);
   const openArtist = useAppStore((s) => s.openArtist);
   const setQueueOpen = useAppStore((s) => s.setQueueOpen);
-  const setActiveTab = useAppStore((s) => s.setActiveTab);
   const toggleLikeTrack = useAppStore((s) => s.toggleLikeTrack);
   const copyShareLink = useAppStore((s) => s.copyShareLink);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
@@ -213,7 +210,7 @@ export function PlayerBar() {
     if (!track) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, input, a, [data-no-stage-toggle]')) return;
-    if (lyricsOpen && stageMode === 'cover') {
+    if (lyricsOpen) {
       setLyricsOpen(false);
     } else {
       openStage('cover');
@@ -470,17 +467,6 @@ export function PlayerBar() {
             </div>
           )}
         </div>
-
-        <IconButton
-          label="Equalizer"
-          pressed={activeTab === 'equalizer'}
-          onClick={() => {
-            setLyricsOpen(false);
-            setActiveTab(activeTab === 'equalizer' ? 'home' : 'equalizer');
-          }}
-        >
-          <SlidersHorizontal size={18} strokeWidth={1.75} />
-        </IconButton>
 
         <IconButton
           label="Lyrics"

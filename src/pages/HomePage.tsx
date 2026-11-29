@@ -163,7 +163,10 @@ export function HomePage() {
             </div>
 
             {resumeTrack && (
-              <div className="rounded-lg bg-bg-card bragi-surface p-3 flex items-center gap-3 w-full md:w-[310px] shrink-0">
+              <div
+                onContextMenu={() => setContextMenuTarget({ track: resumeTrack })}
+                className="rounded-lg bg-bg-card bragi-surface p-3 flex items-center gap-3 w-full md:w-[310px] shrink-0"
+              >
                 <MediaCover
                   src={resumeTrack.thumbnail_url}
                   alt={resumeTrack.title}
@@ -235,6 +238,7 @@ export function HomePage() {
               onSelect={handleShelfItemClick}
               onArtistClick={(name, id) => void openArtist(name, id)}
               onTrackContextMenu={(track) => setContextMenuTarget({ track })}
+              onCollectionContextMenu={(collection) => setContextMenuTarget({ collection })}
               onPlayAll={(tracks) => {
                 if (tracks.length > 0) void playTrack(tracks[0], tracks, 0);
               }}
@@ -254,6 +258,7 @@ function ShelfSection({
   onSelect,
   onArtistClick,
   onTrackContextMenu,
+  onCollectionContextMenu,
   onPlayAll,
 }: {
   shelf: HomeShelf;
@@ -263,6 +268,11 @@ function ShelfSection({
   onSelect: (item: ShelfItem) => void;
   onArtistClick: (artistName: string, artistId?: string | null) => void;
   onTrackContextMenu: (track: TrackItem) => void;
+  onCollectionContextMenu: (collection: {
+    id: string;
+    kind: 'album' | 'artist' | 'playlist' | 'track';
+    title: string;
+  }) => void;
   onPlayAll: (tracks: TrackItem[]) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -351,6 +361,17 @@ function ShelfSection({
                   ? () => onArtistClick(displaySubtitle, item.artist_id)
                   : undefined
               }
+              onContextMenu={() => {
+                if (item.kind === 'track' || item.video_id) {
+                  onTrackContextMenu(shelfItemToTrack(item));
+                } else {
+                  onCollectionContextMenu({
+                    id: item.id,
+                    kind: item.kind,
+                    title: item.title,
+                  });
+                }
+              }}
             />
           );
         })}

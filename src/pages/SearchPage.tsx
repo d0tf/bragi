@@ -150,7 +150,11 @@ export function SearchPage() {
               <section className="space-y-3">
                 <Heading level={2}>Top result</Heading>
                 {topTrack ? (
-                  <Card padding="lg" className="space-y-4">
+                  <Card
+                    padding="lg"
+                    onContextMenu={() => setContextMenuTarget({ track: topTrack })}
+                    className="space-y-4"
+                  >
                     <MediaCover
                       src={topTrack.thumbnail_url}
                       alt={topTrack.title}
@@ -184,7 +188,19 @@ export function SearchPage() {
                     </div>
                   </Card>
                 ) : topCollection ? (
-                  <Card padding="lg" className="space-y-4">
+                  <Card
+                    padding="lg"
+                    onContextMenu={() =>
+                      setContextMenuTarget({
+                        collection: {
+                          id: topCollection.id,
+                          kind: topCollection.kind,
+                          title: topCollection.title,
+                        },
+                      })
+                    }
+                    className="space-y-4"
+                  >
                     <MediaCover
                       src={topCollection.thumbnail_url}
                       alt={topCollection.title}
@@ -260,6 +276,11 @@ export function SearchPage() {
                         ? () => void openArtist(item.subtitle, item.artist_id)
                         : undefined
                     }
+                    onContextMenu={() =>
+                      setContextMenuTarget({
+                        collection: { id: item.id, kind: item.kind, title: item.title },
+                      })
+                    }
                   />
                 ))}
               </div>
@@ -278,6 +299,11 @@ export function SearchPage() {
                     thumbnailUrl={item.thumbnail_url}
                     rounded="circle"
                     onClick={() => void openCollection(item.id, item.kind)}
+                    onContextMenu={() =>
+                      setContextMenuTarget({
+                        collection: { id: item.id, kind: item.kind, title: item.title },
+                      })
+                    }
                   />
                 ))}
               </div>
@@ -295,6 +321,26 @@ export function SearchPage() {
                     subtitle={item.subtitle}
                     thumbnailUrl={item.thumbnail_url}
                     onClick={() => void openCollection(item.id, item.kind)}
+                    onContextMenu={() =>
+                      setContextMenuTarget(
+                        item.video_id
+                          ? {
+                              track: {
+                                video_id: item.video_id,
+                                title: item.title,
+                                artist: item.subtitle,
+                                artist_id: item.artist_id,
+                                album: null,
+                                album_id: null,
+                                duration_secs: 0,
+                                thumbnail_url: item.thumbnail_url,
+                              },
+                            }
+                          : {
+                              collection: { id: item.id, kind: item.kind, title: item.title },
+                            },
+                      )
+                    }
                   />
                 ))}
               </div>

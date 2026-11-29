@@ -64,6 +64,7 @@ export function LyricsStage() {
 
 function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () => void }) {
   const stageMode = useAppStore((s) => s.stageMode);
+  const queueOpen = useAppStore((s) => s.queueOpen);
   const setOpen = useAppStore((s) => s.setLyricsOpen);
   const openStage = useAppStore((s) => s.openStage);
   const openArtist = useAppStore((s) => s.openArtist);
@@ -99,7 +100,6 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   const [userScrolled, setUserScrolled] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<LyricsProviderId | null>(null);
   const [reducedMotion, setReducedMotion] = useState(() => prefersReducedMotion());
-  const programmaticScrollUntil = useRef(0);
 
   const { rangeProps: seekRangeProps } = useSeekScrubber({ seekTo, setSeekPreviewSecs });
 
@@ -134,7 +134,6 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   const handleStageModeSwitch = (nextMode: StageMode) => {
     if (nextMode === stageMode) return;
     const seq = ++modeSwitchSeqRef.current;
-    programmaticScrollUntil.current = Date.now() + 900;
 
     const reduce = reducedMotion || prefersReducedMotion();
     if (reduce) {
@@ -145,7 +144,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     // Begin fading the fixed 400/440px left panel veil immediately on click
     if (leftPanelBgRef.current) {
       gsap.to(leftPanelBgRef.current, {
-        autoAlpha: nextMode === 'lyrics' ? 1 : 0,
+        autoAlpha: nextMode === 'lyrics' && !queueOpen ? 1 : 0,
         duration: 0.26,
         ease: 'power2.inOut',
         overwrite: 'auto',
@@ -234,7 +233,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
       const reduce = reducedMotion || prefersReducedMotion();
       const isModeSwitch =
         prevStageModeRef.current !== null && prevStageModeRef.current !== stageMode;
-      const targetLeftPanelAlpha = stageMode === 'lyrics' ? 1 : 0;
+      const targetLeftPanelAlpha = stageMode === 'lyrics' && !queueOpen ? 1 : 0;
 
       if (leftPanelBgRef.current) {
         if (isModeSwitch && !reduce) {
@@ -310,7 +309,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
 
       prevStageModeRef.current = stageMode;
     },
-    { dependencies: [open, stageMode, reducedMotion], scope: stageRef },
+    { dependencies: [open, stageMode, queueOpen, reducedMotion], scope: stageRef },
   );
 
   const toggleAmbientBackdrop = () => {
@@ -376,7 +375,6 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
       const el = lineRefs.current.get(activeIndex);
       if (!container || !el || container.clientHeight === 0) return;
       const targetTop = el.offsetTop - container.clientHeight * 0.36 + el.clientHeight * 0.5;
-      programmaticScrollUntil.current = Date.now() + (smooth ? 900 : 450);
       container.scrollTo({
         top: Math.max(0, targetTop),
         behavior: smooth ? 'smooth' : 'auto',
@@ -403,6 +401,13 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, stageMode, track?.video_id, lyrics]);
 
+  // Keep active line centered when toggling Queue while synced
+  useEffect(() => {
+    if (!open || stageMode !== 'lyrics' || userScrolled || activeIndex < 0) return;
+    const raf = requestAnimationFrame(() => scrollToActive(false));
+    return () => cancelAnimationFrame(raf);
+  }, [queueOpen, open, stageMode, userScrolled, activeIndex, scrollToActive]);
+
   // Smoothly follow line progression while user hasn't manually scrolled away
   useEffect(() => {
     if (!open || stageMode !== 'lyrics' || userScrolled || activeIndex < 0) return;
@@ -426,6 +431,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   if (!track) return null;
 
   const isCover = stageMode === 'cover';
+  const showTrackProfile = isCover || !queueOpen;
   const rawDuration = Math.max(player.duration_secs, track.duration_secs ?? 0);
   const hasDuration = rawDuration > 0.5;
   const duration = hasDuration ? rawDuration : 0;
@@ -434,9 +440,31 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     : Math.max(0, seekPreviewSecs ?? player.position_secs);
   const progressPct = hasDuration ? Math.min(100, Math.max(0, (currentPos / duration) * 100)) : 0;
 
-  const handleManualScroll = () => {
-    if (Date.now() < programmaticScrollUntil.current) return;
-    if (lyrics?.synced) setUserScrolled(true);
+  const markManualScroll = () => {
+    if (lyrics?.synced && !userScrolled) {
+      setUserScrolled(true);
+    }
+  };
+
+  const handleLyricsPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    // Only treat clicks inside the scrollbar gutter as manual scroll drag intent.
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (e.clientX >= rect.right - 20) {
+      markManualScroll();
+    }
+  };
+
+  const handleLyricsKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowDown' ||
+      e.key === 'PageUp' ||
+      e.key === 'PageDown' ||
+      e.key === 'Home' ||
+      e.key === 'End'
+    ) {
+      markManualScroll();
+    }
   };
 
   const plainLines = lyrics?.plain_text ? lyrics.plain_text.split(/\r?\n/) : [];
@@ -450,9 +478,9 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
       role="dialog"
       aria-modal="true"
       aria-label={isCover ? 'Now playing cover stage' : 'Lyrics stage'}
-      className={`fixed inset-x-0 top-12 bottom-20 z-30 bg-bg-canvas overflow-hidden flex ${
-        open ? '' : 'pointer-events-none'
-      }`}
+      className={`fixed top-12 bottom-20 z-30 bg-bg-canvas overflow-hidden flex ${
+        queueOpen ? 'left-0 right-[360px]' : 'inset-x-0'
+      } ${open ? '' : 'pointer-events-none'}`}
     >
       {/* Persistent Stationary Ambient Music Video Backdrop:
           Stays mounted & playing uninterrupted across Cover <-> Lyrics fades */}
@@ -496,10 +524,15 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
         onClose={() => setOpen(false)}
       />
 
-      {/* Track Info Column */}
+      {/* Track Info Column (hidden in Lyrics mode while QueueDrawer is open so Lyrics + Queue breathe cleanly) */}
       <div
-        className={`relative z-10 shrink-0 flex flex-col items-center justify-center p-10 overflow-hidden ${
-          isCover ? 'w-full' : 'w-[400px] lg:w-[440px]'
+        aria-hidden={!showTrackProfile}
+        className={`relative z-10 shrink-0 flex flex-col items-center justify-center overflow-hidden ${
+          !showTrackProfile
+            ? 'w-0 p-0 pointer-events-none opacity-0'
+            : isCover
+              ? 'w-full p-10'
+              : 'w-[400px] lg:w-[440px] p-10'
         }`}
       >
         <div
@@ -704,7 +737,10 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
           <>
             <div
               ref={scrollContainerRef}
-              onScroll={handleManualScroll}
+              onWheel={markManualScroll}
+              onTouchMove={markManualScroll}
+              onPointerDown={handleLyricsPointerDown}
+              onKeyDown={handleLyricsKeyDown}
               className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5 scroll-smooth"
             >
               {interludeInfo && interludeInfo.afterIndex === -1 && (

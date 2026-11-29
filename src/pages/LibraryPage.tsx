@@ -151,6 +151,11 @@ export function LibraryPage() {
                     subtitle={pl.subtitle}
                     thumbnailUrl={pl.thumbnail_url}
                     onClick={() => void openCollection(pl.id, pl.kind)}
+                    onContextMenu={() =>
+                      useAppStore.getState().setContextMenuTarget({
+                        collection: { id: pl.id, kind: pl.kind, title: pl.title },
+                      })
+                    }
                   />
                 ))}
               </div>
