@@ -20,12 +20,14 @@ pnpm tauri dev
 Please read [AGENTS.md](AGENTS.md), [SPEC.md](SPEC.md), and [DESIGN.md](DESIGN.md) to stay aligned with Bragi's architecture and visual system, then verify all checks pass locally:
 
 ```powershell
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 pnpm test
 pnpm build
 ```
 
-All three commands must exit `0` with zero warnings and zero TypeScript errors.
+All commands must exit `0` with zero warnings and zero TypeScript errors.
 
 ## Commit Style
 

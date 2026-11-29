@@ -5,7 +5,7 @@
 **Bragi** is a fast, privacy-respecting, Windows-first desktop client for **YouTube Music** built on **Rust + Tauri v2**. It delivers a native audio-first listening experience without Electron memory overhead and without risky embedded-browser Google logins.
 
 ### Explicit Non-Goals (V1)
-- No music video playback (audio-only architecture).
+- No foreground video player mode (audio-first architecture; optional muted <=360p/<=30fps ambient MV backdrop in Lyrics Stage only via range-cached `bragi-media://`).
 - No full `music.youtube.com` Electron/Playwright web wrapper (native UI + direct `WEB_REMIX` API only).
 - No third-party lyrics scrapers beyond **LRClib** and **YouTube Music**.
 - No user-editable Discord Application ID or arbitrary presence spoofing.
@@ -49,6 +49,8 @@ flowchart LR
   - Real display name, `@handle`, and avatar resolved via `music.youtube.com/youtubei/v1/account/account_menu` (`SAPISIDHASH`).
   - Personalized Home (`FEmusic_home`), paginated Liked Songs (`VLLM`, 100% music only), Saved Playlists (`FEmusic_liked_playlists`), Private Playlists (`VL...`), and YouTube Music History (`FEmusic_history`) fetched directly via authenticated `music.youtube.com/youtubei/v1/browse`.
 
+- **Session Persistence** (`src-tauri/src/state.rs`, `src-tauri/src/config.rs`): Atomically writes `config.json`, `recently-played.json`, and `last-session.json` (active track, playback timestamp, windowed queue, shuffle/repeat) to `%APPDATA%\com.bragi.desktop\` so **Resume Last Session** restores cleanly on relaunch.
+
 ---
 
 ## 4. Curated Plugins (7 Built-In)
@@ -59,7 +61,7 @@ flowchart LR
 | **Precise Volume** | `plugins/precise_volume.rs` | Configurable step %, mouse-wheel & Arrow keys, Windows global hotkeys, perceptual exponential curve, floating Volume HUD, persisted level. |
 | **Quality Changer** | `ytm/mod.rs`, `commands.rs` | Live `Auto / Best / High / Medium / Low` and `Auto / Opus / AAC` switching preserving live playback position. |
 | **SponsorBlock** | `plugins/sponsorblock.rs` | SHA-256 4-char hash-prefix privacy API, interval merging, seekbar markers, frame-accurate skip, Undo Skip toast. |
-| **Synced Lyrics** | `plugins/lyrics/{mod,lrc,lrclib,ytmusic}.rs` | Strictly **LRClib** (default) + **YouTube Music** fallback; Apple Music-inspired split karaoke stage with progressive word/line fill, depth-of-field blur, auto-scroll + manual override, and `• • •` interlude dots. |
+| **Synced Lyrics** | `plugins/lyrics/{mod,lrc,lrclib,romanize,ytmusic}.rs` | Strictly **LRClib** (default) + **YouTube Music** fallback; Apple Music-inspired split karaoke stage with progressive word/line fill, offline CJK romanization (`plugins/lyrics/romanize.rs` — Lindera IPADIC + Pinyin), optional muted ambient MV backdrop (`bragi-media://`), depth-of-field blur, auto-scroll + manual override, and `• • •` interlude dots. |
 | **Discord Rich Presence** | `plugins/discord.rs` | Dedicated OS thread IPC (`ActivityType::Listening`), locked Bragi Application ID, 5s reconnect backoff, status display mode, timestamps, Listen button, pause inactivity auto-clear. |
 | **Do Not Track** | `plugins/do_not_track.rs` | Zero YouTube web telemetry pings, recursive ad-field pruning, URL tracking param stripping, `DNT`/`Sec-GPC` headers, SponsorBlock hash-prefix mode. |
 
@@ -71,6 +73,7 @@ flowchart LR
 - **System Tray**: Left-click toggle, Play/Pause, Next, Previous, Quit; configurable `close_to_tray` and `minimize_to_tray`.
 - **Start at Windows Login**: Native `tauri-plugin-autostart`.
 - **Single-Instance Lock**: Focuses existing window on duplicate launch (`tauri-plugin-single-instance`).
+- **Session Recovery (`last-session.json`)**: Atomically persists and restores the last playing track, timestamp, and windowed queue when `resume_last_session` is enabled.
 
 ---
 
