@@ -273,7 +273,7 @@ function TrackTableCard({
   const remaining = tracks.length - visible.length;
 
   return (
-    <Card padding="sm" className="space-y-0.5">
+    <Card padding="sm" className="@container space-y-0.5">
       <TrackListHeader />
       {visible.map((t, idx) => {
         const isCurrent = currentVideoId === t.video_id;

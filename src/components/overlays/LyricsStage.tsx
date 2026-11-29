@@ -8,6 +8,7 @@ import {
   MicVocal,
   Music,
   Heart,
+  Share2,
 } from 'lucide-react';
 import {
   Badge,
@@ -22,6 +23,7 @@ import {
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
+import { buildCleanTrackShareUrl } from '@/lib/share';
 import { cleanArtistName, formatTime, upgradeArtworkUrl } from '@/lib/tauri';
 import { useSeekScrubber } from '@/lib/useSeekScrubber';
 import { useAppStore, type StageMode } from '@/stores/appStore';
@@ -71,6 +73,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   const lyrics = useAppStore((s) => s.lyrics);
   const lyricsLoading = useAppStore((s) => s.lyricsLoading);
   const loadLyrics = useAppStore((s) => s.loadLyrics);
+  const copyShareLink = useAppStore((s) => s.copyShareLink);
   const updateConfig = useAppStore((s) => s.updateConfig);
   const seekTo = useAppStore((s) => s.seekTo);
   const seekPreviewSecs = useAppStore((s) => s.seekPreviewSecs);
@@ -543,17 +546,28 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
                 )}
               </div>
             </div>
-            <IconButton
-              label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
-              pressed={isLiked}
-              onClick={() => void toggleLikeTrack(track)}
-            >
-              <Heart
-                size={18}
-                fill={isLiked ? 'currentColor' : 'none'}
-                strokeWidth={isLiked ? 0 : 1.75}
-              />
-            </IconButton>
+            <div className="flex items-center gap-1 shrink-0">
+              <IconButton
+                label={isLiked ? 'Remove from liked songs' : 'Add to liked songs'}
+                pressed={isLiked}
+                onClick={() => void toggleLikeTrack(track)}
+              >
+                <Heart
+                  size={18}
+                  fill={isLiked ? 'currentColor' : 'none'}
+                  strokeWidth={isLiked ? 0 : 1.75}
+                />
+              </IconButton>
+              <IconButton
+                label="Copy clean YouTube Music link"
+                onClick={() => {
+                  const url = buildCleanTrackShareUrl(track.video_id);
+                  if (url) void copyShareLink(url);
+                }}
+              >
+                <Share2 size={17} strokeWidth={1.75} />
+              </IconButton>
+            </div>
           </div>
 
           {/* Seek slider */}

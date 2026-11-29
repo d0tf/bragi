@@ -263,6 +263,19 @@ fn select_discord_large_image(thumbnail_url: &str) -> &str {
     }
 }
 
+/// Resolve the 3rd-line album tooltip text (`assets.large_text`) for Discord Listening presence.
+/// Omits `large_text` when playing a track without album metadata so Discord does not display a
+/// duplicate `"Bragi"` line beneath `"Listening to Bragi"`.
+fn resolve_discord_large_text(album: Option<&str>, is_playing: bool) -> Option<String> {
+    if !is_playing {
+        return Some("Paused".to_string());
+    }
+    album
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(pad_discord_text)
+}
+
 fn send_presence(
     client: &mut Option<DiscordIpcClient>,
     cfg: &DiscordConfig,
@@ -278,21 +291,13 @@ fn send_presence(
     let details = pad_discord_text(&track.title);
     let state = pad_discord_text(&track.artist);
     let watch_url = build_discord_watch_url(&track.video_id);
-    let large_text = if !is_playing {
-        "Paused".to_string()
-    } else {
-        track
-            .album
-            .as_deref()
-            .filter(|a| !a.is_empty())
-            .map(pad_discord_text)
-            .unwrap_or_else(|| "Bragi".to_string())
-    };
+    let large_text = resolve_discord_large_text(track.album.as_deref(), is_playing);
 
     let large_image = select_discord_large_image(&track.thumbnail_url);
-    let assets = activity::Assets::new()
-        .large_text(&large_text)
-        .large_image(large_image);
+    let mut assets = activity::Assets::new().large_image(large_image);
+    if let Some(ref text) = large_text {
+        assets = assets.large_text(text);
+    }
 
     let status_type = match cfg.status_display_type {
         DiscordStatusDisplay::App => activity::StatusDisplayType::Name,
@@ -401,5 +406,24 @@ mod tests {
             "bragi_logo"
         );
         assert_eq!(select_discord_large_image(""), "bragi_logo");
+    }
+
+    #[test]
+    fn discord_large_text_omits_duplicate_app_name_when_album_missing() {
+        assert_eq!(resolve_discord_large_text(None, true), None);
+        assert_eq!(resolve_discord_large_text(Some(""), true), None);
+        assert_eq!(resolve_discord_large_text(Some("   "), true), None);
+        assert_eq!(
+            resolve_discord_large_text(Some("Life of a DON"), true).as_deref(),
+            Some("Life of a DON")
+        );
+        assert_eq!(
+            resolve_discord_large_text(Some("Life of a DON"), false).as_deref(),
+            Some("Paused")
+        );
+        assert_eq!(
+            resolve_discord_large_text(None, false).as_deref(),
+            Some("Paused")
+        );
     }
 }

@@ -1,21 +1,22 @@
 export type QueueDropEdge = 'before' | 'after';
 
 /**
- * Compute the target insertion index for dragging an upcoming queue item (`fromIdx > queueIndex`)
+ * Compute the target insertion index for dragging any queue item (`0 <= fromIdx < queueLength`)
  * onto `targetIdx` at `edge` ('before' | 'after'). Returns `null` when the move is invalid or a no-op.
  */
 export function computeQueueDropIndex(params: {
   fromIdx: number;
   targetIdx: number;
   edge: QueueDropEdge;
-  queueIndex: number;
   queueLength: number;
 }): number | null {
-  const { fromIdx, targetIdx, edge, queueIndex, queueLength } = params;
+  const { fromIdx, targetIdx, edge, queueLength } = params;
   if (
     !Number.isInteger(fromIdx) ||
     !Number.isInteger(targetIdx) ||
-    fromIdx <= queueIndex ||
+    !Number.isInteger(queueLength) ||
+    queueLength < 2 ||
+    fromIdx < 0 ||
     fromIdx >= queueLength ||
     targetIdx < 0 ||
     targetIdx >= queueLength
@@ -25,9 +26,7 @@ export function computeQueueDropIndex(params: {
 
   const rawTarget = edge === 'after' ? targetIdx + 1 : targetIdx;
   const adjusted = fromIdx < rawTarget ? rawTarget - 1 : rawTarget;
-  const minUpcoming = queueIndex + 1;
-  const maxUpcoming = queueLength - 1;
-  const toIdx = Math.max(minUpcoming, Math.min(maxUpcoming, adjusted));
+  const toIdx = Math.max(0, Math.min(queueLength - 1, adjusted));
 
   return toIdx === fromIdx ? null : toIdx;
 }

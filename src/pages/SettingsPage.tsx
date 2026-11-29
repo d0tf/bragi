@@ -1046,7 +1046,7 @@ export function SettingsPage() {
 
               <SettingRow
                 title="Show listen button"
-                description="Include a YouTube Music link button on your activity."
+                description="Include a YouTube Music link button on your activity (visible to others viewing your profile)."
                 control={
                   <Toggle
                     label="Show listen button"

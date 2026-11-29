@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Play, Shuffle } from 'lucide-react';
+import { ArrowLeft, Play, Share2, Shuffle } from 'lucide-react';
 import {
   Button,
   Card,
@@ -14,6 +14,7 @@ import {
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
+import { buildCleanCollectionShareUrl, type ShareCollectionKind } from '@/lib/share';
 import { cleanArtistName, formatCompactCount, upgradeArtworkUrl } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { ShelfItem, TrackItem } from '@/types/bragi';
@@ -30,6 +31,7 @@ export function CollectionPage() {
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
   const playTrack = useAppStore((s) => s.playTrack);
+  const copyShareLink = useAppStore((s) => s.copyShareLink);
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const [showAllSongs, setShowAllSongs] = useState(false);
@@ -195,24 +197,48 @@ export function CollectionPage() {
                 ))}
               </div>
             )}
-            {activeCollection.tracks.length > 0 && (
-              <div className="flex items-center gap-2 pt-1">
-                <Button
-                  variant="primary"
-                  onClick={() =>
-                    void playTrack(activeCollection.tracks[0], activeCollection.tracks, 0)
-                  }
-                >
-                  <Play size={14} fill="currentColor" strokeWidth={0} />
-                  {isArtist ? 'Play top songs' : 'Play all'}
-                </Button>
-                <Button
-                  variant="secondary"
-                  onClick={() => playShuffled(activeCollection.tracks)}
-                >
-                  <Shuffle size={14} strokeWidth={1.75} />
-                  Shuffle
-                </Button>
+            {(activeCollection.tracks.length > 0 ||
+              buildCleanCollectionShareUrl(
+                activeCollection.id,
+                activeCollection.kind as ShareCollectionKind,
+              )) && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {activeCollection.tracks.length > 0 && (
+                  <>
+                    <Button
+                      variant="primary"
+                      onClick={() =>
+                        void playTrack(activeCollection.tracks[0], activeCollection.tracks, 0)
+                      }
+                    >
+                      <Play size={14} fill="currentColor" strokeWidth={0} />
+                      {isArtist ? 'Play top songs' : 'Play all'}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => playShuffled(activeCollection.tracks)}
+                    >
+                      <Shuffle size={14} strokeWidth={1.75} />
+                      Shuffle
+                    </Button>
+                  </>
+                )}
+                {(() => {
+                  const shareUrl = buildCleanCollectionShareUrl(
+                    activeCollection.id,
+                    activeCollection.kind as ShareCollectionKind,
+                  );
+                  return shareUrl ? (
+                    <Button
+                      variant="secondary"
+                      title="Copy clean YouTube Music link"
+                      onClick={() => void copyShareLink(shareUrl)}
+                    >
+                      <Share2 size={14} strokeWidth={1.75} />
+                      Share
+                    </Button>
+                  ) : null;
+                })()}
               </div>
             )}
           </div>
@@ -239,7 +265,7 @@ export function CollectionPage() {
             </div>
           )}
 
-          <Card padding="sm" className="space-y-0.5">
+          <Card padding="sm" className="@container space-y-0.5">
             <TrackListHeader showAlbum={hasAlbumsColumn} showDuration={hasDurations} />
             {visibleTracks.map((track, idx) => {
               const isCurrent = currentVideoId === track.video_id;

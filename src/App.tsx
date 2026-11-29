@@ -1,13 +1,12 @@
 import { useEffect, useRef } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { Search } from 'lucide-react';
+import { Check, Search } from 'lucide-react';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { isShortcutCaptureActive, shouldSuppressBrowserShortcut } from '@/lib/shortcuts';
 import { TitleBar } from '@/components/layout/TitleBar';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { PlayerBar } from '@/components/player/PlayerBar';
 import { QueueDrawer } from '@/components/player/QueueDrawer';
-import { VolumeHud } from '@/components/player/VolumeHud';
 import { SponsorBlockToast } from '@/components/player/SponsorBlockToast';
 import { LyricsStage } from '@/components/overlays/LyricsStage';
 import { AuthModal } from '@/components/overlays/AuthModal';
@@ -29,6 +28,7 @@ export default function App() {
   const errorMessage = useAppStore((s) => s.player.error_message);
   const homeSyncError = useAppStore((s) => s.homeSyncError);
   const dismissHomeSyncError = useAppStore((s) => s.dismissHomeSyncError);
+  const shareToast = useAppStore((s) => s.shareToast);
   const uiZoom = useAppStore((s) => s.uiZoom);
   const zoomHudValue = useAppStore((s) => s.zoomHudValue);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
@@ -219,7 +219,7 @@ export default function App() {
         <Sidebar />
 
         {/* Framed page canvas with radius-lg top-left corner inside bg-deep chrome (DESIGN.md §3) */}
-        <main className="flex-1 min-w-0 overflow-y-auto bg-bg-canvas rounded-tl-lg bragi-surface">
+        <main className="@container/main flex-1 min-w-0 overflow-y-auto bg-bg-canvas rounded-tl-lg bragi-surface">
           {errorMessage && (
             <div className="mx-8 mt-5 rounded-md bg-ember-soft px-4 py-2.5">
               <Text size="sm" tone="ember">
@@ -250,7 +250,18 @@ export default function App() {
 
       {/* Overlays */}
       <LyricsStage />
-      <VolumeHud />
+      {shareToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bragi-toast-enter bragi-floating fixed bottom-24 left-1/2 -translate-x-1/2 z-50 rounded-lg bg-bg-card px-4 py-2.5 flex items-center gap-2 pointer-events-none"
+        >
+          <Check size={14} strokeWidth={2} className="text-accent shrink-0" />
+          <Text as="span" size="sm" tone="primary">
+            {shareToast}
+          </Text>
+        </div>
+      )}
       {zoomHudValue !== null && (
         <div
           role="status"

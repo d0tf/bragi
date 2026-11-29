@@ -61,7 +61,7 @@ interface AppStore {
   lyrics: LyricsResult | null;
   lyricsLoading: boolean;
 
-  volumeHudValue: number | null;
+  shareToast: string | null;
   sponsorToast: SponsorSkipEvent | null;
   seekPreviewSecs: number | null;
   contextMenuTarget: { track: TrackItem; queueIndex?: number } | null;
@@ -69,6 +69,7 @@ interface AppStore {
   init: () => Promise<void>;
   setSeekPreviewSecs: (secs: number | null) => void;
   setContextMenuTarget: (target: { track: TrackItem; queueIndex?: number } | null) => void;
+  copyShareLink: (url: string, label?: string) => Promise<void>;
   setActiveTab: (tab: NavTab) => void;
   navigateBack: () => void;
   navigateForward: () => void;
@@ -195,7 +196,7 @@ function writeStoredRecentSearches(items: string[]) {
   }
 }
 
-let hudTimer: ReturnType<typeof setTimeout> | null = null;
+let shareToastTimer: ReturnType<typeof setTimeout> | null = null;
 let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
 let collectionRequestSeq = 0;
@@ -266,13 +267,23 @@ export const useAppStore = create<AppStore>((set, get) => ({
   lyrics: null,
   lyricsLoading: false,
 
-  volumeHudValue: null,
+  shareToast: null,
   sponsorToast: null,
   seekPreviewSecs: null,
   contextMenuTarget: null,
 
   setSeekPreviewSecs: (secs) => set({ seekPreviewSecs: secs }),
   setContextMenuTarget: (target) => set({ contextMenuTarget: target }),
+  copyShareLink: async (url, label = 'Clean link copied') => {
+    try {
+      await navigator.clipboard?.writeText(url);
+      set({ shareToast: label });
+      if (shareToastTimer) clearTimeout(shareToastTimer);
+      shareToastTimer = setTimeout(() => set({ shareToast: null }), 2200);
+    } catch {
+      // Clipboard API unavailable or denied
+    }
+  },
 
   init: async () => {
     if (get().initialized) return;
@@ -351,12 +362,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ auth: ev.payload });
       void get().loadHome(true);
       void get().loadLibrary(true);
-    });
-
-    await listen<number>('volume:hud', (ev) => {
-      set({ volumeHudValue: ev.payload });
-      if (hudTimer) clearTimeout(hudTimer);
-      hudTimer = setTimeout(() => set({ volumeHudValue: null }), 1400);
     });
 
     await listen<SponsorSkipEvent>('sponsorblock:skipped', (ev) => {
@@ -863,9 +868,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   stepVolume: async (increase) => {
     const next = await bragiApi.stepPreciseVolume(increase);
-    set({ volumeHudValue: next });
-    if (hudTimer) clearTimeout(hudTimer);
-    hudTimer = setTimeout(() => set({ volumeHudValue: null }), 1400);
+    set((s) => ({
+      player: { ...s.player, volume_percent: next, is_muted: false },
+      ...(s.config && s.config.precise_volume.saved_volume !== next
+        ? {
+            config: {
+              ...s.config,
+              precise_volume: {
+                ...s.config.precise_volume,
+                saved_volume: next,
+              },
+            },
+          }
+        : {}),
+    }));
   },
 
   switchQuality: async (pref) => {
