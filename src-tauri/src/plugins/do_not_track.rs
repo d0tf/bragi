@@ -23,7 +23,12 @@ const TRACKING_PARAMS: &[&str] = &[
     "mc_eid",
 ];
 
-const AD_JSON_KEYS: &[&str] = &["playerAds", "adPlacements", "adSlots", "adBreakHeartbeatParams"];
+const AD_JSON_KEYS: &[&str] = &[
+    "playerAds",
+    "adPlacements",
+    "adSlots",
+    "adBreakHeartbeatParams",
+];
 
 /// Privacy & Do-Not-Track guard built into Bragi's Rust HTTP/InnerTube pipeline.
 pub struct DoNotTrackGuard {
@@ -63,7 +68,10 @@ impl DoNotTrackGuard {
     pub fn privacy_headers(&self, cfg: &DoNotTrackConfig) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if cfg.enabled && cfg.send_dnt_headers {
-            headers.insert(HeaderName::from_static("dnt"), HeaderValue::from_static("1"));
+            headers.insert(
+                HeaderName::from_static("dnt"),
+                HeaderValue::from_static("1"),
+            );
             headers.insert(
                 HeaderName::from_static("sec-gpc"),
                 HeaderValue::from_static("1"),
@@ -86,8 +94,8 @@ impl DoNotTrackGuard {
             .query_pairs()
             .filter(|(k, _)| {
                 let lower = k.to_ascii_lowercase();
-                let is_tracker = TRACKING_PARAMS.contains(&lower.as_str())
-                    || lower.starts_with("utm_");
+                let is_tracker =
+                    TRACKING_PARAMS.contains(&lower.as_str()) || lower.starts_with("utm_");
                 if is_tracker {
                     stripped_count += 1;
                     false

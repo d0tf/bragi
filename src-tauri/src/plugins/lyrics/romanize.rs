@@ -72,10 +72,7 @@ pub fn romanize_lyrics_result(result: &mut LyricsResult) {
     }
 
     if !result.lines.is_empty() {
-        let song_is_japanese = result
-            .lines
-            .iter()
-            .any(|l| l.text.chars().any(is_kana));
+        let song_is_japanese = result.lines.iter().any(|l| l.text.chars().any(is_kana));
 
         for line in &mut result.lines {
             if !needs_romanization(&line.text) {
@@ -202,7 +199,10 @@ fn romanize_japanese(text: &str) -> String {
                 || (pos == "助詞" && sub_pos == "接続助詞"));
 
         let piece = if !is_jp_token {
-            if surface.chars().any(|c| is_hangul(c) || cyrillic_romaji(c).is_some()) {
+            if surface
+                .chars()
+                .any(|c| is_hangul(c) || cyrillic_romaji(c).is_some())
+            {
                 romanize_non_cjk(&surface)
             } else {
                 surface.clone()
@@ -349,10 +349,9 @@ fn polish_romanized_line(raw: &str) -> String {
         .replace(" )", ")");
 
     // Capitalize the first ASCII letter of the line for clean readability
-    let mut chars = cleaned.chars();
     let mut out = String::with_capacity(cleaned.len());
     let mut capitalized = false;
-    while let Some(ch) = chars.next() {
+    for ch in cleaned.chars() {
         if !capitalized && ch.is_ascii_alphabetic() {
             out.push(ch.to_ascii_uppercase());
             capitalized = true;
@@ -439,7 +438,10 @@ fn romanize_hangul_syllable(ch: char) -> String {
     let medial = ((idx % 588) / 28) as usize;
     let final_c = (idx % 28) as usize;
 
-    format!("{}{}{}", INITIALS[initial], MEDIALS[medial], FINALS[final_c])
+    format!(
+        "{}{}{}",
+        INITIALS[initial], MEDIALS[medial], FINALS[final_c]
+    )
 }
 
 fn to_hiragana(ch: char) -> char {
@@ -747,7 +749,10 @@ mod tests {
         );
 
         // Mixed English + Katakana line preserves English cleanly
-        let l5 = romanize_line("back to the history and remember when i was born... （イェイ）", true);
+        let l5 = romanize_line(
+            "back to the history and remember when i was born... （イェイ）",
+            true,
+        );
         assert!(!needs_romanization(&l5), "leftover non-latin in: {l5}");
         assert!(l5.contains("(yei)") || l5.contains("(iei)"), "got: {l5}");
     }

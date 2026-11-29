@@ -7,12 +7,12 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
+use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::registry::CodecRegistry;
-use symphonia::core::codecs::CodecParameters;
 use symphonia::core::common::Tier;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
@@ -28,11 +28,7 @@ fn secs_to_time(secs: f64) -> Time {
     Time::try_new(whole, nanos).unwrap_or_else(|| Time::from(whole.max(0) as u32))
 }
 
-fn should_emit_track_ended(
-    eof_reached: bool,
-    ended_emitted: bool,
-    queued_samples: usize,
-) -> bool {
+fn should_emit_track_ended(eof_reached: bool, ended_emitted: bool, queued_samples: usize) -> bool {
     eof_reached && !ended_emitted && queued_samples < 64
 }
 
@@ -333,22 +329,25 @@ fn run_audio_thread(
                                 MetadataOptions::default(),
                             ) {
                                 Ok(mut format) => {
-                                    let track_info = format.first_track(TrackType::Audio).and_then(|t| {
-                                        if let Some(CodecParameters::Audio(ap)) = &t.codec_params {
-                                            let dur = t
-                                                .num_frames
-                                                .zip(t.time_base)
-                                                .map(|(f, tb)| {
-                                                    f as f64
-                                                        * (tb.numer.get() as f64
-                                                            / tb.denom.get() as f64)
-                                                })
-                                                .unwrap_or(0.0);
-                                            Some((t.id, ap.clone(), dur))
-                                        } else {
-                                            None
-                                        }
-                                    });
+                                    let track_info =
+                                        format.first_track(TrackType::Audio).and_then(|t| {
+                                            if let Some(CodecParameters::Audio(ap)) =
+                                                &t.codec_params
+                                            {
+                                                let dur = t
+                                                    .num_frames
+                                                    .zip(t.time_base)
+                                                    .map(|(f, tb)| {
+                                                        f as f64
+                                                            * (tb.numer.get() as f64
+                                                                / tb.denom.get() as f64)
+                                                    })
+                                                    .unwrap_or(0.0);
+                                                Some((t.id, ap.clone(), dur))
+                                            } else {
+                                                None
+                                            }
+                                        });
 
                                     match track_info {
                                         Some((track_id, audio_params, probed_dur)) => {

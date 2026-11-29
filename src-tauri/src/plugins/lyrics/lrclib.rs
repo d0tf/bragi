@@ -104,6 +104,7 @@ pub fn clean_lyrics_title(raw: &str) -> String {
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_lrclib_lyrics(
     http: &Client,
     title: &str,
@@ -208,7 +209,7 @@ fn split_artists(s: &str) -> Vec<String> {
         .replace(" ft. ", ",")
         .replace(" x ", ",")
         .replace(" X ", ",")
-        .split(|c| c == '&' || c == ',' || c == ';' || c == '/')
+        .split(['&', ',', ';', '/'])
         .map(|part| part.trim().to_lowercase())
         .filter(|part| !part.is_empty())
         .collect()
@@ -245,7 +246,8 @@ fn select_best_match(
             let mut best_ratio = 0.0_f64;
             for a in &target_artists {
                 for b in &item_artists {
-                    if a == b || (a.len() >= 3 && (b.contains(a.as_str()) || a.contains(b.as_str())))
+                    if a == b
+                        || (a.len() >= 3 && (b.contains(a.as_str()) || a.contains(b.as_str())))
                     {
                         return true;
                     }

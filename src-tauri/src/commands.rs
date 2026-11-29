@@ -1,6 +1,6 @@
 use crate::audio::engine::AudioCommand;
 use crate::config::{
-    builtin_eq_presets, AppConfig, EqualizerConfig, EqPreset, LyricsProviderId, QualityPreference,
+    AppConfig, EqPreset, EqualizerConfig, LyricsProviderId, QualityPreference, builtin_eq_presets,
 };
 use crate::models::{
     AmbientVideoInfo, AuthState, CollectionDetail, DeviceLoginPrompt, HomeShelf, LibraryData,
@@ -16,8 +16,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
 const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
-const YTM_SIGNIN_URL: &str =
-    "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
+const YTM_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
 // --- Config & Settings ---
 
@@ -110,7 +109,11 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
                 let (cur, step, muted) = {
                     let ps = st.player_state.lock();
                     let cfg = st.config.lock();
-                    (ps.volume_percent, cfg.precise_volume.step_percent, ps.is_muted)
+                    (
+                        ps.volume_percent,
+                        cfg.precise_volume.step_percent,
+                        ps.is_muted,
+                    )
                 };
                 let next = step_volume(cur, step, true);
                 st.apply_volume(next, muted && next <= 0.0);
@@ -130,7 +133,11 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
                 let (cur, step, muted) = {
                     let ps = st.player_state.lock();
                     let cfg = st.config.lock();
-                    (ps.volume_percent, cfg.precise_volume.step_percent, ps.is_muted)
+                    (
+                        ps.volume_percent,
+                        cfg.precise_volume.step_percent,
+                        ps.is_muted,
+                    )
                 };
                 let next = step_volume(cur, step, false);
                 st.apply_volume(next, muted && next <= 0.0);
@@ -168,14 +175,18 @@ pub async fn start_ytm_webview_login(
         .map_err(|e| format!("Invalid YouTube Music login URL: {e}"))?;
     let profile_dir = state.app_data_dir.join("ytm-auth-webview");
 
-    WebviewWindowBuilder::new(&app, YTM_LOGIN_WINDOW_LABEL, WebviewUrl::External(login_url))
-        .title("Sign in to YouTube Music — Bragi")
-        .inner_size(520.0, 700.0)
-        .center()
-        .data_directory(profile_dir)
-        .on_navigation(|url| crate::auth::is_allowed_login_navigation_url(url))
-        .build()
-        .map_err(|e| format!("Failed to open YouTube Music sign-in window: {e}"))?;
+    WebviewWindowBuilder::new(
+        &app,
+        YTM_LOGIN_WINDOW_LABEL,
+        WebviewUrl::External(login_url),
+    )
+    .title("Sign in to YouTube Music — Bragi")
+    .inner_size(520.0, 700.0)
+    .center()
+    .data_directory(profile_dir)
+    .on_navigation(crate::auth::is_allowed_login_navigation_url)
+    .build()
+    .map_err(|e| format!("Failed to open YouTube Music sign-in window: {e}"))?;
 
     let app_h = app.clone();
     let st = state.inner().clone();
@@ -199,7 +210,10 @@ pub async fn start_ytm_webview_login(
             let on_ytm = win
                 .url()
                 .ok()
-                .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("music.youtube.com")))
+                .and_then(|u| {
+                    u.host_str()
+                        .map(|h| h.eq_ignore_ascii_case("music.youtube.com"))
+                })
                 .unwrap_or(false);
             if !on_ytm {
                 continue;
@@ -285,7 +299,12 @@ pub async fn login_with_cookie(
     }
     let auth_state = state
         .auth
-        .complete_cookie_login(&state.http, &state.rustypipe, &cookie_input, Some(generation))
+        .complete_cookie_login(
+            &state.http,
+            &state.rustypipe,
+            &cookie_input,
+            Some(generation),
+        )
         .await?;
     let _ = app.emit("auth:state-changed", auth_state.clone());
     Ok(auth_state)
@@ -302,7 +321,9 @@ pub async fn start_browser_login(
         .await?;
 
     // Open Google's official account picker / device authorization in Windows Default Browser
-    let _ = app.opener().open_url(&prompt.verification_url, None::<&str>);
+    let _ = app
+        .opener()
+        .open_url(&prompt.verification_url, None::<&str>);
     Ok(prompt)
 }
 
@@ -374,7 +395,10 @@ pub async fn search_music(
         ytm::search_tracks(&state.rustypipe, q),
         ytm::search_collections(&state.rustypipe, q)
     );
-    let result = (tracks_res.unwrap_or_default(), colls_res.unwrap_or_default());
+    let result = (
+        tracks_res.unwrap_or_default(),
+        colls_res.unwrap_or_default(),
+    );
     if !result.0.is_empty() || !result.1.is_empty() {
         state.fetch_cache.lock().put_search(q, result.clone());
     }
@@ -404,7 +428,10 @@ pub async fn get_collection_detail(
         &kind,
     )
     .await?;
-    state.fetch_cache.lock().put_collection(&kind, &id, detail.clone());
+    state
+        .fetch_cache
+        .lock()
+        .put_collection(&kind, &id, detail.clone());
     Ok(detail)
 }
 
@@ -428,9 +455,14 @@ pub async fn resolve_ambient_video(
         }));
     }
 
-    let Some(resolved) =
-        ytm::resolve_ambient_video_stream(&state.http, &state.rustypipe, &video_id, &title, &artist)
-            .await
+    let Some(resolved) = ytm::resolve_ambient_video_stream(
+        &state.http,
+        &state.rustypipe,
+        &video_id,
+        &title,
+        &artist,
+    )
+    .await
     else {
         return Ok(None);
     };
@@ -581,13 +613,10 @@ pub async fn play_track(
             }
 
             // Cache resolved streams for seamless mid-track quality switching
-            let mut full_list = Vec::new();
-            full_list.push(chosen.clone());
+            let full_list = vec![chosen.clone()];
             *state.current_streams.lock() = full_list;
 
-            state
-                .audio
-                .send(AudioCommand::SetSponsorSegments(segments));
+            state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
                 stream: chosen,
                 start_secs: 0.0,
@@ -751,7 +780,13 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
     let is_logged_in = state.auth.get_state().await.is_logged_in;
 
     let (stream_res, segments) = tokio::join!(
-        ytm::resolve_audio_streams(&state.http, &state.rustypipe, &track.video_id, &q_cfg, is_logged_in),
+        ytm::resolve_audio_streams(
+            &state.http,
+            &state.rustypipe,
+            &track.video_id,
+            &q_cfg,
+            is_logged_in
+        ),
         sponsorblock::fetch_segments(&state.http, &track.video_id, &sb_cfg, &dnt_cfg, &state.dnt)
     );
 
@@ -823,10 +858,7 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
 }
 
 #[tauri::command]
-pub fn toggle_play_pause(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-) -> PlayerStateSnapshot {
+pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
     let needs_cold_load = state.current_streams.lock().is_empty();
     let (next_playing, track_opt, pos, dur) = {
         let mut ps = state.player_state.lock();
@@ -933,11 +965,7 @@ pub fn step_precise_volume(
 }
 
 #[tauri::command]
-pub fn undo_sponsor_skip(
-    state: State<'_, SharedAppState>,
-    uuid: String,
-    from_secs: f64,
-) {
+pub fn undo_sponsor_skip(state: State<'_, SharedAppState>, uuid: String, from_secs: f64) {
     state.audio.send(AudioCommand::UndoSponsorSkip {
         uuid,
         seek_to_secs: from_secs,

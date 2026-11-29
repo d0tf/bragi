@@ -16,13 +16,13 @@ use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::LyricsService;
 use crate::state::{
-    apply_last_session, load_last_session, AppState, FetchCache, PlaybackGeneration, SharedAppState,
+    AppState, FetchCache, PlaybackGeneration, SharedAppState, apply_last_session, load_last_session,
 };
 use parking_lot::Mutex;
 use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
@@ -335,8 +335,10 @@ pub fn run() {
                 },
             );
 
-            let mut initial_player = PlayerStateSnapshot::default();
-            initial_player.volume_percent = initial_config.precise_volume.saved_volume;
+            let mut initial_player = PlayerStateSnapshot {
+                volume_percent: initial_config.precise_volume.saved_volume,
+                ..Default::default()
+            };
             if initial_config.general.resume_last_session {
                 if let Some(last_session) = load_last_session(&session_path) {
                     apply_last_session(&mut initial_player, last_session);
@@ -474,15 +476,27 @@ mod tests {
 
     #[test]
     fn parse_byte_range_respects_open_ranges_and_unknown_total_length() {
-        assert_eq!(parse_byte_range(Some("bytes=0-"), 10_000_000), (0, 2_097_151));
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-"), 10_000_000),
+            (0, 2_097_151)
+        );
         assert_eq!(
             parse_byte_range(Some("bytes=1048576-2097151"), 10_000_000),
             (1_048_576, 2_097_151)
         );
-        assert_eq!(parse_byte_range(Some("bytes=3000000-3004095"), 10_000_000), (3_000_000, 3_004_095));
-        assert_eq!(parse_byte_range(Some("bytes=9500000-"), 10_000_000), (9_500_000, 9_999_999));
+        assert_eq!(
+            parse_byte_range(Some("bytes=3000000-3004095"), 10_000_000),
+            (3_000_000, 3_004_095)
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=9500000-"), 10_000_000),
+            (9_500_000, 9_999_999)
+        );
         // When content_length is 0 (unknown), seeking to an arbitrary start offset must still be preserved
-        assert_eq!(parse_byte_range(Some("bytes=4500000-"), 0), (4_500_000, 6_597_151));
+        assert_eq!(
+            parse_byte_range(Some("bytes=4500000-"), 0),
+            (4_500_000, 6_597_151)
+        );
         assert_eq!(parse_byte_range(None, 10_000_000), (0, 2_097_151));
         assert_eq!(parse_byte_range(None, 0), (0, 2_097_151));
     }

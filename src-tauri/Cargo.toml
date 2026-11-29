@@ -55,3 +55,6 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[lints.clippy]
+collapsible_if = "allow"
