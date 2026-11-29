@@ -1,1 +1,93 @@
 pub mod windows;
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    const FORBIDDEN_PERMISSIONS: &[&str] = &[
+        "opener:default",
+        "opener:allow-reveal-item-in-dir",
+        "opener:allow-open-path",
+        "opener:allow-default-urls",
+        "autostart:default",
+        "global-shortcut:default",
+    ];
+
+    #[test]
+    fn main_window_capabilities_enforce_least_privilege_opener_scope() {
+        let capability: Value =
+            serde_json::from_str(include_str!("../../capabilities/default.json"))
+                .expect("capabilities/default.json must be valid JSON");
+
+        let windows = capability["windows"]
+            .as_array()
+            .expect("capabilities/default.json must define a windows array");
+        assert_eq!(
+            windows,
+            &[Value::String("main".to_string())],
+            "capabilities/default.json must only target the main window"
+        );
+
+        let permissions = capability["permissions"]
+            .as_array()
+            .expect("capabilities/default.json must define a permissions array");
+
+        let mut scoped_open_url_entries: Option<&Vec<Value>> = None;
+
+        for perm in permissions {
+            let identifier = match perm {
+                Value::String(id) => id.as_str(),
+                Value::Object(map) => map
+                    .get("identifier")
+                    .and_then(Value::as_str)
+                    .expect("object permission must have a string identifier"),
+                other => panic!("unexpected permission entry: {other}"),
+            };
+
+            assert!(
+                !FORBIDDEN_PERMISSIONS.contains(&identifier),
+                "forbidden over-broad permission found in capabilities/default.json: {identifier}"
+            );
+
+            if identifier == "opener:allow-open-url" {
+                let map = perm
+                    .as_object()
+                    .expect("opener:allow-open-url must be a scoped permission object");
+                let allow = map
+                    .get("allow")
+                    .and_then(Value::as_array)
+                    .expect("opener:allow-open-url must define an allow array");
+                scoped_open_url_entries = Some(allow);
+            }
+        }
+
+        let allow = scoped_open_url_entries
+            .expect("capabilities/default.json must include a scoped opener:allow-open-url entry");
+        assert!(
+            !allow.is_empty(),
+            "opener:allow-open-url allow list must not be empty"
+        );
+
+        for entry in allow {
+            let map = entry
+                .as_object()
+                .expect("each opener:allow-open-url allow entry must be an object");
+            let url = map
+                .get("url")
+                .and_then(Value::as_str)
+                .expect("each opener:allow-open-url allow entry must have a string url");
+            assert!(
+                url.starts_with("https://"),
+                "opener:allow-open-url entry must use https://, got: {url}"
+            );
+            assert!(
+                !url.contains('*'),
+                "opener:allow-open-url entry must not contain '*' wildcard, got: {url}"
+            );
+            assert!(
+                !map.contains_key("app"),
+                "opener:allow-open-url entry must not set 'app' (OS default browser only), got: {entry}"
+            );
+        }
+    }
+}

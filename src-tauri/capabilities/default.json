@@ -16,8 +16,17 @@
     "core:window:allow-start-dragging",
     "core:window:allow-is-maximized",
     "core:webview:allow-set-webview-zoom",
-    "opener:default",
-    "autostart:default",
-    "global-shortcut:default"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://music.youtube.com" },
+        {
+          "url": "https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc"
+        },
+        {
+          "url": "https://addons.mozilla.org/firefox/addon/get-cookies-txt-locally/"
+        }
+      ]
+    }
   ]
 }

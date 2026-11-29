@@ -11,13 +11,14 @@ on:
         required: true
         default: 'v0.1.0'
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release-windows:
     name: Build & Publish Windows Installers
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,8 +46,14 @@ jobs:
 
       - name: Verify release tag matches manifest versions
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
+            Write-Error "Release tag '$tag' is not a valid SemVer tag (expected vX.Y.Z)."
+            exit 1
+          }
           $expected = $tag -replace '^v', ''
           $pkgVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $tauriVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
