@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { gsap, prefersReducedMotion } from '@/lib/motion';
+import { formatShortcutLabel, resolvePlaybackShortcuts } from '@/lib/shortcuts';
 import { Mono } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
 import type { TrackItem } from '@/types/bragi';
@@ -75,6 +76,7 @@ export function AppContextMenu() {
   const hasCurrentTrack = useAppStore((s) => Boolean(s.player.current_track));
   const isPlaying = useAppStore((s) => s.player.is_playing);
   const queueIndex = useAppStore((s) => s.player.queue_index);
+  const configShortcuts = useAppStore((s) => s.config?.shortcuts);
   const navigateBack = useAppStore((s) => s.navigateBack);
   const navigateForward = useAppStore((s) => s.navigateForward);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
@@ -351,11 +353,15 @@ export function AppContextMenu() {
     ]);
 
     if (hasCurrentTrack) {
+      const shortcuts = resolvePlaybackShortcuts(configShortcuts);
+      const shortcutHint = (binding: string) =>
+        binding.trim() ? formatShortcutLabel(binding) : undefined;
+
       sections.push([
         {
           id: 'play-pause',
           label: isPlaying ? 'Pause' : 'Play',
-          shortcut: 'Space',
+          shortcut: shortcutHint(shortcuts.play_pause),
           icon: isPlaying ? (
             <Pause size={14} strokeWidth={1.75} />
           ) : (
@@ -366,12 +372,14 @@ export function AppContextMenu() {
         {
           id: 'prev',
           label: 'Previous Track',
+          shortcut: shortcutHint(shortcuts.prev_track),
           icon: <SkipBack size={14} strokeWidth={1.75} />,
           onSelect: () => void playPrev(),
         },
         {
           id: 'next',
           label: 'Next Track',
+          shortcut: shortcutHint(shortcuts.next_track),
           icon: <SkipForward size={14} strokeWidth={1.75} />,
           onSelect: () => void playNext(),
         },
@@ -412,6 +420,7 @@ export function AppContextMenu() {
         {
           id: 'toggle-queue',
           label: queueOpen ? 'Hide Queue' : 'Show Queue',
+          shortcut: shortcutHint(shortcuts.toggle_queue),
           icon: <ListMusic size={14} strokeWidth={1.75} />,
           onSelect: () => setQueueOpen(!queueOpen),
         },

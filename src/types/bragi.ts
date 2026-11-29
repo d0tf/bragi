@@ -93,6 +93,19 @@ export interface AppearanceConfig {
   theme: ThemeMode;
 }
 
+export interface PlaybackShortcutsConfig {
+  play_pause: string;
+  next_track: string;
+  prev_track: string;
+  seek_forward: string;
+  seek_backward: string;
+  toggle_mute: string;
+  toggle_lyrics: string;
+  toggle_queue: string;
+  toggle_shuffle: string;
+  cycle_repeat: string;
+}
+
 export interface AppConfig {
   general: GeneralConfig;
   appearance: AppearanceConfig;
@@ -103,6 +116,7 @@ export interface AppConfig {
   synced_lyrics: SyncedLyricsConfig;
   discord: DiscordConfig;
   do_not_track: DoNotTrackConfig;
+  shortcuts?: PlaybackShortcutsConfig;
 }
 
 export interface TrackItem {

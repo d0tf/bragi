@@ -404,6 +404,38 @@ impl Default for AppearanceConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PlaybackShortcutsConfig {
+    pub play_pause: String,
+    pub next_track: String,
+    pub prev_track: String,
+    pub seek_forward: String,
+    pub seek_backward: String,
+    pub toggle_mute: String,
+    pub toggle_lyrics: String,
+    pub toggle_queue: String,
+    pub toggle_shuffle: String,
+    pub cycle_repeat: String,
+}
+
+impl Default for PlaybackShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            play_pause: "Space".into(),
+            next_track: "Shift+ArrowRight".into(),
+            prev_track: "Shift+ArrowLeft".into(),
+            seek_forward: "ArrowRight".into(),
+            seek_backward: "ArrowLeft".into(),
+            toggle_mute: "M".into(),
+            toggle_lyrics: "L".into(),
+            toggle_queue: "Q".into(),
+            toggle_shuffle: "S".into(),
+            cycle_repeat: "R".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
@@ -416,6 +448,7 @@ pub struct AppConfig {
     pub synced_lyrics: SyncedLyricsConfig,
     pub discord: DiscordConfig,
     pub do_not_track: DoNotTrackConfig,
+    pub shortcuts: PlaybackShortcutsConfig,
 }
 
 impl AppConfig {
@@ -437,7 +470,7 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, atomic_write_file};
+    use super::{AppConfig, PlaybackShortcutsConfig, atomic_write_file};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -502,6 +535,44 @@ mod tests {
         assert!(loaded.do_not_track.send_dnt_headers);
         assert!(loaded.do_not_track.strip_tracking_params);
         assert!(loaded.do_not_track.use_sponsorblock_hash_prefix);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_without_shortcuts_deserializes_with_defaults() {
+        let dir = make_temp_dir("legacy-shortcuts");
+        let cfg_path = dir.join("config.json");
+
+        // Simulate a legacy config.json that predates the `shortcuts` field.
+        let legacy_json = r#"{
+            "general": { "close_to_tray": false },
+            "precise_volume": { "saved_volume": 55.0 }
+        }"#;
+        atomic_write_file(&cfg_path, legacy_json.as_bytes()).expect("write legacy config");
+
+        let loaded_legacy = AppConfig::load_from_file(&cfg_path);
+        assert!(!loaded_legacy.general.close_to_tray);
+        assert!((loaded_legacy.precise_volume.saved_volume - 55.0).abs() < f32::EPSILON);
+        assert_eq!(loaded_legacy.shortcuts, PlaybackShortcutsConfig::default());
+
+        // Verify customized bindings round-trip cleanly via save_to_file / load_from_file.
+        let mut custom = loaded_legacy;
+        custom.shortcuts.play_pause = "K".into();
+        custom.shortcuts.next_track = "Ctrl+Alt+N".into();
+        custom.shortcuts.toggle_mute = String::new();
+        custom
+            .save_to_file(&cfg_path)
+            .expect("save custom shortcuts");
+
+        let reloaded = AppConfig::load_from_file(&cfg_path);
+        assert_eq!(reloaded.shortcuts.play_pause, "K");
+        assert_eq!(reloaded.shortcuts.next_track, "Ctrl+Alt+N");
+        assert_eq!(reloaded.shortcuts.toggle_mute, "");
+        assert_eq!(
+            reloaded.shortcuts.prev_track,
+            PlaybackShortcutsConfig::default().prev_track
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

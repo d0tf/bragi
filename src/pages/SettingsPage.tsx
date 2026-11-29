@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Minus, Plus } from 'lucide-react';
+import { Minus, Plus, X } from 'lucide-react';
 import {
+  Button,
   Card,
   Chip,
   Heading,
@@ -12,6 +13,16 @@ import {
   Text,
   Toggle,
 } from '@/components/ui';
+import {
+  DEFAULT_PLAYBACK_SHORTCUTS,
+  PLAYBACK_SHORTCUT_META,
+  findShortcutConflict,
+  formatShortcutLabel,
+  keyboardEventToShortcut,
+  normalizeShortcut,
+  resolvePlaybackShortcuts,
+  type PlaybackShortcutAction,
+} from '@/lib/shortcuts';
 import { useAppStore } from '@/stores/appStore';
 import type {
   AppConfig,
@@ -25,6 +36,7 @@ import type {
 type SettingsSectionId =
   | 'appearance'
   | 'playback'
+  | 'shortcuts'
   | 'quality'
   | 'windows'
   | 'plugins'
@@ -33,6 +45,7 @@ type SettingsSectionId =
 const SECTIONS: { id: SettingsSectionId; label: string }[] = [
   { id: 'appearance', label: 'Appearance' },
   { id: 'playback', label: 'Playback' },
+  { id: 'shortcuts', label: 'Shortcuts' },
   { id: 'quality', label: 'Audio quality' },
   { id: 'windows', label: 'Windows' },
   { id: 'plugins', label: 'Plugins' },
@@ -56,8 +69,99 @@ export function SettingsPage() {
   const resetUiZoom = useAppStore((s) => s.resetUiZoom);
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance');
+  const [recordingAction, setRecordingAction] = useState<PlaybackShortcutAction | null>(null);
+  const [shortcutNotice, setShortcutNotice] = useState<{
+    tone: 'ember' | 'secondary';
+    text: string;
+  } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const lockUntilRef = useRef(0);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
+  // Capture-phase key recorder for customizable playback shortcuts
+  useEffect(() => {
+    if (!recordingAction || !config) return;
+
+    const showNotice = (tone: 'ember' | 'secondary', text: string) => {
+      setShortcutNotice({ tone, text });
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = setTimeout(() => {
+        setShortcutNotice(null);
+        noticeTimerRef.current = null;
+      }, 3500);
+    };
+
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape') {
+        setRecordingAction(null);
+        return;
+      }
+
+      const currentShortcuts = resolvePlaybackShortcuts(config.shortcuts);
+
+      if (
+        (e.key === 'Backspace' || e.key === 'Delete') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        const next = structuredClone(config);
+        next.shortcuts = { ...currentShortcuts, [recordingAction]: '' };
+        void updateConfig(next);
+        setRecordingAction(null);
+        setShortcutNotice(null);
+        return;
+      }
+
+      const combo = keyboardEventToShortcut(e);
+      if (!combo) return;
+
+      const conflict = findShortcutConflict(currentShortcuts, recordingAction, combo);
+      if (conflict?.kind === 'reserved') {
+        showNotice(
+          'ember',
+          `${formatShortcutLabel(combo)} is reserved by Bragi and cannot be reassigned.`,
+        );
+        return;
+      }
+
+      const next = structuredClone(config);
+      const updatedShortcuts = { ...currentShortcuts, [recordingAction]: combo };
+
+      if (conflict?.kind === 'action') {
+        updatedShortcuts[conflict.action] = '';
+        const conflictLabel =
+          PLAYBACK_SHORTCUT_META.find((m) => m.action === conflict.action)?.label ??
+          conflict.action;
+        const targetLabel =
+          PLAYBACK_SHORTCUT_META.find((m) => m.action === recordingAction)?.label ??
+          recordingAction;
+        showNotice(
+          'secondary',
+          `${formatShortcutLabel(combo)} reassigned from ${conflictLabel} to ${targetLabel}.`,
+        );
+      } else {
+        setShortcutNotice(null);
+      }
+
+      next.shortcuts = updatedShortcuts;
+      void updateConfig(next);
+      setRecordingAction(null);
+    };
+
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    return () => window.removeEventListener('keydown', onCaptureKeyDown, true);
+  }, [recordingAction, config, updateConfig]);
 
   // Scroll-spy synced to the nearest scrollable <main> container
   useEffect(() => {
@@ -93,6 +197,31 @@ export function SettingsPage() {
 
   const patch = (updater: (draft: AppConfig) => AppConfig) => {
     void updateConfig(updater(structuredClone(config)));
+  };
+
+  const shortcuts = resolvePlaybackShortcuts(config.shortcuts);
+  const shortcutsAreDefault = PLAYBACK_SHORTCUT_META.every(
+    ({ action }) =>
+      normalizeShortcut(shortcuts[action]) ===
+      normalizeShortcut(DEFAULT_PLAYBACK_SHORTCUTS[action]),
+  );
+
+  const clearShortcut = (action: PlaybackShortcutAction) => {
+    setRecordingAction((cur) => (cur === action ? null : cur));
+    setShortcutNotice(null);
+    patch((d) => {
+      d.shortcuts = { ...resolvePlaybackShortcuts(d.shortcuts), [action]: '' };
+      return d;
+    });
+  };
+
+  const resetShortcutsToDefaults = () => {
+    setRecordingAction(null);
+    setShortcutNotice(null);
+    patch((d) => {
+      d.shortcuts = { ...DEFAULT_PLAYBACK_SHORTCUTS };
+      return d;
+    });
   };
 
   const toggleSponsorCategory = (cat: string) => {
@@ -369,7 +498,104 @@ export function SettingsPage() {
             </Card>
           </section>
 
-          {/* 3. Audio quality */}
+          {/* 3. Keyboard shortcuts */}
+          <section id="settings-shortcuts" className="space-y-3 scroll-mt-6">
+            <div className="flex items-center justify-between gap-4">
+              <Heading level={3}>Keyboard shortcuts</Heading>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={shortcutsAreDefault}
+                onClick={resetShortcutsToDefaults}
+              >
+                Reset defaults
+              </Button>
+            </div>
+            {shortcutNotice && (
+              <Text
+                size="xs"
+                tone={shortcutNotice.tone}
+                role="status"
+                aria-live="polite"
+                className="px-1"
+              >
+                {shortcutNotice.text}
+              </Text>
+            )}
+            <Card padding="none">
+              {PLAYBACK_SHORTCUT_META.map((meta) => {
+                const binding = shortcuts[meta.action];
+                const isRecording = recordingAction === meta.action;
+                const hasBinding = binding.trim().length > 0;
+                return (
+                  <SettingRow
+                    key={meta.action}
+                    title={meta.label}
+                    description={meta.description}
+                    control={
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-shortcut-capture="true"
+                          aria-label={
+                            isRecording
+                              ? `Recording shortcut for ${meta.label}. Press keys, Backspace to clear, or Escape to cancel.`
+                              : `Change ${meta.label} shortcut (current: ${formatShortcutLabel(binding)})`
+                          }
+                          aria-pressed={isRecording}
+                          onClick={() => {
+                            setShortcutNotice(null);
+                            setRecordingAction((cur) => (cur === meta.action ? null : meta.action));
+                          }}
+                          onBlur={() => {
+                            setRecordingAction((cur) => (cur === meta.action ? null : cur));
+                          }}
+                          className={`bragi-pressable inline-flex items-center justify-center min-w-[104px] h-8 px-2.5 rounded-md cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                            isRecording
+                              ? 'bg-accent-soft text-accent ring-1 ring-accent'
+                              : 'bg-bg-raised hover:bg-bg-hover bragi-inset-strong'
+                          }`}
+                        >
+                          {isRecording ? (
+                            <Text
+                              as="span"
+                              size="xs"
+                              tone="accent"
+                              weight="medium"
+                              className="animate-pulse"
+                            >
+                              Press keys...
+                            </Text>
+                          ) : (
+                            <Kbd
+                              className={
+                                hasBinding ? 'text-ink-primary' : 'text-ink-muted opacity-70'
+                              }
+                            >
+                              {formatShortcutLabel(binding)}
+                            </Kbd>
+                          )}
+                        </button>
+                        {hasBinding && (
+                          <button
+                            type="button"
+                            aria-label={`Clear ${meta.label} shortcut`}
+                            title="Clear shortcut"
+                            onClick={() => clearShortcut(meta.action)}
+                            className="bragi-pressable inline-flex items-center justify-center h-8 w-8 rounded-md text-ink-muted hover:bg-bg-hover hover:text-ink-primary cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                          >
+                            <X size={14} strokeWidth={1.75} />
+                          </button>
+                        )}
+                      </div>
+                    }
+                  />
+                );
+              })}
+            </Card>
+          </section>
+
+          {/* 4. Audio quality */}
           <section id="settings-quality" className="space-y-3 scroll-mt-6">
             <Heading level={3}>Audio quality</Heading>
             <Card padding="none">
@@ -777,14 +1003,13 @@ export function SettingsPage() {
               />
               <SettingRow
                 title="Keyboard shortcuts"
-                description="Search, settings, sidebar, zoom, and playback."
+                description="Reserved app shortcuts for search, settings, sidebar, and zoom."
                 control={
                   <div className="flex flex-wrap justify-end gap-2">
                     <Kbd>Ctrl K</Kbd>
                     <Kbd>Ctrl ,</Kbd>
                     <Kbd>Ctrl B</Kbd>
                     <Kbd>Ctrl +/-/0</Kbd>
-                    <Kbd>Space</Kbd>
                   </div>
                 }
               />
