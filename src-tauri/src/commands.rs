@@ -1186,6 +1186,18 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
         (track, ps.position_secs.max(0.0))
     };
 
+    if !ytm::is_valid_youtube_id(&track.video_id) {
+        let snap = {
+            let mut ps = state.player_state.lock();
+            ps.is_buffering = false;
+            ps.is_playing = false;
+            ps.error_message = Some("Invalid YouTube video ID".into());
+            ps.clone()
+        };
+        let _ = app.emit("player:state", snap);
+        return;
+    }
+
     let generation = state.next_playback_generation();
     let (q_cfg, sb_cfg, dnt_cfg, cache_enabled) = {
         let cfg = state.config.lock();
