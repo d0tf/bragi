@@ -100,13 +100,19 @@ fn parse_timestamp_str(s: &str) -> Option<u64> {
     };
     let seconds: u64 = sec_str.trim().parse().ok()?;
     let frac_trimmed = frac_str.trim();
+    if !frac_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let millis: u64 = match frac_trimmed.len() {
         0 => 0,
         1 => frac_trimmed.parse::<u64>().ok()? * 100,
         2 => frac_trimmed.parse::<u64>().ok()? * 10,
         _ => frac_trimmed[..3].parse::<u64>().ok()?,
     };
-    Some(minutes * 60_000 + seconds * 1_000 + millis)
+    minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(millis)
 }
 
 fn parse_word_timestamps(content: &str) -> (String, Vec<LyricWord>) {
@@ -178,5 +184,16 @@ mod tests {
         assert_eq!(lines[0].words[0].end_ms, 5450);
         assert_eq!(lines[0].words[2].word, "world");
         assert_eq!(lines[0].words[2].end_ms, 8000);
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_and_malformed_timestamps_without_panicking() {
+        let raw = "[00:10.🎵5]Bad frac\n[00:10.1234]Four digits\n[999999999999999999:00.00]Overflow\n[00:12.34]Valid line";
+        let lines = parse_lrc(raw, Some(60_000));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].time_ms, 10_123);
+        assert_eq!(lines[0].text, "Four digits");
+        assert_eq!(lines[1].time_ms, 12_340);
+        assert_eq!(lines[1].text, "Valid line");
     }
 }

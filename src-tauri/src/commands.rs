@@ -484,8 +484,14 @@ pub async fn play_track(
         ps.error_message = None;
         ps.sponsor_segments.clear();
         if let Some(q) = queue {
-            ps.queue = q;
-            ps.queue_index = queue_index.unwrap_or(0);
+            if q.is_empty() {
+                ps.queue = vec![track.clone()];
+                ps.queue_index = 0;
+            } else {
+                let max_idx = q.len() - 1;
+                ps.queue = q;
+                ps.queue_index = queue_index.unwrap_or(0).min(max_idx);
+            }
         } else if ps.queue.is_empty() {
             ps.queue = vec![track.clone()];
             ps.queue_index = 0;
@@ -668,12 +674,14 @@ pub async fn load_more_radio(
     app: AppHandle,
     state: State<'_, SharedAppState>,
 ) -> Result<PlayerStateSnapshot, String> {
-    let seed_vid = {
+    let (generation, seed_vid) = {
         let ps = state.player_state.lock();
-        ps.queue
+        let seed = ps
+            .queue
             .last()
             .or(ps.current_track.as_ref())
-            .map(|t| t.video_id.clone())
+            .map(|t| t.video_id.clone());
+        (state.current_playback_generation(), seed)
     };
     let Some(seed) = seed_vid else {
         return Ok(state.player_state.lock().clone());
@@ -685,6 +693,9 @@ pub async fn load_more_radio(
 
     let snap = {
         let mut ps = state.player_state.lock();
+        if !state.is_playback_generation_current(generation) {
+            return Ok(ps.clone());
+        }
         for cand in related {
             if !ytm::is_duplicate_track(&ps.queue, &cand) {
                 ps.queue.push(cand);
@@ -977,6 +988,7 @@ pub async fn switch_audio_quality(
                     ps.available_streams = available;
                     (ps.position_secs, ps.is_playing)
                 };
+                *state.current_streams.lock() = vec![chosen.clone()];
                 state.audio.send(AudioCommand::Load {
                     stream: chosen,
                     start_secs: live_pos,

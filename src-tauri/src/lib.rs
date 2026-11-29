@@ -60,6 +60,13 @@ fn parse_byte_range(header: Option<&str>, total_len: u64) -> (u64, u64) {
     (start, capped_end.max(start))
 }
 
+fn empty_media_response(status: u16) -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(status)
+        .body(Vec::new())
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -70,6 +77,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("bragi-media", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn(async move {
+                const MAX_FULL_200_BODY: u64 = 32 * 1024 * 1024;
                 let path = request.uri().path();
                 let key = path
                     .trim_start_matches("/video/")
@@ -77,32 +85,17 @@ pub fn run() {
                     .to_string();
 
                 let Some(state) = app.try_state::<SharedAppState>() else {
-                    responder.respond(
-                        tauri::http::Response::builder()
-                            .status(503)
-                            .body(Vec::new())
-                            .unwrap(),
-                    );
+                    responder.respond(empty_media_response(503));
                     return;
                 };
 
                 if !ytm::is_valid_youtube_id(&key) {
-                    responder.respond(
-                        tauri::http::Response::builder()
-                            .status(400)
-                            .body(Vec::new())
-                            .unwrap(),
-                    );
+                    responder.respond(empty_media_response(400));
                     return;
                 }
 
                 let Some(stream) = state.get_ambient_video(&key) else {
-                    responder.respond(
-                        tauri::http::Response::builder()
-                            .status(404)
-                            .body(Vec::new())
-                            .unwrap(),
-                    );
+                    responder.respond(empty_media_response(404));
                     return;
                 };
 
@@ -124,19 +117,73 @@ pub fn run() {
                 }
 
                 match req.send().await {
-                    Ok(upstream) if upstream.status().is_success() || upstream.status().as_u16() == 206 => {
-                        let upstream_cr = upstream
-                            .headers()
-                            .get(reqwest::header::CONTENT_RANGE)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string);
-                        match upstream.bytes().await {
+                    Ok(mut upstream) => {
+                        let upstream_status = upstream.status().as_u16();
+                        let allowed = upstream_status == 206 || (start == 0 && upstream_status == 200);
+                        if !allowed {
+                            responder.respond(empty_media_response(502));
+                            return;
+                        }
+                        if upstream_status == 200
+                            && upstream
+                                .content_length()
+                                .is_some_and(|len| len > MAX_FULL_200_BODY)
+                        {
+                            responder.respond(empty_media_response(502));
+                            return;
+                        }
+
+                        let upstream_content_len = upstream.content_length();
+                        let upstream_cr = if upstream_status == 206 {
+                            upstream
+                                .headers()
+                                .get(reqwest::header::CONTENT_RANGE)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        };
+
+                        let max_chunk_len = (end.saturating_sub(start).saturating_add(1)) as usize;
+                        let body_res: Result<Vec<u8>, reqwest::Error> = if upstream_status == 200 {
+                            let mut buf = Vec::with_capacity(max_chunk_len);
+                            let mut read_err = None;
+                            while buf.len() < max_chunk_len {
+                                match upstream.chunk().await {
+                                    Ok(Some(chunk)) => {
+                                        let remaining = max_chunk_len - buf.len();
+                                        let take = chunk.len().min(remaining);
+                                        buf.extend_from_slice(&chunk[..take]);
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        read_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            match read_err {
+                                Some(e) => Err(e),
+                                None => Ok(buf),
+                            }
+                        } else {
+                            upstream.bytes().await.map(|b| b.to_vec())
+                        };
+
+                        match body_res {
                             Ok(bytes) => {
                                 let len = bytes.len();
                                 let actual_end = start.saturating_add(len.saturating_sub(1) as u64);
+                                let total_len = if stream.content_length > 0 {
+                                    stream.content_length
+                                } else if upstream_status == 200 {
+                                    upstream_content_len.unwrap_or(0)
+                                } else {
+                                    0
+                                };
                                 let content_range = upstream_cr.unwrap_or_else(|| {
-                                    if stream.content_length > 0 {
-                                        format!("bytes {start}-{actual_end}/{}", stream.content_length)
+                                    if total_len > 0 {
+                                        format!("bytes {start}-{actual_end}/{total_len}")
                                     } else {
                                         format!("bytes {start}-{actual_end}/*")
                                     }
@@ -148,27 +195,17 @@ pub fn run() {
                                     .header("Cache-Control", "private, max-age=300")
                                     .header("Content-Range", content_range)
                                     .header("Content-Length", len.to_string())
-                                    .body(bytes.to_vec())
-                                    .unwrap();
+                                    .body(bytes)
+                                    .unwrap_or_else(|_| empty_media_response(502));
                                 responder.respond(resp);
                             }
                             Err(_) => {
-                                responder.respond(
-                                    tauri::http::Response::builder()
-                                        .status(502)
-                                        .body(Vec::new())
-                                        .unwrap(),
-                                );
+                                responder.respond(empty_media_response(502));
                             }
                         }
                     }
-                    _ => {
-                        responder.respond(
-                            tauri::http::Response::builder()
-                                .status(502)
-                                .body(Vec::new())
-                                .unwrap(),
-                        );
+                    Err(_) => {
+                        responder.respond(empty_media_response(502));
                     }
                 }
             });
@@ -425,15 +462,31 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_byte_range;
+    use super::{empty_media_response, parse_byte_range};
 
     #[test]
     fn parse_byte_range_respects_open_ranges_and_unknown_total_length() {
         assert_eq!(parse_byte_range(Some("bytes=0-"), 10_000_000), (0, 2_097_151));
+        assert_eq!(
+            parse_byte_range(Some("bytes=1048576-2097151"), 10_000_000),
+            (1_048_576, 2_097_151)
+        );
         assert_eq!(parse_byte_range(Some("bytes=3000000-3004095"), 10_000_000), (3_000_000, 3_004_095));
         assert_eq!(parse_byte_range(Some("bytes=9500000-"), 10_000_000), (9_500_000, 9_999_999));
         // When content_length is 0 (unknown), seeking to an arbitrary start offset must still be preserved
         assert_eq!(parse_byte_range(Some("bytes=4500000-"), 0), (4_500_000, 6_597_151));
+        assert_eq!(parse_byte_range(None, 10_000_000), (0, 2_097_151));
         assert_eq!(parse_byte_range(None, 0), (0, 2_097_151));
+    }
+
+    #[test]
+    fn empty_media_response_builds_without_panicking() {
+        let not_found = empty_media_response(404);
+        assert_eq!(not_found.status().as_u16(), 404);
+        assert!(not_found.body().is_empty());
+
+        let bad_gateway = empty_media_response(502);
+        assert_eq!(bad_gateway.status().as_u16(), 502);
+        assert!(bad_gateway.body().is_empty());
     }
 }
