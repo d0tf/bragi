@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Search } from 'lucide-react';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
-import { shouldSuppressBrowserShortcut } from '@/lib/shortcuts';
+import { isShortcutCaptureActive, shouldSuppressBrowserShortcut } from '@/lib/shortcuts';
 import { TitleBar } from '@/components/layout/TitleBar';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { PlayerBar } from '@/components/player/PlayerBar';
@@ -84,7 +84,17 @@ export default function App() {
 
   // Global desktop shortcuts: Ctrl+, (Settings), Ctrl+B (Sidebar), Ctrl++/-/0 (Zoom), Alt+Left/Right & Mouse4/Mouse5 (Back/Forward)
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      // Suppress unnecessary native WebView2 / Edge browser shortcuts (Ctrl+F Find bar, F3/F5/F7, Print, Save, etc.)
+      // Never stop propagation here so SettingsPage's capture-phase shortcut recorder still receives the event.
+      if (shouldSuppressBrowserShortcut(e, import.meta.env.DEV)) {
+        e.preventDefault();
+      }
+    };
+
+    const onAppKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isShortcutCaptureActive()) return;
+
       if (e.key === 'BrowserBack' || (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft')) {
         e.preventDefault();
         navigateBack();
@@ -97,12 +107,6 @@ export default function App() {
       ) {
         e.preventDefault();
         navigateForward();
-        return;
-      }
-
-      // Suppress unnecessary native WebView2 / Edge browser shortcuts (Ctrl+F Find bar, F3/F5/F7, Print, Save, etc.)
-      if (shouldSuppressBrowserShortcut(e, import.meta.env.DEV)) {
-        e.preventDefault();
         return;
       }
 
@@ -177,13 +181,15 @@ export default function App() {
       }
     };
 
-    window.addEventListener('keydown', onKeyDown, { capture: true });
+    window.addEventListener('keydown', onCaptureKeyDown, { capture: true });
+    window.addEventListener('keydown', onAppKeyDown);
     window.addEventListener('mousedown', onMouseDown);
     window.addEventListener('auxclick', onAuxClick);
     window.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('mouseup', onMouseUp);
     return () => {
-      window.removeEventListener('keydown', onKeyDown, { capture: true });
+      window.removeEventListener('keydown', onCaptureKeyDown, { capture: true });
+      window.removeEventListener('keydown', onAppKeyDown);
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('auxclick', onAuxClick);
       window.removeEventListener('wheel', onWheel);

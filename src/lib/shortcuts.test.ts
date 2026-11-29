@@ -6,6 +6,8 @@ import {
   findShortcutConflict,
   formatShortcutLabel,
   isEditableEventTarget,
+  isReservedShortcut,
+  isShortcutCaptureActive,
   keyboardEventToShortcut,
   matchesShortcut,
   normalizeShortcut,
@@ -33,10 +35,11 @@ describe('shortcuts', () => {
       expect(new Set(actions)).toEqual(new Set(Object.keys(DEFAULT_PLAYBACK_SHORTCUTS)));
     });
 
-    it('has zero collisions between default playback shortcuts and reserved app shortcuts', () => {
+    it('has zero collisions between default playback shortcuts and reserved shortcuts', () => {
       for (const [action, binding] of Object.entries(DEFAULT_PLAYBACK_SHORTCUTS)) {
         const normalized = normalizeShortcut(binding);
         expect(RESERVED_APP_SHORTCUTS.has(normalized), `${action} (${normalized})`).toBe(false);
+        expect(isReservedShortcut(normalized), `${action} (${normalized})`).toBe(false);
         expect(
           findShortcutConflict(
             DEFAULT_PLAYBACK_SHORTCUTS,
@@ -128,6 +131,43 @@ describe('shortcuts', () => {
       });
     });
 
+    it('detects browser-suppressed combos as reserved while allowing valid custom playback shortcuts', () => {
+      const browserReserved = [
+        'Ctrl+F',
+        'Ctrl+S',
+        'Ctrl+P',
+        'Ctrl+G',
+        'Ctrl+W',
+        'Ctrl+Shift+I',
+        'Ctrl+Shift+J',
+        'Ctrl+Shift+C',
+        'Ctrl+Shift+M',
+        'Ctrl+Shift+Delete',
+        'Alt+D',
+        'F3',
+        'F5',
+        'F7',
+        'F12',
+      ];
+      for (const combo of browserReserved) {
+        expect(isReservedShortcut(normalizeShortcut(combo)), combo).toBe(true);
+        expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'play_pause', combo), combo).toEqual({
+          kind: 'reserved',
+        });
+      }
+
+      const allowed = ['Shift+ArrowRight', 'Ctrl+ArrowRight', 'Ctrl+Alt+P', 'F8', 'Space'];
+      for (const combo of allowed) {
+        expect(isReservedShortcut(normalizeShortcut(combo)), combo).toBe(false);
+      }
+
+      expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'play_pause', 'Space')).toBeNull();
+      expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'next_track', 'Shift+ArrowRight')).toBeNull();
+      expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'play_pause', 'Ctrl+ArrowRight')).toBeNull();
+      expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'play_pause', 'Ctrl+Alt+P')).toBeNull();
+      expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'play_pause', 'F8')).toBeNull();
+    });
+
     it('detects duplicate bindings against other playback actions but ignores self', () => {
       expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'toggle_lyrics', 'M')).toEqual({
         kind: 'action',
@@ -171,6 +211,22 @@ describe('shortcuts', () => {
         } as unknown as EventTarget),
       ).toBe(false);
       expect(isEditableEventTarget(null)).toBe(false);
+    });
+  });
+
+  describe('isShortcutCaptureActive', () => {
+    it('returns true when a shortcut capture button is present and false otherwise', () => {
+      const activeDoc = {
+        querySelector: (selector: string) =>
+          selector === '[data-shortcut-capture="true"]' ? ({} as Element) : null,
+      };
+      const inactiveDoc = {
+        querySelector: () => null,
+      };
+
+      expect(isShortcutCaptureActive(activeDoc)).toBe(true);
+      expect(isShortcutCaptureActive(inactiveDoc)).toBe(false);
+      expect(isShortcutCaptureActive(null)).toBe(false);
     });
   });
 
