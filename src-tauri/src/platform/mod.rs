@@ -117,4 +117,63 @@ mod tests {
             "browserExtensionsEnabled must be false on main WebView2 window"
         );
     }
+
+    #[test]
+    fn github_workflows_pin_all_actions_to_full_commit_shas() {
+        let workflows = [
+            (
+                ".github/workflows/ci.yml",
+                include_str!("../../../.github/workflows/ci.yml"),
+                5usize,
+            ),
+            (
+                ".github/workflows/release.yml",
+                include_str!("../../../.github/workflows/release.yml"),
+                6usize,
+            ),
+        ];
+
+        for (path, content, min_uses) in workflows {
+            let mut uses_count = 0usize;
+
+            for (line_idx, raw_line) in content.lines().enumerate() {
+                let trimmed = raw_line.trim();
+                let Some(rest) = trimmed
+                    .strip_prefix("uses:")
+                    .or_else(|| trimmed.strip_prefix("- uses:"))
+                else {
+                    continue;
+                };
+
+                uses_count += 1;
+
+                let value = rest.split('#').next().unwrap_or("").trim();
+                let (_action, reference) = value.split_once('@').unwrap_or_else(|| {
+                    panic!(
+                        "{path}:{} `uses:` entry must specify `@<40-char-sha>`, got: {value}",
+                        line_idx + 1
+                    )
+                });
+
+                assert_eq!(
+                    reference.len(),
+                    40,
+                    "{path}:{} action ref must be a 40-char commit SHA, got: {value}",
+                    line_idx + 1
+                );
+                assert!(
+                    reference
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    "{path}:{} action ref must be a lowercase 40-char hex commit SHA, got: {value}",
+                    line_idx + 1
+                );
+            }
+
+            assert!(
+                uses_count >= min_uses,
+                "{path} expected at least {min_uses} `uses:` entries, found {uses_count}"
+            );
+        }
+    }
 }
