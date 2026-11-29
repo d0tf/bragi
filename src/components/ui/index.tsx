@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { clsx } from 'clsx';
-import { ChevronDown, Music, Pause, Play, Search, X } from 'lucide-react';
+import { ChevronDown, GripVertical, Music, Pause, Play, Search, X } from 'lucide-react';
 import { formatTime } from '@/lib/tauri';
 
 /**
@@ -1111,6 +1111,7 @@ export interface TrackRowProps {
   showDuration?: boolean;
   onClick: () => void;
   onArtistClick?: () => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
   style?: React.CSSProperties;
 }
 
@@ -1128,6 +1129,7 @@ export function TrackRow({
   showDuration = true,
   onClick,
   onArtistClick,
+  onContextMenu,
   style,
 }: TrackRowProps) {
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1204,6 +1206,7 @@ export function TrackRow({
           tabIndex={0}
           onClick={onClick}
           onKeyDown={handleKeyDown}
+          onContextMenu={onContextMenu}
           style={style}
           className={cls}
         >
@@ -1213,7 +1216,13 @@ export function TrackRow({
     }
 
     return (
-      <button type="button" onClick={onClick} style={style} className={cls}>
+      <button
+        type="button"
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        style={style}
+        className={cls}
+      >
         {body}
       </button>
     );
@@ -1280,6 +1289,7 @@ export function TrackRow({
         tabIndex={0}
         onClick={onClick}
         onKeyDown={handleKeyDown}
+        onContextMenu={onContextMenu}
         style={style}
         className={rowCls}
       >
@@ -1289,7 +1299,13 @@ export function TrackRow({
   }
 
   return (
-    <button type="button" onClick={onClick} style={style} className={rowCls}>
+    <button
+      type="button"
+      onClick={onClick}
+      onContextMenu={onContextMenu}
+      style={style}
+      className={rowCls}
+    >
       {rowBody}
     </button>
   );
@@ -1303,6 +1319,17 @@ export interface QueueItemProps {
   thumbnailUrl?: string | null;
   current?: boolean;
   paused?: boolean;
+  draggable?: boolean;
+  dragging?: boolean;
+  dropIndicator?: 'before' | 'after' | null;
+  onDragStart?: (e: React.DragEvent) => void;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDrop?: (e: React.DragEvent) => void;
+  onDragEnd?: (e: React.DragEvent) => void;
+  onRemove?: () => void;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
   onClick: () => void;
   onArtistClick?: () => void;
 }
@@ -1314,16 +1341,67 @@ export function QueueItem({
   thumbnailUrl,
   current = false,
   paused = false,
+  draggable = false,
+  dragging = false,
+  dropIndicator = null,
+  onDragStart,
+  onDragOver,
+  onDrop,
+  onDragEnd,
+  onRemove,
+  onMoveUp,
+  onMoveDown,
+  onContextMenu,
   onClick,
   onArtistClick,
 }: QueueItemProps) {
   const cls = clsx(
-    'bragi-pressable w-full flex items-center gap-3 p-2 rounded-md text-left cursor-pointer',
+    'group relative bragi-pressable w-full flex items-center gap-2.5 p-2 rounded-md text-left cursor-pointer',
     'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
     current ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+    dragging && 'opacity-45',
   );
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.altKey && e.key === 'ArrowUp' && onMoveUp) {
+      e.preventDefault();
+      onMoveUp();
+      return;
+    }
+    if (e.altKey && e.key === 'ArrowDown' && onMoveDown) {
+      e.preventDefault();
+      onMoveDown();
+      return;
+    }
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onClick();
+    }
+  };
+
   const content = (
     <>
+      {dropIndicator === 'before' && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-2 top-0 h-0.5 rounded-full bg-accent"
+        />
+      )}
+      {dropIndicator === 'after' && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-2 bottom-0 h-0.5 rounded-full bg-accent"
+        />
+      )}
+      {draggable && (
+        <span
+          aria-hidden="true"
+          className="shrink-0 -ml-1 text-ink-muted opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 cursor-grab transition-opacity duration-150"
+        >
+          <GripVertical size={14} strokeWidth={1.75} />
+        </span>
+      )}
       <div className="relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
         <MediaCover src={thumbnailUrl} alt={title} iconSize={15} className="h-full w-full" />
         {current && (
@@ -1364,23 +1442,43 @@ export function QueueItem({
           {formatTime(durationSecs)}
         </Mono>
       )}
+      {onRemove && (
+        <button
+          type="button"
+          aria-label="Remove from queue"
+          title="Remove from queue"
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+          className="h-6 w-6 rounded-sm inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink-primary hover:bg-bg-hover opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent transition-opacity duration-150 cursor-pointer"
+        >
+          <X size={14} strokeWidth={1.75} />
+        </button>
+      )}
     </>
   );
 
-  if (onArtistClick) {
+  const dragProps = draggable
+    ? {
+        draggable: true,
+        onDragStart,
+        onDragOver,
+        onDrop,
+        onDragEnd,
+      }
+    : {};
+
+  if (onArtistClick || onRemove) {
     return (
       <div
         role="button"
         tabIndex={0}
         onClick={onClick}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return;
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onClick();
-          }
-        }}
+        onKeyDown={handleKeyDown}
+        onContextMenu={onContextMenu}
         className={cls}
+        {...dragProps}
       >
         {content}
       </div>
@@ -1388,7 +1486,14 @@ export function QueueItem({
   }
 
   return (
-    <button type="button" onClick={onClick} className={cls}>
+    <button
+      type="button"
+      onClick={onClick}
+      onKeyDown={handleKeyDown}
+      onContextMenu={onContextMenu}
+      className={cls}
+      {...dragProps}
+    >
       {content}
     </button>
   );

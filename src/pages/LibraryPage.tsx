@@ -262,6 +262,7 @@ function TrackTableCard({
   onSelect: (track: TrackItem, index: number) => void;
   onArtistClick: (track: TrackItem) => void;
 }) {
+  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
   const [visibleCount, setVisibleCount] = useState(60);
 
   useEffect(() => {
@@ -290,6 +291,7 @@ function TrackTableCard({
             style={{ contentVisibility: 'auto', containIntrinsicSize: '56px' }}
             onClick={() => onSelect(t, idx)}
             onArtistClick={() => onArtistClick(t)}
+            onContextMenu={() => setContextMenuTarget({ track: t })}
           />
         );
       })}
