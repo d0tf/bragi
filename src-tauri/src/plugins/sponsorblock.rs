@@ -30,8 +30,8 @@ fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
 }
 
 pub fn validate_sponsorblock_url(raw: &str) -> Result<String, String> {
-    let parsed = url::Url::parse(raw.trim())
-        .map_err(|e| format!("Invalid SponsorBlock API URL: {e}"))?;
+    let parsed =
+        url::Url::parse(raw.trim()).map_err(|e| format!("Invalid SponsorBlock API URL: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("SponsorBlock API URL must use https".into());
     }
@@ -47,10 +47,7 @@ pub fn validate_sponsorblock_url(raw: &str) -> Result<String, String> {
     match parsed.host() {
         Some(url::Host::Domain(domain)) => {
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower == "localhost"
-                || lower.ends_with(".localhost")
-                || lower.ends_with(".local")
-            {
+            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
                 return Err("SponsorBlock API URL must point to a public host".into());
             }
         }
@@ -98,51 +95,50 @@ pub async fn fetch_segments(
     let Ok(base) = validate_sponsorblock_url(&sb_cfg.api_url) else {
         return Vec::new();
     };
-    let categories_json =
-        serde_json::to_string(&sb_cfg.categories).unwrap_or_else(|_| "[]".into());
+    let categories_json = serde_json::to_string(&sb_cfg.categories).unwrap_or_else(|_| "[]".into());
     let headers = dnt_guard.privacy_headers(dnt_cfg);
 
-    let raw_segments: Vec<RawSkipSegment> = if dnt_cfg.enabled && dnt_cfg.use_sponsorblock_hash_prefix
-    {
-        let prefix = DoNotTrackGuard::sponsorblock_hash_prefix(video_id);
-        let url = format!("{base}/api/skipSegments/{prefix}");
-        match http
-            .get(&url)
-            .headers(headers)
-            .query(&[("categories", categories_json.as_str())])
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<Vec<HashPrefixVideoEntry>>().await {
-                    Ok(entries) => entries
-                        .into_iter()
-                        .find(|e| e.video_id == video_id)
-                        .map(|e| e.segments)
-                        .unwrap_or_default(),
-                    Err(_) => Vec::new(),
+    let raw_segments: Vec<RawSkipSegment> =
+        if dnt_cfg.enabled && dnt_cfg.use_sponsorblock_hash_prefix {
+            let prefix = DoNotTrackGuard::sponsorblock_hash_prefix(video_id);
+            let url = format!("{base}/api/skipSegments/{prefix}");
+            match http
+                .get(&url)
+                .headers(headers)
+                .query(&[("categories", categories_json.as_str())])
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<Vec<HashPrefixVideoEntry>>().await {
+                        Ok(entries) => entries
+                            .into_iter()
+                            .find(|e| e.video_id == video_id)
+                            .map(|e| e.segments)
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    }
                 }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
-        }
-    } else {
-        let url = format!("{base}/api/skipSegments");
-        match http
-            .get(&url)
-            .headers(headers)
-            .query(&[
-                ("videoID", video_id),
-                ("categories", categories_json.as_str()),
-            ])
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                resp.json::<Vec<RawSkipSegment>>().await.unwrap_or_default()
+        } else {
+            let url = format!("{base}/api/skipSegments");
+            match http
+                .get(&url)
+                .headers(headers)
+                .query(&[
+                    ("videoID", video_id),
+                    ("categories", categories_json.as_str()),
+                ])
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    resp.json::<Vec<RawSkipSegment>>().await.unwrap_or_default()
+                }
+                _ => Vec::new(),
             }
-            _ => Vec::new(),
-        }
-    };
+        };
 
     let parsed: Vec<SponsorSegment> = raw_segments
         .into_iter()
@@ -210,7 +206,12 @@ mod tests {
 
     #[test]
     fn merges_overlapping_and_sorts_segments() {
-        let input = vec![seg(10.0, 20.0), seg(0.0, 5.0), seg(15.0, 25.0), seg(3.0, 6.0)];
+        let input = vec![
+            seg(10.0, 20.0),
+            seg(0.0, 5.0),
+            seg(15.0, 25.0),
+            seg(3.0, 6.0),
+        ];
         let merged = sort_and_merge_segments(input);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].start, 0.0);

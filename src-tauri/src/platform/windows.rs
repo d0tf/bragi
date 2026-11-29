@@ -1,7 +1,6 @@
 use crate::audio::engine::AudioCommand;
 use crate::state::SharedAppState;
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
-use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -25,12 +24,9 @@ fn sync_smtc_and_discord(state: &SharedAppState, is_playing: bool, position_secs
 pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<MediaControls> {
     let main_win = app.get_webview_window("main")?;
     #[cfg(target_os = "windows")]
-    let hwnd = main_win
-        .hwnd()
-        .ok()
-        .map(|h| h.0 as *mut c_void);
+    let hwnd = main_win.hwnd().ok().map(|h| h.0);
     #[cfg(not(target_os = "windows"))]
-    let hwnd: Option<*mut c_void> = None;
+    let hwnd: Option<*mut std::ffi::c_void> = None;
 
     let config = PlatformConfig {
         display_name: "Bragi",
@@ -208,7 +204,9 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
 
     let menu = Menu::with_items(
         app,
-        &[&show_item, &sep1, &play_item, &next_item, &prev_item, &sep2, &quit_item],
+        &[
+            &show_item, &sep1, &play_item, &next_item, &prev_item, &sep2, &quit_item,
+        ],
     )?;
 
     let icon = tauri::image::Image::from_bytes(include_bytes!("../../icons/bragi-tray-32.png"))

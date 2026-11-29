@@ -1,14 +1,14 @@
 use crate::models::{AuthState, DeviceLoginPrompt};
 use keyring::Entry;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use reqwest::Client;
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use rustypipe::cache::CacheStorage;
 use rustypipe::client::{OauthDeviceCode, RustyPipe};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
@@ -454,7 +454,10 @@ pub fn build_web_remix_auth_headers(cookie: &str) -> Result<HeaderMap, String> {
         HeaderValue::from_str(&auth_val).map_err(|_| "Failed to format SAPISIDHASH header")?,
     );
     headers.insert(ORIGIN, HeaderValue::from_static(YTM_WEB_ORIGIN));
-    headers.insert(REFERER, HeaderValue::from_static("https://music.youtube.com/"));
+    headers.insert(
+        REFERER,
+        HeaderValue::from_static("https://music.youtube.com/"),
+    );
     headers.insert("X-Origin", HeaderValue::from_static(YTM_WEB_ORIGIN));
     headers.insert("X-Goog-AuthUser", HeaderValue::from_static("0"));
     headers.insert("X-YouTube-Client-Name", HeaderValue::from_static("67"));
@@ -475,7 +478,10 @@ pub fn build_web_remix_auth_headers(cookie: &str) -> Result<HeaderMap, String> {
 pub fn parse_cookie_input(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Please paste a YouTube Music cookie, cURL command, or import a cookies.txt file.".into());
+        return Err(
+            "Please paste a YouTube Music cookie, cURL command, or import a cookies.txt file."
+                .into(),
+        );
     }
 
     // 1. Copy as PowerShell (`New-Object System.Net.Cookie("NAME", "VALUE", ...)`)
@@ -590,9 +596,7 @@ fn extract_curl_cookie(raw: &str, lower: &str) -> Option<String> {
         if let Some(pos) = lower.find(needle) {
             let start = pos + needle.len();
             if let Some(end_rel) = raw[start..].find(quote) {
-                let value = raw[start..start + end_rel]
-                    .trim()
-                    .replace(['\r', '\n'], "");
+                let value = raw[start..start + end_rel].trim().replace(['\r', '\n'], "");
                 if !value.is_empty() {
                     return Some(value);
                 }
@@ -885,9 +889,9 @@ impl AuthManager {
             }
         }
 
-        self.cookie_store
-            .save(&cookie)
-            .map_err(|e| format!("Failed to store session securely in Windows Credential Manager: {e}"))?;
+        self.cookie_store.save(&cookie).map_err(|e| {
+            format!("Failed to store session securely in Windows Credential Manager: {e}")
+        })?;
 
         // Best-effort sync to RustyPipe cookie store so music_* helpers also work when available
         if let Err(e) = rp.user_auth_set_cookie(&cookie).await {
@@ -1539,7 +1543,10 @@ mod tests {
         let prof = parse_account_menu_profile(&sample).expect("profile");
         assert_eq!(prof.account_name.as_deref(), Some("Naufal"));
         assert_eq!(prof.account_handle.as_deref(), Some("@naufal"));
-        assert_eq!(prof.avatar_url.as_deref(), Some("https://yt3.ggpht.com/avatar.jpg"));
+        assert_eq!(
+            prof.avatar_url.as_deref(),
+            Some("https://yt3.ggpht.com/avatar.jpg")
+        );
     }
 
     #[test]
@@ -1692,7 +1699,10 @@ music.youtube.com\tFALSE\t/\tTRUE\t1999999999\tSID\tnetscape_sid
         // Windows Chrome/Edge "Copy as cURL (cmd)" with caret escaping and line continuations
         let curl_cmd = "curl ^\"https://music.youtube.com/youtubei/v1/browse^\" ^\r\n  -H ^\"cookie: SID=win_sid; SAPISID=win^_sapi/123^&x^\" ^\r\n  -H ^\"origin: https://music.youtube.com^\"";
         let parsed_cmd = parse_cookie_input(curl_cmd).expect("curl cmd");
-        assert_eq!(extract_sapisid(&parsed_cmd).as_deref(), Some("win_sapi/123&x"));
+        assert_eq!(
+            extract_sapisid(&parsed_cmd).as_deref(),
+            Some("win_sapi/123&x")
+        );
         assert!(parsed_cmd.contains("SID=win_sid"));
 
         // Windows Chrome/Edge "Copy as PowerShell"
@@ -1703,7 +1713,10 @@ $session.Cookies.Add((New-Object System.Net.Cookie("SAPISID", "ps_sapi_777/abc",
 Invoke-WebRequest -UseBasicParsing -Uri "https://music.youtube.com/youtubei/v1/browse" -WebSession $session
 "#;
         let parsed_ps = parse_cookie_input(ps).expect("powershell");
-        assert_eq!(extract_sapisid(&parsed_ps).as_deref(), Some("ps_sapi_777/abc"));
+        assert_eq!(
+            extract_sapisid(&parsed_ps).as_deref(),
+            Some("ps_sapi_777/abc")
+        );
         assert!(parsed_ps.contains("SID=ps_sid_val"));
 
         // Browser "Copy as fetch"
@@ -1717,16 +1730,18 @@ fetch("https://music.youtube.com/youtubei/v1/browse", {
 });
 "#;
         let parsed_fetch = parse_cookie_input(fetch_js).expect("fetch");
-        assert_eq!(extract_sapisid(&parsed_fetch).as_deref(), Some("fetch_sapi_888"));
+        assert_eq!(
+            extract_sapisid(&parsed_fetch).as_deref(),
+            Some("fetch_sapi_888")
+        );
         assert!(parsed_fetch.contains("SID=fetch_sid"));
     }
 
     #[test]
     fn computes_rfc_sapisidhash_header() {
         let cookie = "SID=foo; SAPISID=test_sapisid_value";
-        let header =
-            build_sapisidhash_header(cookie, "https://music.youtube.com", 1_700_000_000)
-                .expect("sapisidhash");
+        let header = build_sapisidhash_header(cookie, "https://music.youtube.com", 1_700_000_000)
+            .expect("sapisidhash");
         assert!(header.starts_with("SAPISIDHASH 1700000000_"));
         let hex_part = header.split('_').nth(1).unwrap();
         assert_eq!(hex_part.len(), 40);
@@ -1909,6 +1924,9 @@ fetch("https://music.youtube.com/youtubei/v1/browse", {
         assert!(dir.exists());
 
         purge_dir_with_retry(&dir).await;
-        assert!(!dir.exists(), "ephemeral webview profile dir should be purged");
+        assert!(
+            !dir.exists(),
+            "ephemeral webview profile dir should be purged"
+        );
     }
 }

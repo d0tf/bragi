@@ -13,8 +13,8 @@ use reqwest::Client;
 use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const FETCH_CACHE_TTL: Duration = Duration::from_secs(600);
@@ -22,10 +22,12 @@ const MAX_CACHED_COLLECTIONS: usize = 64;
 const MAX_CACHED_SEARCHES: usize = 48;
 const MAX_AMBIENT_VIDEOS: usize = 8;
 
+type CachedSearchResult = (Vec<TrackItem>, Vec<ShelfItem>);
+
 #[derive(Default)]
 pub struct FetchCache {
     collections: HashMap<(String, String), (Instant, CollectionDetail)>,
-    searches: HashMap<String, (Instant, (Vec<TrackItem>, Vec<ShelfItem>))>,
+    searches: HashMap<String, (Instant, CachedSearchResult)>,
 }
 
 impl FetchCache {
@@ -142,10 +144,7 @@ impl AppState {
     }
 
     pub fn get_ambient_video(&self, key: &str) -> Option<ResolvedVideoStream> {
-        self.ambient_videos
-            .lock()
-            .get(key)
-            .map(|(_, s)| s.clone())
+        self.ambient_videos.lock().get(key).map(|(_, s)| s.clone())
     }
     pub fn next_playback_generation(&self) -> u64 {
         self.playback_generation.next()
@@ -212,13 +211,12 @@ impl AppState {
     pub fn update_smtc_metadata(&self, track: &TrackItem) {
         if let Some(controls) = self.smtc.lock().as_mut() {
             let trimmed_cover = track.thumbnail_url.trim();
-            let cover = if trimmed_cover.starts_with("https://")
-                || trimmed_cover.starts_with("http://")
-            {
-                Some(trimmed_cover)
-            } else {
-                None
-            };
+            let cover =
+                if trimmed_cover.starts_with("https://") || trimmed_cover.starts_with("http://") {
+                    Some(trimmed_cover)
+                } else {
+                    None
+                };
             let dur = if track.duration_secs > 0 {
                 Some(std::time::Duration::from_secs(track.duration_secs as u64))
             } else {
@@ -299,9 +297,10 @@ const MAX_SESSION_QUEUE_ITEMS: usize = 50;
 pub fn build_last_session_snapshot(ps: &PlayerStateSnapshot) -> Option<LastSessionSnapshot> {
     let current = ps.current_track.clone()?;
     let dur = ps.duration_secs.max(current.duration_secs as f64);
-    let pos = if !ps.position_secs.is_finite() || ps.position_secs < 0.0 {
-        0.0
-    } else if dur > 3.0 && ps.position_secs >= dur - 2.5 {
+    let pos = if !ps.position_secs.is_finite()
+        || ps.position_secs < 0.0
+        || (dur > 3.0 && ps.position_secs >= dur - 2.5)
+    {
         0.0
     } else {
         ps.position_secs
@@ -342,9 +341,10 @@ pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnap
     let dur = session
         .duration_secs
         .max(session.current_track.duration_secs as f64);
-    let pos = if !session.position_secs.is_finite() || session.position_secs < 0.0 {
-        0.0
-    } else if dur > 3.0 && session.position_secs >= dur - 2.5 {
+    let pos = if !session.position_secs.is_finite()
+        || session.position_secs < 0.0
+        || (dur > 3.0 && session.position_secs >= dur - 2.5)
+    {
         0.0
     } else {
         session.position_secs
@@ -373,7 +373,7 @@ pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnap
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_last_session, build_last_session_snapshot, PlaybackGeneration};
+    use super::{PlaybackGeneration, apply_last_session, build_last_session_snapshot};
     use crate::models::{PlayerStateSnapshot, TrackItem};
 
     fn make_track(i: usize) -> TrackItem {
@@ -411,15 +411,17 @@ mod tests {
     #[test]
     fn last_session_snapshot_windows_large_queue_and_restores_paused() {
         let queue: Vec<TrackItem> = (0..80).map(make_track).collect();
-        let mut ps = PlayerStateSnapshot::default();
-        ps.current_track = Some(queue[60].clone());
-        ps.is_playing = true;
-        ps.position_secs = 84.5;
-        ps.duration_secs = 200.0;
-        ps.queue = queue;
-        ps.queue_index = 60;
-        ps.repeat_mode = "all".into();
-        ps.shuffle = true;
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(queue[60].clone()),
+            is_playing: true,
+            position_secs: 84.5,
+            duration_secs: 200.0,
+            queue,
+            queue_index: 60,
+            repeat_mode: "all".into(),
+            shuffle: true,
+            ..Default::default()
+        };
 
         let snap = build_last_session_snapshot(&ps).expect("session snapshot");
         assert_eq!(snap.queue.len(), 50);

@@ -29,6 +29,7 @@ impl LyricsService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_lyrics(
         &self,
         http: &Client,
@@ -85,13 +86,7 @@ impl LyricsService {
                 }
                 LyricsProviderId::Ytmusic => {
                     ytmusic::fetch_ytmusic_lyrics(
-                        http,
-                        rp,
-                        video_id,
-                        title,
-                        artist,
-                        dnt_cfg,
-                        dnt_guard,
+                        http, rp, video_id, title, artist, dnt_cfg, dnt_guard,
                     )
                     .await
                 }

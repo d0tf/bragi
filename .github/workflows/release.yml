@@ -25,7 +25,7 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 12
+          version: 12.18.0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,19 +35,49 @@ jobs:
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
 
+      - name: Verify release tag matches manifest versions
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          $expected = $tag -replace '^v', ''
+          $pkgVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargoMatch = Get-Content src-tauri/Cargo.toml | Select-String -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $cargoVersion = if ($cargoMatch) { $cargoMatch.Matches.Groups[1].Value } else { '' }
+          $mismatches = @()
+          if ($pkgVersion -ne $expected) { $mismatches += "package.json ($pkgVersion)" }
+          if ($tauriVersion -ne $expected) { $mismatches += "src-tauri/tauri.conf.json ($tauriVersion)" }
+          if ($cargoVersion -ne $expected) { $mismatches += "src-tauri/Cargo.toml ($cargoVersion)" }
+          if ($mismatches.Count -gt 0) {
+            Write-Error "Release tag '$tag' (expected version '$expected') does not match: $($mismatches -join ', ')"
+            exit 1
+          }
+          Write-Host "Verified release tag '$tag' matches package.json, tauri.conf.json, and Cargo.toml ($expected)."
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Run verification tests before bundling
+        shell: pwsh
         run: |
+          pnpm build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Tauri Windows installers & publish GitHub Release
         uses: tauri-apps/tauri-action@v0
@@ -63,8 +93,8 @@ jobs:
             Download either the **NSIS `.exe`** installer or **`.msi`** package below.
 
             ### Highlights
-            - Pure-Rust adaptive Opus & AAC-LC audio engine with 64-bit 10-band parametric Biquad EQ
-            - Default-browser Google Sign-In stored securely in Windows Credential Manager (zero in-app browser)
-            - Synced Karaoke Lyrics (LRClib & YouTube Music), SponsorBlock, Precise Volume, Quality Changer, Discord Rich Presence, and Do Not Track
+            - Pure-Rust VISIONOS-first adaptive Opus & AAC-LC audio engine with 64-bit 10-band parametric Biquad EQ
+            - Isolated Ephemeral Sign-In + Cookie Fallback stored securely in Windows Credential Manager (zero full web-wrapper)
+            - Synced Karaoke Lyrics (LRClib & YouTube Music, with offline CJK romanization & optional muted ambient MV backdrop), SponsorBlock, Precise Volume, Quality Changer, Discord Rich Presence, and Do Not Track
           releaseDraft: false
           prerelease: false

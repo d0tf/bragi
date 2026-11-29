@@ -15,10 +15,7 @@ pub fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     }
 
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("bragi");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("bragi");
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
@@ -41,22 +38,18 @@ pub fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
+    #[default]
     SkaldDark,
     VellumLight,
 }
 
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::SkaldDark
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum QualityPreference {
+    #[default]
     Auto,
     Best,
     High,
@@ -64,51 +57,30 @@ pub enum QualityPreference {
     Low,
 }
 
-impl Default for QualityPreference {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CodecPreference {
+    #[default]
     Auto,
     Opus,
     Aac,
 }
 
-impl Default for CodecPreference {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum LyricsProviderId {
+    #[default]
     Lrclib,
     Ytmusic,
 }
 
-impl Default for LyricsProviderId {
-    fn default() -> Self {
-        Self::Lrclib
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DiscordStatusDisplay {
     App,
     Artist,
+    #[default]
     Title,
-}
-
-impl Default for DiscordStatusDisplay {
-    fn default() -> Self {
-        Self::Title
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -458,15 +430,14 @@ impl AppConfig {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         atomic_write_file(path, json.as_bytes())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{atomic_write_file, AppConfig};
+    use super::{AppConfig, atomic_write_file};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);

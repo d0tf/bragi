@@ -1,15 +1,15 @@
-use crate::auth::{build_web_remix_auth_headers, YTM_WEB_CLIENT_VERSION};
+use crate::auth::{YTM_WEB_CLIENT_VERSION, build_web_remix_auth_headers};
 use crate::config::{CodecPreference, DoNotTrackConfig, QualityChangerConfig, QualityPreference};
 use crate::models::{
     AudioStreamInfo, CollectionDetail, HomeShelf, LibraryData, ResolvedAudioStream,
     ResolvedVideoStream, ShelfItem, TrackItem,
 };
 use crate::plugins::do_not_track::DoNotTrackGuard;
-use reqwest::header::{RANGE, USER_AGENT};
 use reqwest::Client;
+use reqwest::header::{RANGE, USER_AGENT};
 use rustypipe::client::RustyPipe;
 use rustypipe::model::{AlbumType, AudioCodec, Thumbnail, TrackType};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -23,13 +23,13 @@ const YTM_REMOVE_LIKE_URL: &str =
 const TV_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const YT_PLAYER_GAPIS_URL: &str =
     "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false";
-const YT_VISITOR_ID_URL: &str =
-    "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+const YT_VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const YT_DATA_API_BASE: &str = "https://www.googleapis.com/youtube/v3";
 
 const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 const ANDROID_VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-const IOS_UA: &str = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const IOS_UA: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
 static VISITOR_DATA_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 
@@ -322,7 +322,11 @@ pub fn extract_tv_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
                 }
             }
 
-            for key in ["playlistVideoRenderer", "gridVideoRenderer", "videoRenderer"] {
+            for key in [
+                "playlistVideoRenderer",
+                "gridVideoRenderer",
+                "videoRenderer",
+            ] {
                 if let Some(vr) = map.get(key) {
                     if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
                         let title = extract_text(vr.get("title"));
@@ -423,7 +427,10 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                     }
                 }
             }
-            if let Some(pl) = map.get("gridPlaylistRenderer").or_else(|| map.get("playlistRenderer")) {
+            if let Some(pl) = map
+                .get("gridPlaylistRenderer")
+                .or_else(|| map.get("playlistRenderer"))
+            {
                 if let Some(pid) = pl.get("playlistId").and_then(|v| v.as_str()) {
                     let title = extract_text(pl.get("title"));
                     let count = extract_text(pl.get("videoCountText"));
@@ -436,7 +443,11 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                         out.push(ShelfItem {
                             id: pid.to_string(),
                             title,
-                            subtitle: if count.is_empty() { "Playlist".into() } else { count },
+                            subtitle: if count.is_empty() {
+                                "Playlist".into()
+                            } else {
+                                count
+                            },
                             thumbnail_url: thumb,
                             kind: "playlist".into(),
                             video_id: None,
@@ -467,7 +478,10 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
 }
 
 /// Official YouTube Data API v3: fetch user's playlists (`playlists?part=snippet,contentDetails&mine=true`).
-async fn fetch_data_api_playlists(http: &Client, access_token: &str) -> Result<Vec<ShelfItem>, String> {
+async fn fetch_data_api_playlists(
+    http: &Client,
+    access_token: &str,
+) -> Result<Vec<ShelfItem>, String> {
     let resp = http
         .get(format!(
             "{YT_DATA_API_BASE}/playlists?part=snippet,contentDetails&mine=true&maxResults=50"
@@ -549,7 +563,10 @@ async fn fetch_data_api_playlist_tracks(
 }
 
 /// Official YouTube Data API v3: fetch liked videos (`videos?part=snippet,contentDetails&myRating=like`).
-async fn fetch_data_api_liked_videos(http: &Client, access_token: &str) -> Result<Vec<TrackItem>, String> {
+async fn fetch_data_api_liked_videos(
+    http: &Client,
+    access_token: &str,
+) -> Result<Vec<TrackItem>, String> {
     let resp = http
         .get(format!(
             "{YT_DATA_API_BASE}/videos?part=snippet,contentDetails&myRating=like&maxResults=50"
@@ -626,10 +643,7 @@ pub fn parse_data_api_playlist_items(val: &Value) -> Vec<TrackItem> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if title.is_empty()
-                || title == "Deleted video"
-                || title == "Private video"
-            {
+            if title.is_empty() || title == "Deleted video" || title == "Private video" {
                 continue;
             }
             let artist = item
@@ -806,7 +820,11 @@ fn normalize_track_key(s: &str) -> String {
 pub fn dedupe_artist_tracks(tracks: Vec<TrackItem>) -> Vec<TrackItem> {
     fn metadata_score(t: &TrackItem) -> u8 {
         let mut score = 0u8;
-        if t.album.as_deref().map(|a| !a.trim().is_empty()).unwrap_or(false) {
+        if t.album
+            .as_deref()
+            .map(|a| !a.trim().is_empty())
+            .unwrap_or(false)
+        {
             score += 2;
         }
         if t.duration_secs > 0 {
@@ -985,9 +1003,8 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
     if duration_secs == 0 {
         if let Some(fixed) = row.get("fixedColumns").and_then(|v| v.as_array()) {
             for col in fixed {
-                let txt = extract_text(
-                    col.pointer("/musicResponsiveListItemFixedColumnRenderer/text"),
-                );
+                let txt =
+                    extract_text(col.pointer("/musicResponsiveListItemFixedColumnRenderer/text"));
                 let parsed = parse_duration_text(&txt);
                 if parsed > 0 {
                     duration_secs = parsed;
@@ -1263,7 +1280,11 @@ pub async fn fetch_home_shelves(
             shelves.push(HomeShelf {
                 title: "Listen Again".into(),
                 subtitle: Some("Recently played in Bragi".into()),
-                items: local_recent.iter().take(12).map(track_to_shelf_item).collect(),
+                items: local_recent
+                    .iter()
+                    .take(12)
+                    .map(track_to_shelf_item)
+                    .collect(),
             });
         }
 
@@ -1319,7 +1340,11 @@ pub async fn fetch_home_shelves(
                 shelves.push(HomeShelf {
                     title: "Listen Again".into(),
                     subtitle: Some("Recently played in Bragi".into()),
-                    items: local_recent.iter().take(12).map(track_to_shelf_item).collect(),
+                    items: local_recent
+                        .iter()
+                        .take(12)
+                        .map(track_to_shelf_item)
+                        .collect(),
                 });
             }
 
@@ -1360,7 +1385,11 @@ pub async fn fetch_home_shelves(
         shelves.push(HomeShelf {
             title: "Listen Again".into(),
             subtitle: Some("Recently played in Bragi".into()),
-            items: local_recent.iter().take(12).map(track_to_shelf_item).collect(),
+            items: local_recent
+                .iter()
+                .take(12)
+                .map(track_to_shelf_item)
+                .collect(),
         });
     }
 
@@ -1381,8 +1410,14 @@ pub async fn fetch_home_shelves(
 
 fn append_charts_and_new_releases(
     shelves: &mut Vec<HomeShelf>,
-    charts_res: Result<Result<rustypipe::model::MusicCharts, rustypipe::error::Error>, tokio::time::error::Elapsed>,
-    albums_res: Result<Result<Vec<rustypipe::model::AlbumItem>, rustypipe::error::Error>, tokio::time::error::Elapsed>,
+    charts_res: Result<
+        Result<rustypipe::model::MusicCharts, rustypipe::error::Error>,
+        tokio::time::error::Elapsed,
+    >,
+    albums_res: Result<
+        Result<Vec<rustypipe::model::AlbumItem>, rustypipe::error::Error>,
+        tokio::time::error::Elapsed,
+    >,
 ) {
     if let Ok(Ok(charts)) = charts_res {
         if !charts.top_tracks.is_empty() {
@@ -1565,7 +1600,9 @@ async fn fetch_web_remix_home(
                     continue;
                 };
                 let item_title = row
-                    .pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text")
+                    .pointer(
+                        "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/text",
+                    )
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -1696,7 +1733,10 @@ pub async fn search_collections(rp: &RustyPipe, query: &str) -> Result<Vec<Shelf
     let (artists_res, albums_res, playlists_res) = tokio::join!(
         timeout(Duration::from_secs(7), q.music_search_artists(query)),
         timeout(Duration::from_secs(7), q.music_search_albums(query)),
-        timeout(Duration::from_secs(7), q.music_search_playlists(query, true)),
+        timeout(
+            Duration::from_secs(7),
+            q.music_search_playlists(query, true)
+        ),
     );
 
     let mut items = Vec::new();
@@ -1754,14 +1794,16 @@ pub async fn search_collections(rp: &RustyPipe, query: &str) -> Result<Vec<Shelf
     Ok(items)
 }
 
-fn empty_collection_extras() -> (
+type CollectionExtras = (
     Option<String>,
     Option<u64>,
     Vec<ShelfItem>,
     Vec<ShelfItem>,
     Vec<ShelfItem>,
     Vec<ShelfItem>,
-) {
+);
+
+fn empty_collection_extras() -> CollectionExtras {
     (None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
 }
 
@@ -1795,7 +1837,9 @@ async fn fetch_web_remix_album_fallback(
     let header_thumb = header
         .and_then(|h| {
             h.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-                .or_else(|| h.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
+                .or_else(|| {
+                    h.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")
+                })
         })
         .map(best_json_thumbnail)
         .unwrap_or_default();
@@ -1874,7 +1918,8 @@ pub async fn get_collection(
                         .collect::<Vec<_>>()
                         .join(", ");
                     let cover = best_thumbnail(&album.cover);
-                    let mut tracks: Vec<TrackItem> = album.tracks.iter().map(map_rp_track).collect();
+                    let mut tracks: Vec<TrackItem> =
+                        album.tracks.iter().map(map_rp_track).collect();
                     for t in &mut tracks {
                         if t.thumbnail_url.is_empty() {
                             t.thumbnail_url = cover.clone();
@@ -1883,8 +1928,14 @@ pub async fn get_collection(
                             t.album = Some(album.name.clone());
                         }
                     }
-                    let (description, subscriber_count, albums, singles, playlists, similar_artists) =
-                        empty_collection_extras();
+                    let (
+                        description,
+                        subscriber_count,
+                        albums,
+                        singles,
+                        playlists,
+                        similar_artists,
+                    ) = empty_collection_extras();
                     return Ok(CollectionDetail {
                         id: album.id,
                         title: album.name,
@@ -1907,7 +1958,8 @@ pub async fn get_collection(
         }
         "artist" => {
             let q = rp.query();
-            if let Ok(Ok(artist)) = timeout(Duration::from_secs(8), q.music_artist(id, true)).await {
+            if let Ok(Ok(artist)) = timeout(Duration::from_secs(8), q.music_artist(id, true)).await
+            {
                 // 1. Fetch full clean audio-only Top Songs playlist when available (50-100+ songs with durations!)
                 let mut full_tracks: Vec<TrackItem> = Vec::new();
                 if let Some(ref pl_id) = artist.tracks_playlist_id {
@@ -1932,11 +1984,8 @@ pub async fn get_collection(
                         if let Ok(Ok(mut pl)) =
                             timeout(Duration::from_secs(6), q.music_playlist(clean_pl)).await
                         {
-                            let _ = timeout(
-                                Duration::from_secs(4),
-                                pl.tracks.extend_pages(&q, 1),
-                            )
-                            .await;
+                            let _ = timeout(Duration::from_secs(4), pl.tracks.extend_pages(&q, 1))
+                                .await;
                             full_tracks = pl.tracks.items.iter().map(map_rp_track).collect();
                         }
                     }
@@ -2054,12 +2103,17 @@ pub async fn get_collection(
 
             // Fallback: direct WEB_REMIX browse for artist channel pages
             if is_valid_youtube_id(id) {
-                if let Ok(val) = web_remix_browse(http, ytm_cookie, Some(id), None, None, None).await
+                if let Ok(val) =
+                    web_remix_browse(http, ytm_cookie, Some(id), None, None, None).await
                 {
                     let title = val
                         .pointer("/header/musicImmersiveHeaderRenderer/title/runs/0/text")
-                        .or_else(|| val.pointer("/header/musicVisualHeaderRenderer/title/runs/0/text"))
-                        .or_else(|| val.pointer("/header/musicDetailHeaderRenderer/title/runs/0/text"))
+                        .or_else(|| {
+                            val.pointer("/header/musicVisualHeaderRenderer/title/runs/0/text")
+                        })
+                        .or_else(|| {
+                            val.pointer("/header/musicDetailHeaderRenderer/title/runs/0/text")
+                        })
                         .and_then(|v| v.as_str())
                         .unwrap_or("Artist")
                         .to_string();
@@ -2085,8 +2139,14 @@ pub async fn get_collection(
                         header_thumb
                     };
                     if !tracks.is_empty() || title != "Artist" {
-                        let (description, subscriber_count, albums, singles, playlists, similar_artists) =
-                            empty_collection_extras();
+                        let (
+                            description,
+                            subscriber_count,
+                            albums,
+                            singles,
+                            playlists,
+                            similar_artists,
+                        ) = empty_collection_extras();
                         return Ok(CollectionDetail {
                             id: id.to_string(),
                             title,
@@ -2123,8 +2183,14 @@ pub async fn get_collection(
                         let thumb = thumb_opt
                             .or_else(|| tracks.first().map(|t| t.thumbnail_url.clone()))
                             .unwrap_or_default();
-                        let (description, subscriber_count, albums, singles, playlists, similar_artists) =
-                            empty_collection_extras();
+                        let (
+                            description,
+                            subscriber_count,
+                            albums,
+                            singles,
+                            playlists,
+                            similar_artists,
+                        ) = empty_collection_extras();
                         return Ok(CollectionDetail {
                             id: clean_id.to_string(),
                             title: title_opt.unwrap_or_else(|| {
@@ -2158,8 +2224,14 @@ pub async fn get_collection(
                         .as_ref()
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "Playlist".into());
-                    let (description, subscriber_count, albums, singles, playlists, similar_artists) =
-                        empty_collection_extras();
+                    let (
+                        description,
+                        subscriber_count,
+                        albums,
+                        singles,
+                        playlists,
+                        similar_artists,
+                    ) = empty_collection_extras();
                     return Ok(CollectionDetail {
                         id: pl.id,
                         title: pl.name,
@@ -2196,8 +2268,14 @@ pub async fn get_collection(
                             .first()
                             .map(|t| t.thumbnail_url.clone())
                             .unwrap_or_default();
-                        let (description, subscriber_count, albums, singles, playlists, similar_artists) =
-                            empty_collection_extras();
+                        let (
+                            description,
+                            subscriber_count,
+                            albums,
+                            singles,
+                            playlists,
+                            similar_artists,
+                        ) = empty_collection_extras();
                         return Ok(CollectionDetail {
                             id: clean_id.to_string(),
                             title: if clean_id == "LM" {
@@ -2505,7 +2583,8 @@ pub async fn fetch_library(
         && parts.history.is_empty()
     {
         let detail = if parts.diagnostics.is_empty() {
-            "No playlists, liked songs, or history items were returned for this Google account.".into()
+            "No playlists, liked songs, or history items were returned for this Google account."
+                .into()
         } else {
             format!(
                 "Google restricted OAuth library sync for this account ({}). Sign out and sign in with YouTube Music for direct sync.",
@@ -2672,7 +2751,11 @@ pub fn parse_innertube_player_audio_streams(
     let mut he_aac_fallback = Vec::new();
 
     for f in formats {
-        let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) else {
+        let Some(url) = f
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.is_empty())
+        else {
             continue;
         };
         let Some(mime) = f.get("mimeType").and_then(|v| v.as_str()) else {
@@ -2690,17 +2773,28 @@ pub fn parse_innertube_player_audio_streams(
         let is_he_aac = mime.contains("mp4a.40.5");
 
         let codec_str = if is_opus { "OPUS" } else { "AAC" };
-        let avg_br = f.get("averageBitrate").and_then(|v| v.as_u64()).unwrap_or(0);
+        let avg_br = f
+            .get("averageBitrate")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let max_br = f.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(0);
         let bitrate_kbps = ((avg_br.max(max_br) / 1000) as u32).max(32);
         let sample_rate = f
             .get("audioSampleRate")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<u32>().ok()).or_else(|| v.as_u64().map(|n| n as u32)))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .or_else(|| v.as_u64().map(|n| n as u32))
+            })
             .unwrap_or(if is_opus { 48_000 } else { 44_100 });
         let itag = f.get("itag").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let content_length = f
             .get("contentLength")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
             .unwrap_or(0);
         let format_dur_secs = f
             .get("approxDurationMs")
@@ -2768,7 +2862,11 @@ pub fn parse_innertube_player_video_streams(
 
     let mut scored: Vec<((u32, u64), ResolvedVideoStream)> = Vec::new();
     for f in formats {
-        let Some(url) = f.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) else {
+        let Some(url) = f
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.is_empty())
+        else {
             continue;
         };
         let Some(mime) = f.get("mimeType").and_then(|v| v.as_str()) else {
@@ -2870,8 +2968,7 @@ pub fn extract_next_counterpart_video_id(val: &Value, video_id: &str) -> (Option
         match v {
             Value::Object(map) => {
                 if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
-                    let primary = wrapper
-                        .pointer("/primaryRenderer/playlistPanelVideoRenderer");
+                    let primary = wrapper.pointer("/primaryRenderer/playlistPanelVideoRenderer");
                     let primary_id = primary
                         .and_then(|p| p.get("videoId"))
                         .and_then(|s| s.as_str());
@@ -3007,7 +3104,10 @@ fn title_matches_mv(candidate_title: &str, core_title: &str, raw_title: &str) ->
         return true;
     }
     // Check significant words (len >= 3) overlap for bilingual / decorated MV titles
-    let core_words: Vec<&str> = core.split_whitespace().filter(|w| w.chars().count() >= 3).collect();
+    let core_words: Vec<&str> = core
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
     !core_words.is_empty() && core_words.iter().all(|w| cand.contains(w))
 }
 
@@ -3015,6 +3115,7 @@ fn title_matches_mv(candidate_title: &str, core_title: &str, raw_title: &str) ->
 /// 1. Native YouTube Music Song->Video `counterpart` link (`/youtubei/v1/next`)
 /// 2. Cleaned-title YouTube Music Video search (`music_search_videos`)
 /// 3. General YouTube Official MV search (`rp.query().search`)
+///
 /// Never streams static album-cover `ATV` MP4s when no real MV exists.
 pub async fn resolve_ambient_video_stream(
     http: &Client,
@@ -3249,7 +3350,7 @@ async fn select_verified_stream(
     if tier_streams.is_empty() {
         return None;
     }
-    tier_streams.sort_by(|a, b| b.info.bitrate_kbps.cmp(&a.info.bitrate_kbps));
+    tier_streams.sort_by_key(|a| std::cmp::Reverse(a.info.bitrate_kbps));
     let available_infos: Vec<AudioStreamInfo> =
         tier_streams.iter().map(|c| c.info.clone()).collect();
 
@@ -3279,6 +3380,7 @@ async fn select_verified_stream(
 /// 4. Direct InnerTube `IOS` 20.10 + `visitorData`
 /// 5. `rustypipe` unauthenticated → authenticated fallback
 /// 6. Optional `yt-dlp` fallback (only if enabled and installed)
+///
 /// Every tier runs a 4 KB tail-range pre-flight check so 403-gated streams automatically fall through.
 pub async fn resolve_audio_streams(
     http: &Client,
@@ -3297,12 +3399,9 @@ pub async fn resolve_audio_streams(
         InnertubePlayerClient::Ios,
     ] {
         if let Ok(tier_streams) =
-            resolve_via_innertube_client(http, video_id, client_kind, visitor_data.as_deref())
-                .await
+            resolve_via_innertube_client(http, video_id, client_kind, visitor_data.as_deref()).await
         {
-            if let Some(verified) =
-                select_verified_stream(http, tier_streams, quality_cfg).await
-            {
+            if let Some(verified) = select_verified_stream(http, tier_streams, quality_cfg).await {
                 return Ok(verified);
             }
         }
@@ -3352,9 +3451,7 @@ pub async fn resolve_audio_streams(
                     duration_secs: rp_dur,
                 });
             }
-            if let Some(verified) =
-                select_verified_stream(http, rp_candidates, quality_cfg).await
-            {
+            if let Some(verified) = select_verified_stream(http, rp_candidates, quality_cfg).await {
                 return Ok(verified);
             }
         }
@@ -3365,7 +3462,7 @@ pub async fn resolve_audio_streams(
         if let Ok(mut fallback_streams) =
             resolve_via_yt_dlp(video_id, &quality_cfg.yt_dlp_path).await
         {
-            fallback_streams.sort_by(|a, b| b.info.bitrate_kbps.cmp(&a.info.bitrate_kbps));
+            fallback_streams.sort_by_key(|a| std::cmp::Reverse(a.info.bitrate_kbps));
             let available_infos: Vec<AudioStreamInfo> =
                 fallback_streams.iter().map(|c| c.info.clone()).collect();
             if let Some(chosen) = pick_preferred_stream(&fallback_streams, quality_cfg) {
@@ -3460,10 +3557,7 @@ async fn resolve_via_yt_dlp(
         .and_then(|v| v.as_array())
         .ok_or_else(|| "no formats in yt-dlp output".to_string())?;
 
-    let yt_dlp_dur = json
-        .get("duration")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
+    let yt_dlp_dur = json.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let mut out = Vec::new();
     for f in formats {
         let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
@@ -3503,7 +3597,11 @@ async fn resolve_via_yt_dlp(
                 itag,
                 codec: codec_label.into(),
                 bitrate_kbps: abr.max(32),
-                sample_rate: if codec_label == "OPUS" { 48_000 } else { 44_100 },
+                sample_rate: if codec_label == "OPUS" {
+                    48_000
+                } else {
+                    44_100
+                },
                 quality_label: format!("{codec_label} • {} kbps (yt-dlp)", abr.max(32)),
                 source: "yt-dlp".into(),
             },
@@ -3683,17 +3781,23 @@ mod tests {
         };
 
         assert_eq!(
-            pick_preferred_stream(&candidates, &cfg(QualityPreference::Best, CodecPreference::Auto))
-                .unwrap()
-                .info
-                .itag,
+            pick_preferred_stream(
+                &candidates,
+                &cfg(QualityPreference::Best, CodecPreference::Auto)
+            )
+            .unwrap()
+            .info
+            .itag,
             251
         );
         assert_eq!(
-            pick_preferred_stream(&candidates, &cfg(QualityPreference::High, CodecPreference::Auto))
-                .unwrap()
-                .info
-                .itag,
+            pick_preferred_stream(
+                &candidates,
+                &cfg(QualityPreference::High, CodecPreference::Auto)
+            )
+            .unwrap()
+            .info
+            .itag,
             250
         );
         assert_eq!(
@@ -3707,51 +3811,65 @@ mod tests {
             140
         );
         assert_eq!(
-            pick_preferred_stream(&candidates, &cfg(QualityPreference::Low, CodecPreference::Auto))
-                .unwrap()
-                .info
-                .itag,
+            pick_preferred_stream(
+                &candidates,
+                &cfg(QualityPreference::Low, CodecPreference::Auto)
+            )
+            .unwrap()
+            .info
+            .itag,
             249
         );
 
         assert_eq!(
-            pick_preferred_stream(&candidates, &cfg(QualityPreference::Best, CodecPreference::Opus))
-                .unwrap()
-                .info
-                .itag,
+            pick_preferred_stream(
+                &candidates,
+                &cfg(QualityPreference::Best, CodecPreference::Opus)
+            )
+            .unwrap()
+            .info
+            .itag,
             251
         );
         assert_eq!(
-            pick_preferred_stream(&candidates, &cfg(QualityPreference::Best, CodecPreference::Aac))
-                .unwrap()
-                .info
-                .itag,
+            pick_preferred_stream(
+                &candidates,
+                &cfg(QualityPreference::Best, CodecPreference::Aac)
+            )
+            .unwrap()
+            .info
+            .itag,
             141
         );
         assert_eq!(
-            pick_preferred_stream(&candidates, &cfg(QualityPreference::Low, CodecPreference::Aac))
-                .unwrap()
-                .info
-                .itag,
+            pick_preferred_stream(
+                &candidates,
+                &cfg(QualityPreference::Low, CodecPreference::Aac)
+            )
+            .unwrap()
+            .info
+            .itag,
             140
         );
 
         // Falls back to remaining candidates when preferred codec is absent.
         let opus_only = vec![make_stream(251, "OPUS", 256), make_stream(249, "OPUS", 64)];
         assert_eq!(
-            pick_preferred_stream(&opus_only, &cfg(QualityPreference::Best, CodecPreference::Aac))
-                .unwrap()
-                .info
-                .itag,
+            pick_preferred_stream(
+                &opus_only,
+                &cfg(QualityPreference::Best, CodecPreference::Aac)
+            )
+            .unwrap()
+            .info
+            .itag,
             251
         );
 
         // Empty slice returns None rather than panicking.
-        assert!(pick_preferred_stream(
-            &[],
-            &cfg(QualityPreference::Best, CodecPreference::Auto)
-        )
-        .is_none());
+        assert!(
+            pick_preferred_stream(&[], &cfg(QualityPreference::Best, CodecPreference::Auto))
+                .is_none()
+        );
     }
 
     #[test]
@@ -3907,7 +4025,10 @@ mod tests {
         assert_eq!(tracks[0].video_id, "dHq_AS62ioY");
         assert_eq!(tracks[0].title, "NITROUS");
         assert_eq!(tracks[0].artist, "Joji");
-        assert_eq!(tracks[0].artist_id.as_deref(), Some("UCFl7yKfcRcBxZN0sr98s0Xw"));
+        assert_eq!(
+            tracks[0].artist_id.as_deref(),
+            Some("UCFl7yKfcRcBxZN0sr98s0Xw")
+        );
         assert_eq!(tracks[0].album.as_deref(), Some("Nectar"));
         assert_eq!(tracks[0].album_id.as_deref(), Some("MPREb_123"));
         assert_eq!(tracks[0].duration_secs, 132);
@@ -3963,9 +4084,13 @@ mod tests {
     #[test]
     fn builds_like_request_body_and_rejects_invalid_video_id() {
         let body = build_like_request_body("dQw4w9WgXcQ").expect("valid ID should succeed");
-        assert_eq!(body.pointer("/target/videoId").and_then(|v| v.as_str()), Some("dQw4w9WgXcQ"));
         assert_eq!(
-            body.pointer("/context/client/clientName").and_then(|v| v.as_str()),
+            body.pointer("/target/videoId").and_then(|v| v.as_str()),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            body.pointer("/context/client/clientName")
+                .and_then(|v| v.as_str()),
             Some("WEB_REMIX")
         );
         assert!(build_like_request_body("bad/id?x=1").is_err());

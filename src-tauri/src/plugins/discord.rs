@@ -1,8 +1,8 @@
 use crate::config::{DiscordConfig, DiscordStatusDisplay};
 use crate::models::TrackItem;
-use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity};
 use parking_lot::Mutex;
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 

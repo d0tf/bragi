@@ -48,10 +48,10 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
     lines.sort_by_key(|l| l.time_ms);
 
     // Apply offset and compute line durations + word end timestamps
-    for i in 0..lines.len() {
-        let shifted = (lines[i].time_ms as i64 + offset_ms).max(0) as u64;
-        lines[i].time_ms = shifted;
-        for w in &mut lines[i].words {
+    for line in &mut lines {
+        let shifted = (line.time_ms as i64 + offset_ms).max(0) as u64;
+        line.time_ms = shifted;
+        for w in &mut line.words {
             w.time_ms = (w.time_ms as i64 + offset_ms).max(0) as u64;
         }
     }
@@ -94,7 +94,10 @@ fn strip_leading_bracket_timestamp(input: &str) -> Option<(u64, &str)> {
 fn parse_timestamp_str(s: &str) -> Option<u64> {
     let (min_str, sec_part) = s.split_once(':')?;
     let minutes: u64 = min_str.trim().parse().ok()?;
-    let (sec_str, frac_str) = match sec_part.split_once('.').or_else(|| sec_part.split_once(':')) {
+    let (sec_str, frac_str) = match sec_part
+        .split_once('.')
+        .or_else(|| sec_part.split_once(':'))
+    {
         Some((a, b)) => (a, b),
         None => (sec_part, "0"),
     };

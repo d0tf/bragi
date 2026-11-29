@@ -88,7 +88,11 @@ impl HttpRangeMediaSource {
             self.chunk_order.push(chunk_idx);
         }
 
-        Ok(self.chunks.get(&chunk_idx).map(|v| v.as_slice()).unwrap_or(&[]))
+        Ok(self
+            .chunks
+            .get(&chunk_idx)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]))
     }
 }
 
@@ -97,15 +101,13 @@ fn validate_range_status(status: u16, start: u64) -> io::Result<()> {
         return Ok(());
     }
     if start > 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("Upstream ignored Range header at offset {start} (HTTP {status})"),
-        ));
+        return Err(io::Error::other(format!(
+            "Upstream ignored Range header at offset {start} (HTTP {status})"
+        )));
     }
-    Err(io::Error::new(
-        io::ErrorKind::Other,
-        format!("HTTP status {status} for audio range"),
-    ))
+    Err(io::Error::other(format!(
+        "HTTP status {status} for audio range"
+    )))
 }
 
 fn fetch_range(
@@ -132,7 +134,7 @@ fn fetch_range(
         let mut resp = req
             .send()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("HTTP range error: {e}")))?;
+            .map_err(|e| io::Error::other(format!("HTTP range error: {e}")))?;
 
         let status = resp.status().as_u16();
         validate_range_status(status, start)?;
@@ -163,10 +165,7 @@ fn fetch_range(
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Other,
-                            format!("HTTP body error: {e}"),
-                        ));
+                        return Err(io::Error::other(format!("HTTP body error: {e}")));
                     }
                 }
             }
@@ -174,9 +173,7 @@ fn fetch_range(
         } else {
             resp.bytes()
                 .await
-                .map_err(|e| {
-                    io::Error::new(io::ErrorKind::Other, format!("HTTP body error: {e}"))
-                })?
+                .map_err(|e| io::Error::other(format!("HTTP body error: {e}")))?
                 .to_vec()
         };
 
@@ -262,7 +259,10 @@ mod tests {
 
     fn synthetic_buffer(len: usize) -> Vec<u8> {
         (0..len)
-            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8).wrapping_mul(17) ^ (i >> 16).wrapping_mul(7)) & 0xFF) as u8)
+            .map(|i| {
+                ((i.wrapping_mul(31) ^ (i >> 8).wrapping_mul(17) ^ (i >> 16).wrapping_mul(7))
+                    & 0xFF) as u8
+            })
             .collect()
     }
 
@@ -370,14 +370,9 @@ mod tests {
         let addr = spawn_range_server(&rt, Arc::clone(&expected));
         let url = format!("http://{addr}/audio.webm");
 
-        let mut source = HttpRangeMediaSource::open(
-            url,
-            0,
-            None,
-            loopback_client(),
-            rt.handle().clone(),
-        )
-        .expect("open range source");
+        let mut source =
+            HttpRangeMediaSource::open(url, 0, None, loopback_client(), rt.handle().clone())
+                .expect("open range source");
 
         assert!(source.is_seekable());
         assert_eq!(source.byte_len(), Some(total as u64));
@@ -424,14 +419,9 @@ mod tests {
         let addr = spawn_range_server(&rt, expected);
         let url = format!("http://{addr}/audio.webm");
 
-        let mut source = HttpRangeMediaSource::open(
-            url,
-            4096,
-            None,
-            loopback_client(),
-            rt.handle().clone(),
-        )
-        .expect("open range source");
+        let mut source =
+            HttpRangeMediaSource::open(url, 4096, None, loopback_client(), rt.handle().clone())
+                .expect("open range source");
 
         let err = source.seek(SeekFrom::Current(-1)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -443,13 +433,7 @@ mod tests {
         let addr = spawn_status_server(&rt, "403 Forbidden");
         let url = format!("http://{addr}/forbidden.webm");
 
-        let res = HttpRangeMediaSource::open(
-            url,
-            0,
-            None,
-            loopback_client(),
-            rt.handle().clone(),
-        );
+        let res = HttpRangeMediaSource::open(url, 0, None, loopback_client(), rt.handle().clone());
         assert!(res.is_err());
     }
 
@@ -541,18 +525,18 @@ mod tests {
         });
 
         let url = format!("http://{addr}/full-200.webm");
-        let mut source = HttpRangeMediaSource::open(
-            url,
-            0,
-            None,
-            loopback_client(),
-            rt.handle().clone(),
-        )
-        .expect("chunk 0 should accept 200 OK");
+        let mut source =
+            HttpRangeMediaSource::open(url, 0, None, loopback_client(), rt.handle().clone())
+                .expect("chunk 0 should accept 200 OK");
         assert_eq!(source.byte_len(), Some(total as u64));
-        assert_eq!(source.chunks.get(&0).map(|c| c.len()), Some(CHUNK_SIZE as usize));
+        assert_eq!(
+            source.chunks.get(&0).map(|c| c.len()),
+            Some(CHUNK_SIZE as usize)
+        );
 
-        source.seek(SeekFrom::Start(CHUNK_SIZE)).expect("seek to chunk 1");
+        source
+            .seek(SeekFrom::Start(CHUNK_SIZE))
+            .expect("seek to chunk 1");
         let mut buf = [0u8; 16];
         let err = source.read(&mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);

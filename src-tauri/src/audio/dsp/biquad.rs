@@ -28,7 +28,13 @@ impl BiquadCoeffs {
     }
 
     /// Robert Bristow-Johnson Audio EQ Cookbook formulas in f64 precision.
-    pub fn design(filter_type: FilterType, sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+    pub fn design(
+        filter_type: FilterType,
+        sample_rate: f64,
+        freq_hz: f64,
+        q: f64,
+        gain_db: f64,
+    ) -> Self {
         if gain_db.abs() < 1e-4 || sample_rate <= 0.0 {
             return Self::identity();
         }
@@ -99,8 +105,8 @@ impl BiquadCoeffs {
         let den_re = 1.0 + self.a1 * cos1 + self.a2 * cos2;
         let den_im = -(self.a1 * sin1 + self.a2 * sin2);
 
-        let mag_sq = (num_re * num_re + num_im * num_im)
-            / (den_re * den_re + den_im * den_im).max(1e-24);
+        let mag_sq =
+            (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im).max(1e-24);
         10.0 * mag_sq.max(1e-24).log10()
     }
 }
@@ -178,7 +184,13 @@ mod tests {
     #[test]
     fn identity_filter_is_bit_transparent() {
         let mut f = SmoothStereoBiquad::new(48_000.0);
-        f.set_target(BiquadCoeffs::design(FilterType::Peaking, 48_000.0, 1000.0, 1.414, 0.0));
+        f.set_target(BiquadCoeffs::design(
+            FilterType::Peaking,
+            48_000.0,
+            1000.0,
+            1.414,
+            0.0,
+        ));
         f.snap_to_target();
         let (l, r) = f.process_stereo(0.42, -0.73);
         assert!((l - 0.42).abs() < 1e-12);

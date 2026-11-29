@@ -3,7 +3,7 @@ use crate::models::{LyricLine, LyricsResult};
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const YTM_NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const YTM_BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
@@ -20,7 +20,9 @@ pub async fn fetch_ytmusic_lyrics(
     dnt_guard: &DoNotTrackGuard,
 ) -> Option<LyricsResult> {
     // 1. Try direct Android Music InnerTube timed lyrics (supports cueRange timestamps)
-    if let Some(res) = fetch_timed_innertube_lyrics(http, video_id, title, artist, dnt_cfg, dnt_guard).await {
+    if let Some(res) =
+        fetch_timed_innertube_lyrics(http, video_id, title, artist, dnt_cfg, dnt_guard).await
+    {
         return Some(res);
     }
 

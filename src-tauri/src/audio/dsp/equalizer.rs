@@ -145,10 +145,12 @@ mod tests {
 
     #[test]
     fn bass_boost_increases_64hz_rms_without_affecting_8khz() {
-        let mut cfg = EqualizerConfig::default();
-        cfg.auto_preamp = false;
-        cfg.limiter_enabled = false;
-        cfg.bands = build_bands_from_gains([0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let cfg = EqualizerConfig {
+            auto_preamp: false,
+            limiter_enabled: false,
+            bands: build_bands_from_gains([0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
 
         let sr = 48_000.0;
         let mut eq_low = EqualizerDsp::new(sr, &cfg);
@@ -175,16 +177,24 @@ mod tests {
 
         let low_gain_db = 10.0 * (low_out_sq / low_in_sq).log10();
         let hi_gain_db = 10.0 * (hi_out_sq / hi_in_sq).log10();
-        assert!((low_gain_db - 9.0).abs() < 0.6, "expected ~9dB, got {low_gain_db}");
-        assert!(hi_gain_db.abs() < 0.3, "expected ~0dB at 8kHz, got {hi_gain_db}");
+        assert!(
+            (low_gain_db - 9.0).abs() < 0.6,
+            "expected ~9dB, got {low_gain_db}"
+        );
+        assert!(
+            hi_gain_db.abs() < 0.3,
+            "expected ~0dB at 8kHz, got {hi_gain_db}"
+        );
     }
 
     #[test]
     fn limiter_prevents_hard_clipping_under_heavy_overdrive() {
-        let mut cfg = EqualizerConfig::default();
-        cfg.auto_preamp = false;
-        cfg.preamp_db = 12.0;
-        cfg.limiter_enabled = true;
+        let cfg = EqualizerConfig {
+            auto_preamp: false,
+            preamp_db: 12.0,
+            limiter_enabled: true,
+            ..Default::default()
+        };
         let mut eq = EqualizerDsp::new(48_000.0, &cfg);
         let (l, r) = eq.process_stereo(0.85, -0.95);
         assert!(l.abs() < 0.996);
@@ -193,9 +203,11 @@ mod tests {
 
     #[test]
     fn bypass_returns_bit_identical_samples() {
-        let mut cfg = EqualizerConfig::default();
-        cfg.bypass = true;
-        cfg.preamp_db = 12.0;
+        let cfg = EqualizerConfig {
+            bypass: true,
+            preamp_db: 12.0,
+            ..Default::default()
+        };
         let mut eq = EqualizerDsp::new(48_000.0, &cfg);
         let (l, r) = eq.process_stereo(0.123456, -0.654321);
         assert_eq!(l, 0.123456);
