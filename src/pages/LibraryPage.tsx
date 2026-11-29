@@ -25,7 +25,8 @@ type LibraryFilter = 'all' | 'playlists' | 'liked' | 'history';
 
 export function LibraryPage() {
   const auth = useAppStore((s) => s.auth);
-  const player = useAppStore((s) => s.player);
+  const currentVideoId = useAppStore((s) => s.player.current_track?.video_id ?? null);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
   const data = useAppStore((s) => s.libraryData);
   const loading = useAppStore((s) => s.libraryLoading);
   const loadLibrary = useAppStore((s) => s.loadLibrary);
@@ -181,8 +182,8 @@ export function LibraryPage() {
               </div>
               <TrackTableCard
                 tracks={filter === 'all' ? data.liked_tracks.slice(0, 12) : data.liked_tracks}
-                currentVideoId={player.current_track?.video_id ?? null}
-                isPlaying={player.is_playing}
+                currentVideoId={currentVideoId}
+                isPlaying={isPlaying}
                 onSelect={(t, idx) => void playTrack(t, data.liked_tracks, idx)}
                 onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
               />
@@ -214,8 +215,8 @@ export function LibraryPage() {
               </div>
               <TrackTableCard
                 tracks={filter === 'all' ? data.history.slice(0, 12) : data.history}
-                currentVideoId={player.current_track?.video_id ?? null}
-                isPlaying={player.is_playing}
+                currentVideoId={currentVideoId}
+                isPlaying={isPlaying}
                 onSelect={(t, idx) => void playTrack(t, data.history, idx)}
                 onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
               />
@@ -234,8 +235,8 @@ export function LibraryPage() {
               ) : (
                 <TrackTableCard
                   tracks={data.local_recent}
-                  currentVideoId={player.current_track?.video_id ?? null}
-                  isPlaying={player.is_playing}
+                  currentVideoId={currentVideoId}
+                  isPlaying={isPlaying}
                   onSelect={(t, idx) => void playTrack(t, data.local_recent, idx)}
                   onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
                 />

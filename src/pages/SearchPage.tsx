@@ -20,7 +20,8 @@ export function SearchPage() {
   const searchCache = useAppStore((s) => s.searchCache);
   const cacheSearchResults = useAppStore((s) => s.cacheSearchResults);
   const addRecentSearch = useAppStore((s) => s.addRecentSearch);
-  const player = useAppStore((s) => s.player);
+  const currentVideoId = useAppStore((s) => s.player.current_track?.video_id ?? null);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
   const playTrack = useAppStore((s) => s.playTrack);
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
@@ -173,8 +174,8 @@ export function SearchPage() {
                       <PlayButton
                         size="md"
                         playing={
-                          player.current_track?.video_id === topTrack.video_id &&
-                          player.is_playing
+                          currentVideoId === topTrack.video_id &&
+                          isPlaying
                         }
                         label={`Play ${topTrack.title}`}
                         onClick={() => void playTrack(topTrack, tracks, 0)}
@@ -219,7 +220,7 @@ export function SearchPage() {
                 <Card padding="sm" className="space-y-0.5">
                   <TrackListHeader />
                   {tracks.slice(0, 12).map((track, idx) => {
-                    const isCurrent = player.current_track?.video_id === track.video_id;
+                    const isCurrent = currentVideoId === track.video_id;
                     return (
                       <TrackRow
                         key={`${track.video_id}-${idx}`}
@@ -230,7 +231,7 @@ export function SearchPage() {
                         durationSecs={track.duration_secs}
                         thumbnailUrl={track.thumbnail_url}
                         playing={isCurrent}
-                        paused={!player.is_playing}
+                        paused={!isPlaying}
                         onClick={() => void playTrack(track, tracks, idx)}
                         onArtistClick={() => void openArtist(track.artist, track.artist_id)}
                       />

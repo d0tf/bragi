@@ -45,7 +45,9 @@ export function HomePage() {
   const homeLoading = useAppStore((s) => s.homeLoading);
   const libraryData = useAppStore((s) => s.libraryData);
   const auth = useAppStore((s) => s.auth);
-  const player = useAppStore((s) => s.player);
+  const currentTrack = useAppStore((s) => s.player.current_track);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
+  const isBuffering = useAppStore((s) => s.player.is_buffering);
 
   const loadHome = useAppStore((s) => s.loadHome);
   const loadLibrary = useAppStore((s) => s.loadLibrary);
@@ -69,11 +71,11 @@ export function HomePage() {
   }, [menuOpen]);
 
   const resumeTrack = useMemo<TrackItem | null>(() => {
-    if (player.current_track) return player.current_track;
+    if (currentTrack) return currentTrack;
     if (libraryData?.local_recent[0]) return libraryData.local_recent[0];
     if (libraryData?.history[0]) return libraryData.history[0];
     return null;
-  }, [player.current_track, libraryData]);
+  }, [currentTrack, libraryData]);
 
   const handleShelfItemClick = (item: ShelfItem) => {
     if (item.kind === 'track' && item.video_id) {
@@ -93,7 +95,7 @@ export function HomePage() {
       : baseGreeting;
 
   const isResumeCurrent =
-    Boolean(resumeTrack) && player.current_track?.video_id === resumeTrack?.video_id;
+    Boolean(resumeTrack) && currentTrack?.video_id === resumeTrack?.video_id;
 
   return (
     <div className="p-8 max-w-[1280px] mx-auto space-y-8 pb-12">
@@ -183,9 +185,9 @@ export function HomePage() {
                 </div>
                 <PlayButton
                   size="sm"
-                  playing={isResumeCurrent && player.is_playing}
-                  loading={isResumeCurrent && player.is_buffering}
-                  label={isResumeCurrent && player.is_playing ? 'Pause' : `Play ${resumeTrack.title}`}
+                  playing={isResumeCurrent && isPlaying}
+                  loading={isResumeCurrent && isBuffering}
+                  label={isResumeCurrent && isPlaying ? 'Pause' : `Play ${resumeTrack.title}`}
                   onClick={() => {
                     if (isResumeCurrent) {
                       void togglePlayPause();
@@ -227,8 +229,8 @@ export function HomePage() {
               key={`${shelf.title}-${sIdx}`}
               shelf={shelf}
               quickPicks={sIdx === 0 && shelf.items.every((i) => i.kind === 'track')}
-              currentVideoId={player.current_track?.video_id ?? null}
-              isPlaying={player.is_playing}
+              currentVideoId={currentTrack?.video_id ?? null}
+              isPlaying={isPlaying}
               onSelect={handleShelfItemClick}
               onArtistClick={(name, id) => void openArtist(name, id)}
               onPlayAll={(tracks) => {

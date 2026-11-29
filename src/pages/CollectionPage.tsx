@@ -24,7 +24,8 @@ const SHELF_INITIAL_ITEMS = 6;
 export function CollectionPage() {
   const activeCollection = useAppStore((s) => s.activeCollection);
   const collectionLoading = useAppStore((s) => s.collectionLoading);
-  const player = useAppStore((s) => s.player);
+  const currentVideoId = useAppStore((s) => s.player.current_track?.video_id ?? null);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
   const navigateBack = useAppStore((s) => s.navigateBack);
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
@@ -240,7 +241,7 @@ export function CollectionPage() {
           <Card padding="sm" className="space-y-0.5">
             <TrackListHeader showAlbum={hasAlbumsColumn} showDuration={hasDurations} />
             {visibleTracks.map((track, idx) => {
-              const isCurrent = player.current_track?.video_id === track.video_id;
+              const isCurrent = currentVideoId === track.video_id;
               return (
                 <TrackRow
                   key={`${track.video_id}-${idx}`}
@@ -251,7 +252,7 @@ export function CollectionPage() {
                   durationSecs={track.duration_secs}
                   thumbnailUrl={track.thumbnail_url}
                   playing={isCurrent}
-                  paused={!player.is_playing}
+                  paused={!isPlaying}
                   showAlbum={hasAlbumsColumn}
                   showDuration={hasDurations}
                   onClick={() => void playTrack(track, activeCollection.tracks, idx)}

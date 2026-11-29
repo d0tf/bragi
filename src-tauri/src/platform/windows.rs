@@ -2,6 +2,7 @@ use crate::audio::engine::AudioCommand;
 use crate::state::SharedAppState;
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -293,8 +294,14 @@ pub fn toggle_main_window(app: &AppHandle) {
         let visible = win.is_visible().unwrap_or(true);
         if visible {
             let _ = win.hide();
+            if let Some(st) = app.try_state::<SharedAppState>() {
+                st.window_visible.store(false, Ordering::Relaxed);
+            }
         } else {
             let _ = win.show();
+            if let Some(st) = app.try_state::<SharedAppState>() {
+                st.window_visible.store(true, Ordering::Relaxed);
+            }
             let _ = win.unminimize();
             let _ = win.set_focus();
         }

@@ -21,7 +21,7 @@ use crate::state::{
 use parking_lot::Mutex;
 use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
@@ -220,6 +220,9 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
+                if let Some(st) = app.try_state::<SharedAppState>() {
+                    st.window_visible.store(true, Ordering::Relaxed);
+                }
                 let _ = win.unminimize();
                 let _ = win.set_focus();
             }
@@ -291,11 +294,7 @@ pub fn run() {
                                 ps.duration_secs
                             };
                             // Skip 12 Hz WebView IPC ticks while hidden in System Tray to save CPU & RAM
-                            let is_visible = app_handle_audio
-                                .get_webview_window("main")
-                                .and_then(|w| w.is_visible().ok())
-                                .unwrap_or(true);
-                            if is_visible {
+                            if st.window_visible.load(Ordering::Relaxed) {
                                 let _ = app_handle_audio.emit(
                                     "player:tick",
                                     serde_json::json!({
@@ -369,6 +368,7 @@ pub fn run() {
                 smtc: Mutex::new(None),
                 playback_generation: PlaybackGeneration::new(),
                 config_save_seq: AtomicU64::new(0),
+                window_visible: AtomicBool::new(true),
             });
 
             *shared_state_cell.lock() = Some(state.clone());
@@ -398,6 +398,7 @@ pub fn run() {
                         if close_to_tray {
                             api.prevent_close();
                             let _ = win_clone.hide();
+                            state_win.window_visible.store(false, Ordering::Relaxed);
                         } else {
                             state_win.discord.clear();
                         }
@@ -406,7 +407,11 @@ pub fn run() {
                         let min_to_tray = state_win.config.lock().general.minimize_to_tray;
                         if min_to_tray && win_clone.is_minimized().unwrap_or(false) {
                             let _ = win_clone.hide();
+                            state_win.window_visible.store(false, Ordering::Relaxed);
                         }
+                    }
+                    WindowEvent::Focused(true) => {
+                        state_win.window_visible.store(true, Ordering::Relaxed);
                     }
                     _ => {}
                 });

@@ -67,7 +67,8 @@ export function AppContextMenu() {
   const lyricsOpen = useAppStore((s) => s.lyricsOpen);
   const stageMode = useAppStore((s) => s.stageMode);
   const queueOpen = useAppStore((s) => s.queueOpen);
-  const player = useAppStore((s) => s.player);
+  const hasCurrentTrack = useAppStore((s) => Boolean(s.player.current_track));
+  const isPlaying = useAppStore((s) => s.player.is_playing);
   const navigateBack = useAppStore((s) => s.navigateBack);
   const navigateForward = useAppStore((s) => s.navigateForward);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
@@ -303,13 +304,13 @@ export function AppContextMenu() {
       },
     ]);
 
-    if (player.current_track) {
+    if (hasCurrentTrack) {
       sections.push([
         {
           id: 'play-pause',
-          label: player.is_playing ? 'Pause' : 'Play',
+          label: isPlaying ? 'Pause' : 'Play',
           shortcut: 'Space',
-          icon: player.is_playing ? (
+          icon: isPlaying ? (
             <Pause size={14} strokeWidth={1.75} />
           ) : (
             <Play size={14} strokeWidth={1.75} />

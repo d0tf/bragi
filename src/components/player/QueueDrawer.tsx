@@ -18,7 +18,10 @@ import { useAppStore } from '@/stores/appStore';
 export function QueueDrawer() {
   const open = useAppStore((s) => s.queueOpen);
   const setOpen = useAppStore((s) => s.setQueueOpen);
-  const player = useAppStore((s) => s.player);
+  const queue = useAppStore((s) => s.player.queue);
+  const queueIndex = useAppStore((s) => s.player.queue_index);
+  const playerCurrentTrack = useAppStore((s) => s.player.current_track);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
   const config = useAppStore((s) => s.config);
   const playTrack = useAppStore((s) => s.playTrack);
   const openArtist = useAppStore((s) => s.openArtist);
@@ -30,13 +33,13 @@ export function QueueDrawer() {
   if (!open) return null;
 
   const autoDiscover = config?.general.auto_discover_radio ?? true;
-  const currentTrack = player.queue[player.queue_index] ?? player.current_track;
-  const upcoming = player.queue
+  const currentTrack = queue[queueIndex] ?? playerCurrentTrack;
+  const upcoming = queue
     .map((track, idx) => ({ track, idx }))
-    .filter(({ idx }) => idx > player.queue_index);
+    .filter(({ idx }) => idx > queueIndex);
 
   const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    if (!autoDiscover || inFlightRef.current || player.queue.length === 0) return;
+    if (!autoDiscover || inFlightRef.current || queue.length === 0) return;
     const el = e.currentTarget;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom <= 140) {
@@ -57,14 +60,14 @@ export function QueueDrawer() {
       <div className="h-12 px-4 border-b border-hairline flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
           <Heading level={3}>Up next</Heading>
-          {player.queue.length > 0 && <Mono tone="muted">{player.queue.length}</Mono>}
+          {queue.length > 0 && <Mono tone="muted">{queue.length}</Mono>}
         </div>
         <IconButton label="Close queue" size="sm" onClick={() => setOpen(false)}>
           <X size={16} strokeWidth={1.75} />
         </IconButton>
       </div>
 
-      {player.queue.length === 0 ? (
+      {queue.length === 0 ? (
         <div className="flex-1 p-8 flex flex-col items-center justify-center gap-3 text-center">
           <ListMusic size={22} strokeWidth={1.75} className="text-ink-muted" />
           <Text size="sm" tone="secondary">
@@ -83,8 +86,8 @@ export function QueueDrawer() {
                 durationSecs={currentTrack.duration_secs}
                 thumbnailUrl={currentTrack.thumbnail_url}
                 current
-                paused={!player.is_playing}
-                onClick={() => void playTrack(currentTrack, player.queue, player.queue_index)}
+                paused={!isPlaying}
+                onClick={() => void playTrack(currentTrack, queue, queueIndex)}
                 onArtistClick={() => void openArtist(currentTrack.artist, currentTrack.artist_id)}
               />
             </div>
@@ -111,7 +114,7 @@ export function QueueDrawer() {
                     artist={cleanArtistName(track.artist) || track.artist}
                     durationSecs={track.duration_secs}
                     thumbnailUrl={track.thumbnail_url}
-                    onClick={() => void playTrack(track, player.queue, idx)}
+                    onClick={() => void playTrack(track, queue, idx)}
                     onArtistClick={() => void openArtist(track.artist, track.artist_id)}
                   />
                 ))}
