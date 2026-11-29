@@ -6,10 +6,10 @@ use crate::plugins::precise_volume::volume_percent_to_gain;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -45,6 +45,55 @@ fn should_abort_on_error(is_io_error: bool, consecutive_errors: u32) -> bool {
 }
 
 const MAX_PCM_BUFFER_SAMPLES: usize = 48_000 * 2 * 3; // ~3 seconds stereo buffer
+const MAX_OUTPUT_REBUILD_ATTEMPTS: u32 = 5;
+const OUTPUT_REBUILD_BACKOFF: Duration = Duration::from_millis(500);
+
+struct OutputRecoveryTracker {
+    failed_attempts: u32,
+    last_attempt: Option<Instant>,
+    exhausted_notified: bool,
+}
+
+impl OutputRecoveryTracker {
+    fn new() -> Self {
+        Self {
+            failed_attempts: 0,
+            last_attempt: None,
+            exhausted_notified: false,
+        }
+    }
+
+    fn can_attempt_at(&self, now: Instant) -> bool {
+        if self.failed_attempts >= MAX_OUTPUT_REBUILD_ATTEMPTS {
+            return false;
+        }
+        match self.last_attempt {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= OUTPUT_REBUILD_BACKOFF,
+        }
+    }
+
+    fn record_failure(&mut self, now: Instant) -> bool {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        self.last_attempt = Some(now);
+        if self.failed_attempts >= MAX_OUTPUT_REBUILD_ATTEMPTS && !self.exhausted_notified {
+            self.exhausted_notified = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.failed_attempts = 0;
+        self.last_attempt = None;
+        self.exhausted_notified = false;
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum AudioCommand {
@@ -89,7 +138,7 @@ struct SharedAudioPipe {
     is_playing: AtomicBool,
     target_gain_bits: AtomicU64,
     samples_played: AtomicU64,
-    output_sample_rate: u32,
+    output_sample_rate: AtomicU32,
 }
 
 impl SharedAudioPipe {
@@ -147,6 +196,89 @@ fn build_codec_registry() -> CodecRegistry {
     registry
 }
 
+fn open_output_stream(
+    pipe: &Arc<SharedAudioPipe>,
+    stream_error: &Arc<AtomicBool>,
+) -> Result<(cpal::Stream, u32), String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "No default audio output device found".to_string())?;
+    let supported_cfg = device
+        .default_output_config()
+        .map_err(|e| format!("Failed to query audio output config: {e}"))?;
+
+    let out_sample_rate = supported_cfg.sample_rate();
+    let out_channels = supported_cfg.channels() as usize;
+
+    let pipe_cb = Arc::clone(pipe);
+    let err_flag = Arc::clone(stream_error);
+    let smooth_vol_alpha = 1.0 - (-1.0 / (0.012 * out_sample_rate.max(1) as f64)).exp();
+    let mut current_gain = pipe_cb.target_gain();
+
+    let stream_config: cpal::StreamConfig = supported_cfg.into();
+    let stream = device
+        .build_output_stream(
+            stream_config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                let playing = pipe_cb.is_playing.load(Ordering::Relaxed);
+                if !playing {
+                    data.fill(0.0);
+                    return;
+                }
+
+                let target_gain = pipe_cb.target_gain();
+                let mut q = pipe_cb.pcm_queue.lock();
+                let mut eq = pipe_cb.eq.lock();
+                let frames = data.len() / out_channels.max(1);
+                let mut consumed_frames = 0u64;
+
+                for frame_idx in 0..frames {
+                    let (raw_l, raw_r) = if q.len() >= 2 {
+                        consumed_frames += 1;
+                        (q.pop_front().unwrap_or(0.0), q.pop_front().unwrap_or(0.0))
+                    } else {
+                        (0.0, 0.0)
+                    };
+
+                    current_gain += (target_gain - current_gain) * smooth_vol_alpha;
+                    let (eq_l, eq_r) = eq.process_stereo(raw_l, raw_r);
+                    let out_l = (eq_l as f64 * current_gain) as f32;
+                    let out_r = (eq_r as f64 * current_gain) as f32;
+
+                    let base = frame_idx * out_channels;
+                    if out_channels == 1 {
+                        data[base] = (out_l + out_r) * 0.5;
+                    } else {
+                        data[base] = out_l;
+                        data[base + 1] = out_r;
+                        for ch in 2..out_channels {
+                            data[base + ch] = 0.0;
+                        }
+                    }
+                }
+
+                if consumed_frames > 0 {
+                    pipe_cb
+                        .samples_played
+                        .fetch_add(consumed_frames, Ordering::Relaxed);
+                }
+            },
+            move |err| {
+                tracing::warn!("CPAL audio output error (scheduling device recovery): {err}");
+                err_flag.store(true, Ordering::Release);
+            },
+            None,
+        )
+        .map_err(|e| format!("Failed to start Windows audio output: {e}"))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start audio stream: {e}"))?;
+
+    Ok((stream, out_sample_rate))
+}
+
 fn run_audio_thread(
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
@@ -156,108 +288,33 @@ fn run_audio_thread(
     cmd_rx: mpsc::Receiver<AudioCommand>,
     event_cb: impl Fn(AudioEvent) + Send + 'static,
 ) {
-    let host = cpal::default_host();
-    let device = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            event_cb(AudioEvent::Error(
-                "No default audio output device found".into(),
-            ));
-            return;
-        }
-    };
-
-    let supported_cfg = match device.default_output_config() {
-        Ok(c) => c,
-        Err(e) => {
-            event_cb(AudioEvent::Error(format!(
-                "Failed to query audio output config: {e}"
-            )));
-            return;
-        }
-    };
-
-    let out_sample_rate = supported_cfg.sample_rate();
-    let out_channels = supported_cfg.channels() as usize;
-
+    let default_sample_rate = 48_000u32;
     let pipe = Arc::new(SharedAudioPipe {
         pcm_queue: Mutex::new(VecDeque::with_capacity(MAX_PCM_BUFFER_SAMPLES)),
-        eq: Mutex::new(EqualizerDsp::new(out_sample_rate as f64, &eq_cfg)),
+        eq: Mutex::new(EqualizerDsp::new(default_sample_rate as f64, &eq_cfg)),
         is_playing: AtomicBool::new(false),
         target_gain_bits: AtomicU64::new(
             (volume_percent_to_gain(initial_volume, initial_exp) as f64).to_bits(),
         ),
         samples_played: AtomicU64::new(0),
-        output_sample_rate: out_sample_rate,
+        output_sample_rate: AtomicU32::new(default_sample_rate),
     });
 
-    let pipe_cb = Arc::clone(&pipe);
-    let smooth_vol_alpha = 1.0 - (-1.0 / (0.012 * out_sample_rate as f64)).exp();
-    let mut current_gain = pipe_cb.target_gain();
-
-    let stream_config: cpal::StreamConfig = supported_cfg.into();
-    let _output_stream = match device.build_output_stream(
-        stream_config,
-        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-            let playing = pipe_cb.is_playing.load(Ordering::Relaxed);
-            if !playing {
-                data.fill(0.0);
-                return;
+    let stream_error_flag = Arc::new(AtomicBool::new(false));
+    let mut recovery = OutputRecoveryTracker::new();
+    let mut output_stream: Option<cpal::Stream> =
+        match open_output_stream(&pipe, &stream_error_flag) {
+            Ok((stream, rate)) => {
+                pipe.output_sample_rate.store(rate, Ordering::Relaxed);
+                *pipe.eq.lock() = EqualizerDsp::new(rate as f64, &eq_cfg);
+                Some(stream)
             }
-
-            let target_gain = pipe_cb.target_gain();
-            let mut q = pipe_cb.pcm_queue.lock();
-            let mut eq = pipe_cb.eq.lock();
-            let frames = data.len() / out_channels.max(1);
-            let mut consumed_frames = 0u64;
-
-            for frame_idx in 0..frames {
-                let (raw_l, raw_r) = if q.len() >= 2 {
-                    consumed_frames += 1;
-                    (q.pop_front().unwrap_or(0.0), q.pop_front().unwrap_or(0.0))
-                } else {
-                    (0.0, 0.0)
-                };
-
-                current_gain += (target_gain - current_gain) * smooth_vol_alpha;
-                let (eq_l, eq_r) = eq.process_stereo(raw_l, raw_r);
-                let out_l = (eq_l as f64 * current_gain) as f32;
-                let out_r = (eq_r as f64 * current_gain) as f32;
-
-                let base = frame_idx * out_channels;
-                if out_channels == 1 {
-                    data[base] = (out_l + out_r) * 0.5;
-                } else {
-                    data[base] = out_l;
-                    data[base + 1] = out_r;
-                    for ch in 2..out_channels {
-                        data[base + ch] = 0.0;
-                    }
-                }
+            Err(err) => {
+                tracing::warn!("Initial audio output stream unavailable: {err}");
+                event_cb(AudioEvent::Error(err));
+                None
             }
-
-            if consumed_frames > 0 {
-                pipe_cb
-                    .samples_played
-                    .fetch_add(consumed_frames, Ordering::Relaxed);
-            }
-        },
-        |err| {
-            tracing::error!("CPAL audio output error: {err}");
-        },
-        None,
-    ) {
-        Ok(s) => {
-            let _ = s.play();
-            s
-        }
-        Err(e) => {
-            event_cb(AudioEvent::Error(format!(
-                "Failed to start Windows audio output: {e}"
-            )));
-            return;
-        }
-    };
+        };
 
     let codec_registry = build_codec_registry();
 
@@ -289,6 +346,7 @@ fn run_audio_thread(
                     start_secs,
                     auto_play,
                 } => {
+                    recovery.reset();
                     pipe.is_playing.store(false, Ordering::Relaxed);
                     pipe.pcm_queue.lock().clear();
                     pipe.eq.lock().reset_state();
@@ -432,6 +490,7 @@ fn run_audio_thread(
                     }
                 }
                 AudioCommand::Play => {
+                    recovery.reset();
                     if let Some(dec) = active.as_mut() {
                         if dec.ended_emitted
                             || (dec.eof_reached && pipe.pcm_queue.lock().is_empty())
@@ -555,6 +614,45 @@ fn run_audio_thread(
             }
         }
 
+        // 1b. Handle CPAL output stream errors and recover the default device if needed
+        let now = Instant::now();
+        let had_stream_error = stream_error_flag.swap(false, Ordering::AcqRel);
+        if had_stream_error {
+            output_stream = None;
+            if let Some(dec) = active.as_mut() {
+                let played = pipe.samples_played.swap(0, Ordering::Relaxed);
+                let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1) as f64;
+                dec.base_position_secs += played as f64 / prev_rate;
+            }
+            pipe.pcm_queue.lock().clear();
+        }
+
+        if output_stream.is_none()
+            && (had_stream_error || (active.is_some() && pipe.is_playing.load(Ordering::Relaxed)))
+            && recovery.can_attempt_at(now)
+        {
+            match open_output_stream(&pipe, &stream_error_flag) {
+                Ok((new_stream, new_rate)) => {
+                    let prev_rate = pipe.output_sample_rate.swap(new_rate, Ordering::Relaxed);
+                    if new_rate != prev_rate {
+                        *pipe.eq.lock() = EqualizerDsp::new(new_rate as f64, &eq_cfg);
+                    }
+                    output_stream = Some(new_stream);
+                    recovery.record_success();
+                    tracing::info!("Audio output stream recovered at {new_rate} Hz");
+                }
+                Err(err) => {
+                    tracing::warn!("Audio output recovery attempt failed: {err}");
+                    if recovery.record_failure(now) {
+                        pipe.is_playing.store(false, Ordering::Relaxed);
+                        event_cb(AudioEvent::Error(format!(
+                            "Audio output device unavailable: {err}"
+                        )));
+                    }
+                }
+            }
+        }
+
         // 2. Decode packets ahead to keep the CPAL PCM ring comfortably fed
         let mut abort_error: Option<String> = None;
         if let Some(dec) = active.as_mut() {
@@ -573,7 +671,7 @@ fn run_audio_thread(
                                             &scratch_interleaved,
                                             dec.src_channels,
                                             dec.src_rate,
-                                            pipe.output_sample_rate,
+                                            pipe.output_sample_rate.load(Ordering::Relaxed).max(1),
                                         );
                                         pipe.pcm_queue.lock().extend(stereo);
                                     }
@@ -606,8 +704,8 @@ fn run_audio_thread(
                 if abort_error.is_none() {
                     // Compute live playback position
                     let played_frames = pipe.samples_played.load(Ordering::Relaxed);
-                    let pos_secs = dec.base_position_secs
-                        + (played_frames as f64 / pipe.output_sample_rate as f64);
+                    let output_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1) as f64;
+                    let pos_secs = dec.base_position_secs + (played_frames as f64 / output_rate);
 
                     // SponsorBlock frame-accurate auto-skip check
                     if pipe.is_playing.load(Ordering::Relaxed) && !sponsor_segments.is_empty() {
@@ -683,7 +781,18 @@ fn run_audio_thread(
     }
 }
 
-/// Convert arbitrary channel layout to interleaved stereo f32 and linearly resample if rates differ.
+#[inline]
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+/// Convert arbitrary channel layout to interleaved stereo f32 and resample via
+/// 4-tap Catmull-Rom cubic interpolation if sample rates differ.
 fn convert_and_resample_to_stereo(
     input: &[f32],
     src_channels: usize,
@@ -718,20 +827,35 @@ fn convert_and_resample_to_stereo(
     let ratio = src_rate as f64 / dst_rate as f64;
     let dst_frames = ((src_frames as f64) / ratio).ceil() as usize;
     let mut out = Vec::with_capacity(dst_frames * 2);
+    let last = src_frames.saturating_sub(1);
 
     for i in 0..dst_frames {
         let src_pos = i as f64 * ratio;
-        let idx = (src_pos.floor() as usize).min(src_frames.saturating_sub(1));
-        let next = (idx + 1).min(src_frames.saturating_sub(1));
-        let frac = (src_pos - idx as f64) as f32;
+        let idx = (src_pos.floor() as usize).min(last);
+        let frac = (src_pos - idx as f64).clamp(0.0, 1.0) as f32;
 
-        let l0 = stereo[idx * 2];
-        let r0 = stereo[idx * 2 + 1];
-        let l1 = stereo[next * 2];
-        let r1 = stereo[next * 2 + 1];
+        let i0 = idx.saturating_sub(1);
+        let i1 = idx;
+        let i2 = (idx + 1).min(last);
+        let i3 = (idx + 2).min(last);
 
-        out.push(l0 + (l1 - l0) * frac);
-        out.push(r0 + (r1 - r0) * frac);
+        let l = catmull_rom(
+            stereo[i0 * 2],
+            stereo[i1 * 2],
+            stereo[i2 * 2],
+            stereo[i3 * 2],
+            frac,
+        );
+        let r = catmull_rom(
+            stereo[i0 * 2 + 1],
+            stereo[i1 * 2 + 1],
+            stereo[i2 * 2 + 1],
+            stereo[i3 * 2 + 1],
+            frac,
+        );
+
+        out.push(l);
+        out.push(r);
     }
 
     out
@@ -796,5 +920,87 @@ mod tests {
             "expected output frames in 478..=482, got {out_frames}"
         );
         assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn output_recovery_tracker_enforces_backoff_and_max_attempts() {
+        let mut tracker = OutputRecoveryTracker::new();
+        let t0 = Instant::now();
+
+        assert!(tracker.can_attempt_at(t0));
+
+        // 1st failure: not exhausted yet, enforces 500ms backoff
+        assert!(!tracker.record_failure(t0));
+        assert!(!tracker.can_attempt_at(t0 + Duration::from_millis(100)));
+        assert!(tracker.can_attempt_at(t0 + Duration::from_millis(500)));
+
+        // Exhaust attempts 2..=4 (still not exhausted)
+        for attempt in 2..MAX_OUTPUT_REBUILD_ATTEMPTS {
+            let t = t0 + Duration::from_millis(500 * u64::from(attempt));
+            assert!(tracker.can_attempt_at(t));
+            assert!(!tracker.record_failure(t));
+        }
+
+        // 5th failure hits MAX_OUTPUT_REBUILD_ATTEMPTS -> notifies exactly once
+        let t_final = t0 + Duration::from_millis(500 * u64::from(MAX_OUTPUT_REBUILD_ATTEMPTS));
+        assert!(tracker.can_attempt_at(t_final));
+        assert!(tracker.record_failure(t_final));
+
+        // Exhausted: no further attempts even well past backoff, and no duplicate notification
+        let t_later = t_final + Duration::from_secs(10);
+        assert!(!tracker.can_attempt_at(t_later));
+        assert!(!tracker.record_failure(t_later));
+
+        // Reset (e.g., on Load / Play) restores recovery eligibility
+        tracker.reset();
+        assert!(tracker.can_attempt_at(t_later));
+    }
+
+    #[test]
+    fn cubic_resampler_preserves_dc_and_smooth_sine_accuracy() {
+        // 1. Constant DC signal (0.5, -0.25) resampled 44.1 kHz -> 48 kHz
+        let dc_input: Vec<f32> = (0..256).flat_map(|_| [0.5_f32, -0.25_f32]).collect();
+        let dc_out = convert_and_resample_to_stereo(&dc_input, 2, 44_100, 48_000);
+        assert!(!dc_out.is_empty());
+        let (dc_frames, rem) = dc_out.as_chunks::<2>();
+        assert!(rem.is_empty());
+        for frame in dc_frames {
+            assert!(
+                (frame[0] - 0.5).abs() < 1e-5,
+                "left DC drift: got {}",
+                frame[0]
+            );
+            assert!(
+                (frame[1] + 0.25).abs() < 1e-5,
+                "right DC drift: got {}",
+                frame[1]
+            );
+        }
+
+        // 2. 1 kHz stereo sine wave (441 frames @ 44.1 kHz -> 48 kHz)
+        let sine_input: Vec<f32> = (0..441)
+            .flat_map(|i| {
+                let sample = (std::f64::consts::TAU * 1_000.0 * i as f64 / 44_100.0).sin() as f32;
+                [sample, -sample]
+            })
+            .collect();
+        let sine_out = convert_and_resample_to_stereo(&sine_input, 2, 44_100, 48_000);
+        let out_frames = sine_out.len() / 2;
+        assert!(out_frames > 16);
+
+        let mut sq_err_sum = 0.0_f64;
+        let mut count = 0usize;
+        for i in 4..(out_frames - 4) {
+            let expected = (std::f64::consts::TAU * 1_000.0 * i as f64 / 48_000.0).sin();
+            let err_l = sine_out[i * 2] as f64 - expected;
+            let err_r = sine_out[i * 2 + 1] as f64 - (-expected);
+            sq_err_sum += err_l * err_l + err_r * err_r;
+            count += 2;
+        }
+        let rms_err = (sq_err_sum / count as f64).sqrt();
+        assert!(
+            rms_err < 0.002,
+            "expected cubic resampler RMS error < 0.002, got {rms_err}"
+        );
     }
 }
