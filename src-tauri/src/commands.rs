@@ -304,6 +304,12 @@ pub async fn login_with_cookie(
     state: State<'_, SharedAppState>,
     cookie_input: String,
 ) -> Result<AuthState, String> {
+    if cookie_input.len() > crate::auth::MAX_COOKIE_INPUT_BYTES {
+        return Err(
+            "Cookie input is too large (max 512 KB). Export only music.youtube.com cookies and try again."
+                .into(),
+        );
+    }
     let generation = state.auth.next_login_generation();
     if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
         let _ = win.destroy();
@@ -336,6 +342,9 @@ pub async fn start_browser_login(
         .await?;
 
     // Open Google's official account picker / device authorization in Windows Default Browser
+    if !crate::auth::is_valid_device_verification_url(&prompt.verification_url) {
+        return Err("Refusing to open unexpected verification URL".into());
+    }
     let _ = app
         .opener()
         .open_url(&prompt.verification_url, None::<&str>);

@@ -20,6 +20,7 @@ const ESSENTIAL_YTM_COOKIES: [&str; 16] = [
     "__Secure-1PSIDCC",
     "__Secure-3PSIDCC",
 ];
+pub const MAX_COOKIE_INPUT_BYTES: usize = 512 * 1024;
 pub const YTM_WEB_ORIGIN: &str = "https://music.youtube.com";
 pub const YTM_WEB_CLIENT_VERSION: &str = "1.20250401.01.00";
 pub(crate) const YTM_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
@@ -93,6 +94,13 @@ pub fn build_web_remix_auth_headers(cookie: &str) -> Result<HeaderMap, String> {
 /// 4. Netscape `cookies.txt` export (`.youtube.com` / `music.youtube.com` rows)
 /// 5. Raw `Cookie:` header (`SAPISID=...; SID=...`)
 pub fn parse_cookie_input(raw: &str) -> Result<String, String> {
+    if raw.len() > MAX_COOKIE_INPUT_BYTES {
+        return Err(
+            "Cookie input is too large (max 512 KB). Export only music.youtube.com cookies and try again."
+                .into(),
+        );
+    }
+
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(
@@ -137,7 +145,7 @@ pub fn parse_cookie_input(raw: &str) -> Result<String, String> {
         let cols: Vec<&str> = l.split('\t').collect();
         if cols.len() >= 7 {
             let domain = cols[0].trim().to_ascii_lowercase();
-            if domain.ends_with("youtube.com") || domain == ".youtube.com" {
+            if domain == "youtube.com" || domain.ends_with(".youtube.com") {
                 let name = cols[5].trim();
                 let value = cols[6].trim();
                 if !name.is_empty() {
@@ -454,5 +462,37 @@ fetch("https://music.youtube.com/youtubei/v1/browse", {
         assert!(compact.contains("SID=new_sid"));
         assert!(compact.contains("SAPISID=keep_sapi"));
         assert!(compact.contains("__Secure-3PSID=keep_3psid"));
+    }
+
+    #[test]
+    fn rejects_lookalike_youtube_domains_and_oversized_cookie_input() {
+        // Lookalike domains alone must not be accepted as YouTube cookies
+        let lookalike_only = "\
+# Netscape HTTP Cookie File
+notyoutube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tevil_sapi_1
+evilyoutube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tevil_sapi_2
+";
+        assert!(parse_cookie_input(lookalike_only).is_err());
+
+        // Real .youtube.com row followed by a lookalike row must preserve only .youtube.com
+        let mixed = "\
+# Netscape HTTP Cookie File
+.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\treal_sapi_value
+notyoutube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tspoofed_sapi_value
+";
+        let parsed = parse_cookie_input(mixed).expect("mixed netscape cookies.txt");
+        assert_eq!(extract_sapisid(&parsed).as_deref(), Some("real_sapi_value"));
+        assert!(!parsed.contains("spoofed_sapi_value"));
+
+        // Input exceeding MAX_COOKIE_INPUT_BYTES must be rejected early
+        let oversized = format!(
+            "SAPISID=abc; SID={}",
+            "x".repeat(MAX_COOKIE_INPUT_BYTES + 1)
+        );
+        let err = parse_cookie_input(&oversized).expect_err("oversized input must fail");
+        assert!(
+            err.to_ascii_lowercase().contains("too large"),
+            "unexpected oversized error: {err}"
+        );
     }
 }

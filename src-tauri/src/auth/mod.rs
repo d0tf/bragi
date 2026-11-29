@@ -3,8 +3,8 @@ mod profile;
 mod storage;
 
 pub use cookies::{
-    YTM_WEB_CLIENT_VERSION, YTM_WEB_ORIGIN, build_sapisidhash_header, build_web_remix_auth_headers,
-    compact_ytm_cookie, extract_sapisid, parse_cookie_input,
+    MAX_COOKIE_INPUT_BYTES, YTM_WEB_CLIENT_VERSION, YTM_WEB_ORIGIN, build_sapisidhash_header,
+    build_web_remix_auth_headers, compact_ytm_cookie, extract_sapisid, parse_cookie_input,
 };
 pub use profile::{
     fetch_web_remix_profile, parse_account_menu_profile, parse_accounts_list_profile,
@@ -68,6 +68,7 @@ pub fn is_allowed_login_navigation_url(url: &url::Url) -> bool {
     matches!(
         host.as_str(),
         "accounts.google.com"
+            | "google.com"
             | "music.youtube.com"
             | "www.youtube.com"
             | "youtube.com"
@@ -75,8 +76,40 @@ pub fn is_allowed_login_navigation_url(url: &url::Url) -> bool {
             | "gds.google.com"
     ) || host.ends_with(".google.com")
         || host.ends_with(".youtube.com")
-        || host.ends_with(".gstatic.com")
-        || host.ends_with(".googleusercontent.com")
+}
+
+/// Validates that an OAuth device verification URL is an HTTPS Google URL with no embedded
+/// userinfo credentials before opening it in the OS browser or appending `user_code`.
+pub fn is_valid_device_verification_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') {
+        return false;
+    }
+    host == "google.com" || host.ends_with(".google.com")
+}
+
+/// Validates a Google device verification URL and safely appends `user_code` as a URL-encoded
+/// query parameter.
+pub fn build_device_verification_url(
+    verification_url: &str,
+    user_code: &str,
+) -> Result<String, String> {
+    if !is_valid_device_verification_url(verification_url) {
+        return Err("Refusing to use unexpected verification URL".into());
+    }
+    let mut parsed = url::Url::parse(verification_url.trim())
+        .map_err(|_| "Invalid verification URL".to_string())?;
+    parsed.query_pairs_mut().append_pair("user_code", user_code);
+    Ok(parsed.to_string())
 }
 
 /// Remove an ephemeral WebView2 profile directory with bounded retries so child processes
@@ -229,11 +262,7 @@ impl AuthManager {
             .await
             .map_err(|e| format!("Failed to initiate Google browser login: {e}"))?;
 
-        let prefilled_url = if code.verification_url.contains('?') {
-            format!("{}&user_code={}", code.verification_url, code.user_code)
-        } else {
-            format!("{}?user_code={}", code.verification_url, code.user_code)
-        };
+        let prefilled_url = build_device_verification_url(&code.verification_url, &code.user_code)?;
 
         let poll_interval_secs = compute_next_poll_interval_secs(code.interval as u64, false);
         let prompt = DeviceLoginPrompt {
@@ -407,13 +436,12 @@ mod tests {
         let allowed = [
             "about:blank",
             "https://accounts.google.com/ServiceLogin?service=youtube",
+            "https://google.com/",
             "https://music.youtube.com/",
             "https://www.youtube.com/signin",
             "https://youtube.com/",
             "https://myaccount.google.com/security",
             "https://gds.google.com/web/chip",
-            "https://ssl.gstatic.com/accounts/ui/logo.png",
-            "https://lh3.googleusercontent.com/a/default",
             "https://ACCOUNTS.GOOGLE.COM/v3/signin",
         ];
         for raw in allowed {
@@ -424,9 +452,13 @@ mod tests {
             );
         }
 
+        // Top-level on_navigation allowlist rejects gstatic/googleusercontent (subresource
+        // images/scripts from those hosts still load without being permitted for top-level navigation).
         let rejected = [
             "http://accounts.google.com/",
             "http://music.youtube.com/",
+            "https://ssl.gstatic.com/accounts/ui/logo.png",
+            "https://lh3.googleusercontent.com/a/default",
             "https://evil.example.com/accounts.google.com",
             "https://evilgoogle.com/",
             "https://.google.com/",
@@ -439,6 +471,46 @@ mod tests {
             assert!(
                 !is_allowed_login_navigation_url(&parsed),
                 "expected rejected URL: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_and_encodes_device_verification_urls() {
+        assert_eq!(
+            build_device_verification_url("https://www.google.com/device", "ABCD-1234")
+                .expect("valid google device url"),
+            "https://www.google.com/device?user_code=ABCD-1234"
+        );
+        assert_eq!(
+            build_device_verification_url("https://www.google.com/device?hl=en", "AB&CD=1 2/3")
+                .expect("encodes special chars in user_code"),
+            "https://www.google.com/device?hl=en&user_code=AB%26CD%3D1+2%2F3"
+        );
+        assert!(is_valid_device_verification_url(
+            "https://google.com/device"
+        ));
+        assert!(is_valid_device_verification_url(
+            "https://WWW.GOOGLE.COM/device"
+        ));
+
+        for invalid in [
+            "http://www.google.com/device",
+            "https://evilgoogle.com/device",
+            "https://.google.com/device",
+            "https://user:pass@www.google.com/device",
+            "https://user@www.google.com/device",
+            "https://music.youtube.com/device",
+            "javascript:alert(1)",
+            "not a url",
+        ] {
+            assert!(
+                !is_valid_device_verification_url(invalid),
+                "expected invalid verification URL: {invalid}"
+            );
+            assert!(
+                build_device_verification_url(invalid, "ABCD-1234").is_err(),
+                "expected build_device_verification_url to reject: {invalid}"
             );
         }
     }
