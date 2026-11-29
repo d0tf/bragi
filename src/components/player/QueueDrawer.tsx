@@ -1,28 +1,28 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X, ListMusic } from 'lucide-react';
 import {
   Button,
   Heading,
   IconButton,
-  Label,
   Mono,
   QueueItem,
   Text,
 } from '@/components/ui';
+import { prefersReducedMotion } from '@/lib/motion';
 import { computeQueueDropIndex, type QueueDropEdge } from '@/lib/queue';
 import { cleanArtistName } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 
 /**
  * 360px Up Next drawer on bg-deep with --ease-drawer entrance.
- * Automatically discovers and appends similar YouTube Music Radio tracks as you scroll near the bottom.
+ * Renders the full queue in order so previously played tracks stay visible above the active track
+ * as playback moves down, while automatically discovering similar radio tracks near the bottom.
  */
 export function QueueDrawer() {
   const open = useAppStore((s) => s.queueOpen);
   const setOpen = useAppStore((s) => s.setQueueOpen);
   const queue = useAppStore((s) => s.player.queue);
   const queueIndex = useAppStore((s) => s.player.queue_index);
-  const playerCurrentTrack = useAppStore((s) => s.player.current_track);
   const isPlaying = useAppStore((s) => s.player.is_playing);
   const config = useAppStore((s) => s.config);
   const playTrack = useAppStore((s) => s.playTrack);
@@ -37,14 +37,22 @@ export function QueueDrawer() {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ idx: number; edge: QueueDropEdge } | null>(null);
   const inFlightRef = useRef(false);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  // Keep the currently playing track visible as playback advances downward through the queue.
+  useEffect(() => {
+    if (!open || queue.length === 0) return;
+    const activeEl = listRef.current?.querySelector<HTMLElement>('[data-queue-current="true"]');
+    activeEl?.scrollIntoView({
+      block: 'nearest',
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+    });
+  }, [open, queueIndex, queue.length]);
 
   if (!open) return null;
 
   const autoDiscover = config?.general.auto_discover_radio ?? true;
-  const currentTrack = queue[queueIndex] ?? playerCurrentTrack;
-  const upcoming = queue
-    .map((track, idx) => ({ track, idx }))
-    .filter(({ idx }) => idx > queueIndex);
+  const upcomingCount = Math.max(0, queue.length - 1 - queueIndex);
 
   const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
     if (!autoDiscover || inFlightRef.current || queue.length === 0) return;
@@ -92,7 +100,6 @@ export function QueueDrawer() {
       fromIdx,
       targetIdx,
       edge,
-      queueIndex,
       queueLength: queue.length,
     });
     if (toIdx !== null) {
@@ -110,14 +117,26 @@ export function QueueDrawer() {
       aria-label="Up next queue"
       className="bragi-drawer-right w-[360px] shrink-0 bg-bg-deep border-l border-hairline flex flex-col"
     >
-      <div className="h-12 px-4 border-b border-hairline flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2">
+      <div className="h-12 px-4 border-b border-hairline flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Heading level={3}>Up next</Heading>
           {queue.length > 0 && <Mono tone="muted">{queue.length}</Mono>}
         </div>
-        <IconButton label="Close queue" size="sm" onClick={() => setOpen(false)}>
-          <X size={16} strokeWidth={1.75} />
-        </IconButton>
+        <div className="flex items-center gap-1 shrink-0">
+          {upcomingCount > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              title="Clear upcoming songs"
+              onClick={() => void clearUpcomingQueue()}
+            >
+              Clear
+            </Button>
+          )}
+          <IconButton label="Close queue" size="sm" onClick={() => setOpen(false)}>
+            <X size={16} strokeWidth={1.75} />
+          </IconButton>
+        </div>
       </div>
 
       {queue.length === 0 ? (
@@ -128,88 +147,55 @@ export function QueueDrawer() {
           </Text>
         </div>
       ) : (
-        <>
-          {/* Pinned Now playing */}
-          {currentTrack && (
-            <div className="px-3 pt-3 pb-2 border-b border-hairline shrink-0 space-y-2">
-              <Label className="px-2">Now playing</Label>
+        <div
+          ref={listRef}
+          onScroll={handleListScroll}
+          className="flex-1 overflow-y-auto px-3 py-3 space-y-1"
+        >
+          {queue.map((track, idx) => {
+            const isCurrent = idx === queueIndex;
+            const isPlayed = idx < queueIndex;
+            return (
               <QueueItem
-                title={currentTrack.title}
-                artist={cleanArtistName(currentTrack.artist) || currentTrack.artist}
-                durationSecs={currentTrack.duration_secs}
-                thumbnailUrl={currentTrack.thumbnail_url}
-                current
+                key={`${track.video_id}-${idx}`}
+                title={track.title}
+                artist={cleanArtistName(track.artist) || track.artist}
+                durationSecs={track.duration_secs}
+                thumbnailUrl={track.thumbnail_url}
+                current={isCurrent}
+                played={isPlayed}
                 paused={!isPlaying}
-                onClick={() => void playTrack(currentTrack, queue, queueIndex)}
-                onArtistClick={() => void openArtist(currentTrack.artist, currentTrack.artist_id)}
-                onContextMenu={() => setContextMenuTarget({ track: currentTrack, queueIndex })}
+                draggable={queue.length > 1}
+                dragging={dragIndex === idx}
+                dropIndicator={
+                  dropTarget && dropTarget.idx === idx && dragIndex !== idx
+                    ? dropTarget.edge
+                    : null
+                }
+                onDragStart={(e) => handleDragStart(idx, e)}
+                onDragOver={(e) => handleDragOver(idx, e)}
+                onDrop={(e) => handleDrop(idx, e)}
+                onDragEnd={handleDragEnd}
+                onRemove={!isCurrent ? () => void removeFromQueue(idx) : undefined}
+                onMoveUp={idx > 0 ? () => void reorderQueue(idx, idx - 1) : undefined}
+                onMoveDown={
+                  idx < queue.length - 1 ? () => void reorderQueue(idx, idx + 1) : undefined
+                }
+                onContextMenu={() => setContextMenuTarget({ track, queueIndex: idx })}
+                onClick={() => void playTrack(track, queue, idx)}
+                onArtistClick={() => void openArtist(track.artist, track.artist_id)}
               />
+            );
+          })}
+          {discovering && (
+            <div className="py-3 flex items-center justify-center gap-2">
+              <span className="h-3.5 w-3.5 rounded-full border-2 border-accent border-t-transparent animate-spin" />
+              <Text as="span" size="xs" tone="muted">
+                Loading similar songs...
+              </Text>
             </div>
           )}
-
-          {/* Full-height infinite auto-discover Next up list */}
-          <div
-            onScroll={handleListScroll}
-            className="flex-1 overflow-y-auto px-3 py-3 space-y-1"
-          >
-            <div className="px-2 pb-1 flex items-center justify-between gap-2">
-              <Label>Next up</Label>
-              {upcoming.length > 0 && (
-                <Button variant="ghost" size="sm" onClick={() => void clearUpcomingQueue()}>
-                  Clear
-                </Button>
-              )}
-            </div>
-            {upcoming.length === 0 ? (
-              <div className="px-2 py-4">
-                <Text size="sm" tone="secondary">
-                  {discovering ? 'Finding similar songs...' : 'End of queue.'}
-                </Text>
-              </div>
-            ) : (
-              <>
-                {upcoming.map(({ track, idx }) => (
-                  <QueueItem
-                    key={`${track.video_id}-${idx}`}
-                    title={track.title}
-                    artist={cleanArtistName(track.artist) || track.artist}
-                    durationSecs={track.duration_secs}
-                    thumbnailUrl={track.thumbnail_url}
-                    draggable
-                    dragging={dragIndex === idx}
-                    dropIndicator={
-                      dropTarget && dropTarget.idx === idx && dragIndex !== idx
-                        ? dropTarget.edge
-                        : null
-                    }
-                    onDragStart={(e) => handleDragStart(idx, e)}
-                    onDragOver={(e) => handleDragOver(idx, e)}
-                    onDrop={(e) => handleDrop(idx, e)}
-                    onDragEnd={handleDragEnd}
-                    onRemove={() => void removeFromQueue(idx)}
-                    onMoveUp={
-                      idx > queueIndex + 1 ? () => void reorderQueue(idx, idx - 1) : undefined
-                    }
-                    onMoveDown={
-                      idx < queue.length - 1 ? () => void reorderQueue(idx, idx + 1) : undefined
-                    }
-                    onContextMenu={() => setContextMenuTarget({ track, queueIndex: idx })}
-                    onClick={() => void playTrack(track, queue, idx)}
-                    onArtistClick={() => void openArtist(track.artist, track.artist_id)}
-                  />
-                ))}
-                {discovering && (
-                  <div className="py-3 flex items-center justify-center gap-2">
-                    <span className="h-3.5 w-3.5 rounded-full border-2 border-accent border-t-transparent animate-spin" />
-                    <Text as="span" size="xs" tone="muted">
-                      Loading similar songs...
-                    </Text>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </>
+        </div>
       )}
     </aside>
   );

@@ -12,6 +12,7 @@ import {
   ListMusic,
   SlidersHorizontal,
   Heart,
+  Share2,
   Music,
 } from 'lucide-react';
 import {
@@ -22,6 +23,7 @@ import {
   PlayButton,
   Text,
 } from '@/components/ui';
+import { buildCleanTrackShareUrl } from '@/lib/share';
 import {
   isEditableEventTarget,
   matchesShortcut,
@@ -58,6 +60,7 @@ export function PlayerBar() {
   const setQueueOpen = useAppStore((s) => s.setQueueOpen);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const toggleLikeTrack = useAppStore((s) => s.toggleLikeTrack);
+  const copyShareLink = useAppStore((s) => s.copyShareLink);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
   const playNext = useAppStore((s) => s.playNext);
   const playPrev = useAppStore((s) => s.playPrev);
@@ -330,6 +333,16 @@ export function PlayerBar() {
                 fill={isLiked ? 'currentColor' : 'none'}
                 strokeWidth={isLiked ? 0 : 1.75}
               />
+            </IconButton>
+            <IconButton
+              label="Copy clean YouTube Music link"
+              size="sm"
+              onClick={() => {
+                const url = buildCleanTrackShareUrl(track.video_id);
+                if (url) void copyShareLink(url);
+              }}
+            >
+              <Share2 size={15} strokeWidth={1.75} />
             </IconButton>
           </>
         ) : (

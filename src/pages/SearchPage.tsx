@@ -124,7 +124,7 @@ export function SearchPage() {
   }
 
   return (
-    <div className="p-8 max-w-[1280px] mx-auto space-y-8 pb-12">
+    <div className="p-6 @[760px]/main:p-8 max-w-[1280px] mx-auto space-y-8 pb-12">
       {loading && !hasResults ? (
         <div className="py-24 flex flex-col items-center gap-3">
           <span className="h-6 w-6 rounded-full border-2 border-accent border-t-transparent animate-spin" />
@@ -145,7 +145,7 @@ export function SearchPage() {
       ) : (
         <>
           {/* Top result + Songs */}
-          <div className="grid grid-cols-1 lg:grid-cols-[340px_1fr] gap-8 items-start">
+          <div className="grid grid-cols-1 @[900px]/main:grid-cols-[300px_1fr] @[1120px]/main:grid-cols-[340px_1fr] gap-6 @[900px]/main:gap-8 items-start">
             {(topTrack || topCollection) && (
               <section className="space-y-3">
                 <Heading level={2}>Top result</Heading>
@@ -218,7 +218,7 @@ export function SearchPage() {
             {tracks.length > 0 && (
               <section className="space-y-3 min-w-0">
                 <Heading level={2}>Songs</Heading>
-                <Card padding="sm" className="space-y-0.5">
+                <Card padding="sm" className="@container space-y-0.5">
                   <TrackListHeader />
                   {tracks.slice(0, 12).map((track, idx) => {
                     const isCurrent = currentVideoId === track.video_id;

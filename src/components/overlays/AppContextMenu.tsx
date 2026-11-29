@@ -14,12 +14,14 @@ import {
   Play,
   RefreshCw,
   Scissors,
+  Share2,
   SkipBack,
   SkipForward,
   Trash2,
   X,
 } from 'lucide-react';
 import { gsap, prefersReducedMotion } from '@/lib/motion';
+import { buildCleanTrackShareUrl } from '@/lib/share';
 import { formatShortcutLabel, resolvePlaybackShortcuts } from '@/lib/shortcuts';
 import { Mono } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
@@ -73,7 +75,8 @@ export function AppContextMenu() {
   const lyricsOpen = useAppStore((s) => s.lyricsOpen);
   const stageMode = useAppStore((s) => s.stageMode);
   const queueOpen = useAppStore((s) => s.queueOpen);
-  const hasCurrentTrack = useAppStore((s) => Boolean(s.player.current_track));
+  const currentTrack = useAppStore((s) => s.player.current_track);
+  const hasCurrentTrack = Boolean(currentTrack);
   const isPlaying = useAppStore((s) => s.player.is_playing);
   const queueIndex = useAppStore((s) => s.player.queue_index);
   const configShortcuts = useAppStore((s) => s.config?.shortcuts);
@@ -88,6 +91,7 @@ export function AppContextMenu() {
   const playNextInQueue = useAppStore((s) => s.playNextInQueue);
   const addToQueue = useAppStore((s) => s.addToQueue);
   const removeFromQueue = useAppStore((s) => s.removeFromQueue);
+  const copyShareLink = useAppStore((s) => s.copyShareLink);
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -292,6 +296,15 @@ export function AppContextMenu() {
           onSelect: () => void addToQueue(track),
         },
       ];
+      const trackShareUrl = buildCleanTrackShareUrl(track.video_id);
+      if (trackShareUrl) {
+        trackItems.push({
+          id: 'copy-track-link',
+          label: 'Copy clean link',
+          icon: <Share2 size={14} strokeWidth={1.75} />,
+          onSelect: () => void copyShareLink(trackShareUrl),
+        });
+      }
       if (typeof targetQueueIdx === 'number' && targetQueueIdx !== queueIndex) {
         trackItems.push({
           id: 'remove-from-queue',
@@ -424,6 +437,21 @@ export function AppContextMenu() {
           icon: <ListMusic size={14} strokeWidth={1.75} />,
           onSelect: () => setQueueOpen(!queueOpen),
         },
+        ...(!menu.trackTarget && currentTrack
+          ? (() => {
+              const currentUrl = buildCleanTrackShareUrl(currentTrack.video_id);
+              return currentUrl
+                ? [
+                    {
+                      id: 'copy-current-track-link',
+                      label: 'Copy clean link',
+                      icon: <Share2 size={14} strokeWidth={1.75} />,
+                      onSelect: () => void copyShareLink(currentUrl),
+                    },
+                  ]
+                : [];
+            })()
+          : []),
       ]);
     }
   }

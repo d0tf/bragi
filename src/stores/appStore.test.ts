@@ -235,7 +235,7 @@ describe('useAppStore', () => {
       searchCache: {},
       lyrics: null,
       lyricsLoading: false,
-      volumeHudValue: null,
+      shareToast: null,
       sponsorToast: null,
       contextMenuTarget: null,
     });

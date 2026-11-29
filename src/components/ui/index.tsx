@@ -1079,8 +1079,8 @@ export function TrackListHeader({
 }) {
   const gridCols = showAlbum
     ? showDuration
-      ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
-      : 'grid-cols-[28px_40px_minmax(0,1fr)] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)]'
+      ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] @[540px]:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
+      : 'grid-cols-[28px_40px_minmax(0,1fr)] @[540px]:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)]'
     : showDuration
       ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px]'
       : 'grid-cols-[28px_40px_minmax(0,1fr)]';
@@ -1090,7 +1090,7 @@ export function TrackListHeader({
       <Label className="text-right">#</Label>
       <span aria-hidden="true" />
       <Label>Title</Label>
-      {showAlbum && <Label className="hidden md:block">Album</Label>}
+      {showAlbum && <Label className="hidden @[540px]:block">Album</Label>}
       {showDuration && <Label className="text-right">Time</Label>}
     </div>
   );
@@ -1233,8 +1233,8 @@ export function TrackRow({
     'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
     showAlbum
       ? showDuration
-        ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
-        : 'grid-cols-[28px_40px_minmax(0,1fr)] md:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)]'
+        ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px] @[540px]:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)_52px]'
+        : 'grid-cols-[28px_40px_minmax(0,1fr)] @[540px]:grid-cols-[28px_40px_minmax(0,1.4fr)_minmax(0,1fr)]'
       : showDuration
         ? 'grid-cols-[28px_40px_minmax(0,1fr)_52px]'
         : 'grid-cols-[28px_40px_minmax(0,1fr)]',
@@ -1270,7 +1270,7 @@ export function TrackRow({
         {artistEl}
       </div>
       {showAlbum && (
-        <Text as="div" size="sm" tone="secondary" truncate className="hidden md:block">
+        <Text as="div" size="sm" tone="secondary" truncate className="hidden @[540px]:block">
           {album || ''}
         </Text>
       )}
@@ -1318,6 +1318,7 @@ export interface QueueItemProps {
   durationSecs?: number;
   thumbnailUrl?: string | null;
   current?: boolean;
+  played?: boolean;
   paused?: boolean;
   draggable?: boolean;
   dragging?: boolean;
@@ -1340,6 +1341,7 @@ export function QueueItem({
   durationSecs = 0,
   thumbnailUrl,
   current = false,
+  played = false,
   paused = false,
   draggable = false,
   dragging = false,
@@ -1359,6 +1361,7 @@ export function QueueItem({
     'group relative bragi-pressable w-full flex items-center gap-2.5 p-2 rounded-md text-left cursor-pointer',
     'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
     current ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+    played && !current && 'opacity-60 hover:opacity-100 transition-opacity duration-150',
     draggable && 'select-none',
     dragging && 'opacity-45',
   );
@@ -1476,6 +1479,7 @@ export function QueueItem({
       <div
         role="button"
         tabIndex={0}
+        data-queue-current={current ? 'true' : undefined}
         onClick={onClick}
         onKeyDown={handleKeyDown}
         onContextMenu={onContextMenu}
@@ -1490,6 +1494,7 @@ export function QueueItem({
   return (
     <button
       type="button"
+      data-queue-current={current ? 'true' : undefined}
       onClick={onClick}
       onKeyDown={handleKeyDown}
       onContextMenu={onContextMenu}
