@@ -494,6 +494,78 @@ pub async fn get_library_data(state: State<'_, SharedAppState>) -> Result<Librar
 
 // --- Playback, Queue, Quality Changer, Precise Volume & SponsorBlock ---
 
+fn apply_play_track_state(
+    ps: &mut PlayerStateSnapshot,
+    track: &TrackItem,
+    queue: Option<Vec<TrackItem>>,
+    queue_index: Option<usize>,
+) {
+    ps.current_track = Some(track.clone());
+    ps.is_buffering = true;
+    ps.is_playing = true;
+    ps.position_secs = 0.0;
+    ps.duration_secs = track.duration_secs as f64;
+    ps.error_message = None;
+    ps.sponsor_segments.clear();
+    if let Some(q) = queue {
+        if q.is_empty() {
+            ps.queue = vec![track.clone()];
+            ps.queue_index = 0;
+        } else {
+            let max_idx = q.len() - 1;
+            ps.queue = q;
+            ps.queue_index = queue_index.unwrap_or(0).min(max_idx);
+        }
+    } else if ps.queue.is_empty() {
+        ps.queue = vec![track.clone()];
+        ps.queue_index = 0;
+    }
+}
+
+fn apply_toggle_play_pause_state(
+    ps: &mut PlayerStateSnapshot,
+    needs_cold_load: bool,
+) -> Option<(bool, TrackItem, f64, f64)> {
+    let track = ps.current_track.clone()?;
+    ps.is_playing = !ps.is_playing;
+    if ps.is_playing && needs_cold_load {
+        ps.is_buffering = true;
+        ps.error_message = None;
+    }
+    Some((ps.is_playing, track, ps.position_secs, ps.duration_secs))
+}
+
+fn apply_seek_state(
+    ps: &mut PlayerStateSnapshot,
+    seconds: f64,
+) -> (f64, bool, Option<TrackItem>, f64) {
+    let clamped = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    ps.position_secs = clamped;
+    (
+        clamped,
+        ps.is_playing,
+        ps.current_track.clone(),
+        ps.duration_secs,
+    )
+}
+
+fn apply_repeat_shuffle_state(
+    ps: &mut PlayerStateSnapshot,
+    repeat_mode: Option<String>,
+    shuffle: Option<bool>,
+) {
+    if let Some(r) = repeat_mode {
+        ps.repeat_mode = r;
+    }
+    if let Some(s) = shuffle {
+        ps.shuffle = s;
+    }
+}
+
 #[tauri::command]
 pub fn get_player_state(state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
     state.player_state.lock().clone()
@@ -515,26 +587,7 @@ pub async fn play_track(
     let generation = {
         let mut ps = state.player_state.lock();
         let generation = state.next_playback_generation();
-        ps.current_track = Some(track.clone());
-        ps.is_buffering = true;
-        ps.is_playing = true;
-        ps.position_secs = 0.0;
-        ps.duration_secs = track.duration_secs as f64;
-        ps.error_message = None;
-        ps.sponsor_segments.clear();
-        if let Some(q) = queue {
-            if q.is_empty() {
-                ps.queue = vec![track.clone()];
-                ps.queue_index = 0;
-            } else {
-                let max_idx = q.len() - 1;
-                ps.queue = q;
-                ps.queue_index = queue_index.unwrap_or(0).min(max_idx);
-            }
-        } else if ps.queue.is_empty() {
-            ps.queue = vec![track.clone()];
-            ps.queue_index = 0;
-        }
+        apply_play_track_state(&mut ps, &track, queue, queue_index);
         generation
     };
     state.push_recent(track.clone());
@@ -860,22 +913,12 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
 #[tauri::command]
 pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
     let needs_cold_load = state.current_streams.lock().is_empty();
-    let (next_playing, track_opt, pos, dur) = {
+    let (next_playing, track, pos, dur) = {
         let mut ps = state.player_state.lock();
-        if ps.current_track.is_none() {
-            return ps.clone();
+        match apply_toggle_play_pause_state(&mut ps, needs_cold_load) {
+            Some(transition) => transition,
+            None => return ps.clone(),
         }
-        ps.is_playing = !ps.is_playing;
-        if ps.is_playing && needs_cold_load {
-            ps.is_buffering = true;
-            ps.error_message = None;
-        }
-        (
-            ps.is_playing,
-            ps.current_track.clone(),
-            ps.position_secs,
-            ps.duration_secs,
-        )
     };
 
     if next_playing && needs_cold_load {
@@ -891,9 +934,7 @@ pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> Pl
             AudioCommand::Pause
         });
         state.update_smtc_playback(next_playing, pos);
-        if let Some(track) = track_opt {
-            state.discord.update_track(track, next_playing, pos, dur);
-        }
+        state.discord.update_track(track, next_playing, pos, dur);
         if !next_playing {
             state.persist_session();
         }
@@ -910,12 +951,10 @@ pub fn seek_to(
     state: State<'_, SharedAppState>,
     seconds: f64,
 ) -> PlayerStateSnapshot {
-    let clamped = seconds.max(0.0);
     let has_loaded_stream = !state.current_streams.lock().is_empty();
-    let (playing, track_opt, dur) = {
+    let (clamped, playing, track_opt, dur) = {
         let mut ps = state.player_state.lock();
-        ps.position_secs = clamped;
-        (ps.is_playing, ps.current_track.clone(), ps.duration_secs)
+        apply_seek_state(&mut ps, seconds)
     };
     if has_loaded_stream {
         state.audio.send(AudioCommand::Seek(clamped));
@@ -1052,12 +1091,7 @@ pub fn set_repeat_shuffle(
 ) -> PlayerStateSnapshot {
     {
         let mut ps = state.player_state.lock();
-        if let Some(r) = repeat_mode {
-            ps.repeat_mode = r;
-        }
-        if let Some(s) = shuffle {
-            ps.shuffle = s;
-        }
+        apply_repeat_shuffle_state(&mut ps, repeat_mode, shuffle);
     }
     let snap = state.player_state.lock().clone();
     state.persist_session();
@@ -1113,4 +1147,191 @@ pub fn get_privacy_stats(state: State<'_, SharedAppState>) -> PrivacyStats {
 pub fn sanitize_share_url(state: State<'_, SharedAppState>, url: String) -> String {
     let cfg = state.config.lock().do_not_track.clone();
     state.dnt.sanitize_url(&url, &cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_play_track_state, apply_repeat_shuffle_state, apply_seek_state,
+        apply_toggle_play_pause_state,
+    };
+    use crate::models::{PlayerStateSnapshot, SponsorSegment, TrackItem};
+
+    fn make_track(id: &str, duration_secs: u32) -> TrackItem {
+        TrackItem {
+            video_id: id.into(),
+            title: format!("Title {id}"),
+            artist: "Artist".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs,
+            thumbnail_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn play_track_state_clamps_queue_index_handles_empty_queue_and_clears_transient_fields() {
+        let track_a = make_track("dQw4w9WgXcQ", 213);
+        let track_b = make_track("9bZkp7q19f0", 252);
+        let mut ps = PlayerStateSnapshot {
+            position_secs: 42.5,
+            error_message: Some("previous stream error".into()),
+            sponsor_segments: vec![SponsorSegment {
+                uuid: "seg-1".into(),
+                category: "sponsor".into(),
+                start: 10.0,
+                end: 20.0,
+            }],
+            ..Default::default()
+        };
+
+        // Out-of-bounds queue_index clamps to last queue element and transient fields reset.
+        apply_play_track_state(
+            &mut ps,
+            &track_b,
+            Some(vec![track_a.clone(), track_b.clone()]),
+            Some(99),
+        );
+        assert_eq!(
+            ps.current_track.as_ref().map(|t| t.video_id.as_str()),
+            Some("9bZkp7q19f0")
+        );
+        assert!(ps.is_buffering);
+        assert!(ps.is_playing);
+        assert_eq!(ps.position_secs, 0.0);
+        assert_eq!(ps.duration_secs, 252.0);
+        assert!(ps.error_message.is_none());
+        assert!(ps.sponsor_segments.is_empty());
+        assert_eq!(ps.queue.len(), 2);
+        assert_eq!(ps.queue_index, 1);
+
+        // Explicit empty queue falls back to a single-track queue containing the played track.
+        apply_play_track_state(&mut ps, &track_a, Some(Vec::new()), Some(5));
+        assert_eq!(ps.queue.len(), 1);
+        assert_eq!(ps.queue[0].video_id, "dQw4w9WgXcQ");
+        assert_eq!(ps.queue_index, 0);
+
+        // Omitting queue when existing queue is non-empty preserves existing queue and queue_index.
+        ps.queue = vec![track_a.clone(), track_b.clone()];
+        ps.queue_index = 1;
+        apply_play_track_state(&mut ps, &track_a, None, None);
+        assert_eq!(ps.queue.len(), 2);
+        assert_eq!(ps.queue_index, 1);
+
+        // Omitting queue when existing queue is empty initializes a single-track queue.
+        ps.queue.clear();
+        apply_play_track_state(&mut ps, &track_b, None, None);
+        assert_eq!(ps.queue.len(), 1);
+        assert_eq!(ps.queue[0].video_id, "9bZkp7q19f0");
+        assert_eq!(ps.queue_index, 0);
+    }
+
+    #[test]
+    fn toggle_play_pause_state_handles_idle_normal_and_cold_resume_transitions() {
+        let mut idle = PlayerStateSnapshot::default();
+        assert!(apply_toggle_play_pause_state(&mut idle, true).is_none());
+        assert!(!idle.is_playing);
+        assert!(!idle.is_buffering);
+
+        let track = make_track("dQw4w9WgXcQ", 213);
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(track),
+            is_playing: false,
+            is_buffering: false,
+            position_secs: 35.0,
+            duration_secs: 213.0,
+            error_message: Some("stale error".into()),
+            ..Default::default()
+        };
+
+        // Cold resume: paused -> playing with empty stream sets buffering and clears stale error.
+        let (playing, resumed_track, pos, dur) =
+            apply_toggle_play_pause_state(&mut ps, true).expect("active track transition");
+        assert!(playing);
+        assert_eq!(resumed_track.video_id, "dQw4w9WgXcQ");
+        assert_eq!(pos, 35.0);
+        assert_eq!(dur, 213.0);
+        assert!(ps.is_playing);
+        assert!(ps.is_buffering);
+        assert!(ps.error_message.is_none());
+
+        // Normal pause: playing -> paused does not trigger cold-load buffering.
+        ps.is_buffering = false;
+        let (playing_after_pause, _, _, _) =
+            apply_toggle_play_pause_state(&mut ps, false).expect("pause transition");
+        assert!(!playing_after_pause);
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+
+        // Normal resume (stream already loaded): paused -> playing keeps buffering false and preserves error state untouched.
+        let (playing_warm, _, _, _) =
+            apply_toggle_play_pause_state(&mut ps, false).expect("warm resume transition");
+        assert!(playing_warm);
+        assert!(ps.is_playing);
+        assert!(!ps.is_buffering);
+    }
+
+    #[test]
+    fn seek_state_clamps_negative_and_non_finite_positions() {
+        let track = make_track("dQw4w9WgXcQ", 200);
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(track),
+            is_playing: true,
+            position_secs: 50.0,
+            duration_secs: 200.0,
+            ..Default::default()
+        };
+
+        let (clamped, playing, track_opt, dur) = apply_seek_state(&mut ps, 75.25);
+        assert_eq!(clamped, 75.25);
+        assert_eq!(ps.position_secs, 75.25);
+        assert!(playing);
+        assert_eq!(
+            track_opt.as_ref().map(|t| t.video_id.as_str()),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(dur, 200.0);
+
+        let (neg, _, _, _) = apply_seek_state(&mut ps, -12.5);
+        assert_eq!(neg, 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+
+        let (nan, _, _, _) = apply_seek_state(&mut ps, f64::NAN);
+        assert_eq!(nan, 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+
+        let (inf, _, _, _) = apply_seek_state(&mut ps, f64::INFINITY);
+        assert_eq!(inf, 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+
+        let (neg_inf, _, _, _) = apply_seek_state(&mut ps, f64::NEG_INFINITY);
+        assert_eq!(neg_inf, 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+    }
+
+    #[test]
+    fn repeat_shuffle_state_updates_only_specified_fields() {
+        let mut ps = PlayerStateSnapshot {
+            repeat_mode: "off".into(),
+            shuffle: false,
+            ..Default::default()
+        };
+
+        apply_repeat_shuffle_state(&mut ps, Some("one".into()), None);
+        assert_eq!(ps.repeat_mode, "one");
+        assert!(!ps.shuffle);
+
+        apply_repeat_shuffle_state(&mut ps, None, Some(true));
+        assert_eq!(ps.repeat_mode, "one");
+        assert!(ps.shuffle);
+
+        apply_repeat_shuffle_state(&mut ps, Some("all".into()), Some(false));
+        assert_eq!(ps.repeat_mode, "all");
+        assert!(!ps.shuffle);
+
+        apply_repeat_shuffle_state(&mut ps, None, None);
+        assert_eq!(ps.repeat_mode, "all");
+        assert!(!ps.shuffle);
+    }
 }

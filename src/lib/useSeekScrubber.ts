@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useRef,
   useState,
@@ -13,6 +12,23 @@ export interface UseSeekScrubberOptions {
   setSeekPreviewSecs: (secs: number | null) => void;
 }
 
+export interface SeekScrubberControllerOptions {
+  seekTo: (secs: number) => Promise<void>;
+  setSeekPreviewSecs: (secs: number | null) => void;
+  onScrubbingChange?: (scrubbing: boolean) => void;
+}
+
+export interface SeekScrubberController {
+  isScrubbing: () => boolean;
+  pointerDown: () => void;
+  change: (value: number) => void;
+  commit: () => void;
+  keyUp: (value: number) => void;
+  blur: () => void;
+  unmount: () => void;
+  setCallbacks: (opts: SeekScrubberControllerOptions) => void;
+}
+
 export type SeekRangeProps = Pick<
   InputHTMLAttributes<HTMLInputElement>,
   'onPointerDown' | 'onChange' | 'onPointerUp' | 'onPointerCancel' | 'onKeyUp' | 'onBlur'
@@ -23,32 +39,83 @@ export interface UseSeekScrubberResult {
   rangeProps: SeekRangeProps;
 }
 
+export function createSeekScrubberController(
+  opts: SeekScrubberControllerOptions,
+): SeekScrubberController {
+  let callbacks = opts;
+  let scrubbing = false;
+  let scrubValue: number | null = null;
+
+  const commit = () => {
+    if (!scrubbing && scrubValue === null) return;
+    const target = scrubValue;
+    scrubValue = null;
+    scrubbing = false;
+    callbacks.onScrubbingChange?.(false);
+    if (target !== null) {
+      void callbacks.seekTo(target);
+    } else {
+      callbacks.setSeekPreviewSecs(null);
+    }
+  };
+
+  return {
+    isScrubbing: () => scrubbing,
+    pointerDown: () => {
+      scrubbing = true;
+      callbacks.onScrubbingChange?.(true);
+    },
+    change: (value: number) => {
+      scrubValue = value;
+      scrubbing = true;
+      callbacks.onScrubbingChange?.(true);
+      callbacks.setSeekPreviewSecs(value);
+    },
+    commit,
+    keyUp: (value: number) => {
+      if (!scrubbing && scrubValue === null) return;
+      scrubValue = value;
+      commit();
+    },
+    blur: () => {
+      if (scrubValue !== null) commit();
+    },
+    unmount: () => {
+      if (scrubbing || scrubValue !== null) {
+        scrubbing = false;
+        scrubValue = null;
+        callbacks.setSeekPreviewSecs(null);
+      }
+    },
+    setCallbacks: (nextOpts: SeekScrubberControllerOptions) => {
+      callbacks = nextOpts;
+    },
+  };
+}
+
 export function useSeekScrubber({
   seekTo,
   setSeekPreviewSecs,
 }: UseSeekScrubberOptions): UseSeekScrubberResult {
   const [isScrubbing, setIsScrubbing] = useState(false);
-  const isScrubbingRef = useRef(false);
-  const scrubValueRef = useRef<number | null>(null);
-  const setSeekPreviewSecsRef = useRef(setSeekPreviewSecs);
-  setSeekPreviewSecsRef.current = setSeekPreviewSecs;
-
-  const commitScrub = useCallback(() => {
-    if (!isScrubbingRef.current && scrubValueRef.current === null) return;
-    const target = scrubValueRef.current;
-    scrubValueRef.current = null;
-    isScrubbingRef.current = false;
-    setIsScrubbing(false);
-    if (target !== null) {
-      void seekTo(target);
-    } else {
-      setSeekPreviewSecs(null);
-    }
-  }, [seekTo, setSeekPreviewSecs]);
+  const controllerRef = useRef<SeekScrubberController | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = createSeekScrubberController({
+      seekTo,
+      setSeekPreviewSecs,
+      onScrubbingChange: setIsScrubbing,
+    });
+  }
+  const controller = controllerRef.current;
+  controller.setCallbacks({
+    seekTo,
+    setSeekPreviewSecs,
+    onScrubbingChange: setIsScrubbing,
+  });
 
   useEffect(() => {
     if (!isScrubbing) return;
-    const onRelease = () => commitScrub();
+    const onRelease = () => controller.commit();
     window.addEventListener('pointerup', onRelease);
     window.addEventListener('pointercancel', onRelease);
     window.addEventListener('blur', onRelease);
@@ -57,41 +124,25 @@ export function useSeekScrubber({
       window.removeEventListener('pointercancel', onRelease);
       window.removeEventListener('blur', onRelease);
     };
-  }, [isScrubbing, commitScrub]);
+  }, [isScrubbing, controller]);
 
   useEffect(() => {
     return () => {
-      if (isScrubbingRef.current || scrubValueRef.current !== null) {
-        isScrubbingRef.current = false;
-        scrubValueRef.current = null;
-        setSeekPreviewSecsRef.current(null);
-      }
+      controller.unmount();
     };
-  }, []);
+  }, [controller]);
 
   const rangeProps: SeekRangeProps = {
-    onPointerDown: () => {
-      isScrubbingRef.current = true;
-      setIsScrubbing(true);
-    },
+    onPointerDown: () => controller.pointerDown(),
     onChange: (e: ChangeEvent<HTMLInputElement>) => {
-      const v = Number(e.target.value);
-      scrubValueRef.current = v;
-      isScrubbingRef.current = true;
-      setIsScrubbing(true);
-      setSeekPreviewSecs(v);
+      controller.change(Number(e.target.value));
     },
-    onPointerUp: () => commitScrub(),
-    onPointerCancel: () => commitScrub(),
+    onPointerUp: () => controller.commit(),
+    onPointerCancel: () => controller.commit(),
     onKeyUp: (e: KeyboardEvent<HTMLInputElement>) => {
-      if (!isScrubbingRef.current && scrubValueRef.current === null) return;
-      const v = Number(e.currentTarget.value);
-      scrubValueRef.current = v;
-      commitScrub();
+      controller.keyUp(Number(e.currentTarget.value));
     },
-    onBlur: () => {
-      if (scrubValueRef.current !== null) commitScrub();
-    },
+    onBlur: () => controller.blur(),
   };
 
   return { isScrubbing, rangeProps };

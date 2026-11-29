@@ -373,8 +373,14 @@ pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnap
 
 #[cfg(test)]
 mod tests {
-    use super::{PlaybackGeneration, apply_last_session, build_last_session_snapshot};
-    use crate::models::{PlayerStateSnapshot, TrackItem};
+    use super::{
+        FetchCache, MAX_CACHED_COLLECTIONS, MAX_CACHED_SEARCHES, PlaybackGeneration,
+        apply_last_session, build_last_session_snapshot,
+    };
+    use crate::models::{
+        CollectionDetail, LastSessionSnapshot, PlayerStateSnapshot, ShelfItem, TrackItem,
+    };
+    use std::time::Duration;
 
     fn make_track(i: usize) -> TrackItem {
         TrackItem {
@@ -386,6 +392,36 @@ mod tests {
             album_id: None,
             duration_secs: 200,
             thumbnail_url: String::new(),
+        }
+    }
+
+    fn make_shelf_item(i: usize) -> ShelfItem {
+        ShelfItem {
+            id: format!("col_{i:04}"),
+            title: format!("Album {i}"),
+            subtitle: "Artist".into(),
+            thumbnail_url: String::new(),
+            kind: "album".into(),
+            video_id: None,
+            duration_secs: None,
+            artist_id: None,
+        }
+    }
+
+    fn make_collection(i: usize) -> CollectionDetail {
+        CollectionDetail {
+            id: format!("col_{i:04}"),
+            title: format!("Collection {i}"),
+            subtitle: "Subtitle".into(),
+            thumbnail_url: String::new(),
+            kind: "album".into(),
+            tracks: vec![make_track(i)],
+            description: None,
+            subscriber_count: None,
+            albums: Vec::new(),
+            singles: Vec::new(),
+            playlists: Vec::new(),
+            similar_artists: Vec::new(),
         }
     }
 
@@ -455,5 +491,122 @@ mod tests {
 
         visible.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(visible.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn fetch_cache_normalizes_search_keys_evicts_at_capacity_and_clears() {
+        let mut cache = FetchCache::default();
+        let initial_tracks = vec![make_track(1)];
+        let initial_collections = vec![make_shelf_item(1)];
+        cache.put_search(
+            "  AURORA  ",
+            (initial_tracks.clone(), initial_collections.clone()),
+        );
+
+        let (hit_tracks, hit_collections) = cache
+            .get_search("aurora")
+            .expect("case-insensitive trimmed search hit");
+        assert_eq!(hit_tracks.len(), 1);
+        assert_eq!(hit_tracks[0].video_id, "vid_0001");
+        assert_eq!(hit_collections.len(), 1);
+        assert_eq!(hit_collections[0].id, "col_0001");
+
+        // Fill search cache past MAX_CACHED_SEARCHES and verify capacity cap + newest entries kept.
+        cache.clear();
+        for i in 0..MAX_CACHED_SEARCHES {
+            cache.put_search(&format!("query-{i}"), (vec![make_track(i)], Vec::new()));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        for i in MAX_CACHED_SEARCHES..(MAX_CACHED_SEARCHES + 5) {
+            cache.put_search(&format!("query-{i}"), (vec![make_track(i)], Vec::new()));
+        }
+        assert!(cache.searches.len() <= MAX_CACHED_SEARCHES);
+        for i in MAX_CACHED_SEARCHES..(MAX_CACHED_SEARCHES + 5) {
+            let (tracks, _) = cache
+                .get_search(&format!("query-{i}"))
+                .expect("newest search entry should remain cached");
+            assert_eq!(tracks[0].video_id, format!("vid_{i:04}"));
+        }
+
+        // Fill collection cache past MAX_CACHED_COLLECTIONS and verify capacity cap + newest entries kept.
+        for i in 0..MAX_CACHED_COLLECTIONS {
+            cache.put_collection("album", &format!("id-{i}"), make_collection(i));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        for i in MAX_CACHED_COLLECTIONS..(MAX_CACHED_COLLECTIONS + 5) {
+            cache.put_collection("album", &format!("id-{i}"), make_collection(i));
+        }
+        assert!(cache.collections.len() <= MAX_CACHED_COLLECTIONS);
+        for i in MAX_CACHED_COLLECTIONS..(MAX_CACHED_COLLECTIONS + 5) {
+            let detail = cache
+                .get_collection("album", &format!("id-{i}"))
+                .expect("newest collection entry should remain cached");
+            assert_eq!(detail.id, format!("col_{i:04}"));
+        }
+
+        // Clear removes both search and collection entries.
+        let newest_search = format!("query-{}", MAX_CACHED_SEARCHES + 4);
+        let newest_collection = format!("id-{}", MAX_CACHED_COLLECTIONS + 4);
+        cache.clear();
+        assert!(cache.get_search(&newest_search).is_none());
+        assert!(cache.get_collection("album", &newest_collection).is_none());
+    }
+
+    #[test]
+    fn apply_last_session_handles_out_of_bounds_index_and_empty_queue_safely() {
+        let track_a = make_track(1);
+        let track_b = make_track(2);
+        let mut ps = PlayerStateSnapshot {
+            is_playing: true,
+            is_buffering: true,
+            ..Default::default()
+        };
+
+        let malformed = LastSessionSnapshot {
+            current_track: track_b.clone(),
+            position_secs: -10.0,
+            duration_secs: 180.0,
+            queue: vec![track_a.clone(), track_b.clone()],
+            queue_index: 99,
+            repeat_mode: "invalid-mode".into(),
+            shuffle: true,
+        };
+        apply_last_session(&mut ps, malformed);
+
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+        assert!(ps.queue_index < ps.queue.len());
+        assert_eq!(ps.queue_index, 1);
+        assert!(ps.position_secs >= 0.0);
+        assert_eq!(ps.position_secs, 0.0);
+        assert_eq!(ps.repeat_mode, "off");
+        assert!(ps.shuffle);
+        assert_eq!(
+            ps.current_track.as_ref().map(|t| t.video_id.as_str()),
+            Some("vid_0002")
+        );
+
+        // Empty queue falls back to a single-track queue with index 0 and consistent current_track.
+        let empty_queue_session = LastSessionSnapshot {
+            current_track: track_a.clone(),
+            position_secs: 42.0,
+            duration_secs: 200.0,
+            queue: Vec::new(),
+            queue_index: 5,
+            repeat_mode: "one".into(),
+            shuffle: false,
+        };
+        apply_last_session(&mut ps, empty_queue_session);
+
+        assert!(!ps.is_playing);
+        assert_eq!(ps.queue.len(), 1);
+        assert_eq!(ps.queue[0].video_id, "vid_0001");
+        assert_eq!(ps.queue_index, 0);
+        assert_eq!(
+            ps.current_track.as_ref().map(|t| t.video_id.as_str()),
+            Some("vid_0001")
+        );
+        assert_eq!(ps.position_secs, 42.0);
+        assert_eq!(ps.repeat_mode, "one");
     }
 }
