@@ -330,6 +330,12 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+export function isShortcutCaptureActive(
+  doc: Pick<Document, 'querySelector'> | null = typeof document !== 'undefined' ? document : null,
+): boolean {
+  return Boolean(doc?.querySelector('[data-shortcut-capture="true"]'));
+}
+
 export function findShortcutConflict(
   shortcuts: PlaybackShortcutsConfig,
   action: PlaybackShortcutAction,
@@ -338,7 +344,7 @@ export function findShortcutConflict(
   const normalized = normalizeShortcut(candidate);
   if (!normalized) return null;
 
-  if (RESERVED_APP_SHORTCUTS.has(normalized)) {
+  if (isReservedShortcut(normalized)) {
     return { kind: 'reserved' };
   }
 
@@ -399,6 +405,33 @@ const SUPPRESSED_BROWSER_CTRL_SHIFT_KEYS = new Set([
   't', // reopen closed tab
   'delete', // clear browsing data
 ]);
+
+/**
+ * Returns true when a normalized shortcut combo is reserved by Bragi app chrome
+ * or suppressed at the WebView2 browser layer (preventing dead-letter bindings).
+ */
+export function isReservedShortcut(normalized: string): boolean {
+  if (!normalized) return false;
+  if (RESERVED_APP_SHORTCUTS.has(normalized)) return true;
+  if (normalized === 'F12' || normalized === 'Alt+D') return true;
+  if (SUPPRESSED_BROWSER_FUNCTION_KEYS.has(normalized)) return true;
+
+  if (normalized.startsWith('Ctrl+Shift+')) {
+    const key = normalized.slice('Ctrl+Shift+'.length).toLowerCase();
+    return SUPPRESSED_BROWSER_CTRL_SHIFT_KEYS.has(key) || key === 'i' || key === 'j' || key === 'c';
+  }
+
+  if (
+    normalized.startsWith('Ctrl+') &&
+    !normalized.startsWith('Ctrl+Alt+') &&
+    !normalized.startsWith('Ctrl+Shift+')
+  ) {
+    const key = normalized.slice('Ctrl+'.length).toLowerCase();
+    return SUPPRESSED_BROWSER_CTRL_KEYS.has(key) || key === 'r';
+  }
+
+  return false;
+}
 
 /**
  * Returns true when a keydown event would trigger an unwanted native Edge/WebView2 browser
