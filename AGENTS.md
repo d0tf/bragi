@@ -30,7 +30,7 @@ src/
 │   ├── ui/               # Design-system v2 primitives (Button, Select, MediaCard, AsciiField, etc.)
 │   ├── layout/           # Window chrome & navigation (TitleBar, Sidebar)
 │   ├── player/           # PlayerBar, QueueDrawer, VolumeHud, SponsorBlockToast
-│   └── overlays/         # Full-stage overlays & modals (LyricsStage, AuthModal, AppContextMenu)
+│   └── overlays/         # Full-stage overlays & modals (LyricsStage, lyrics/, AuthModal, AppContextMenu)
 ├── pages/                # 5 primary routes (HomePage, SearchPage, LibraryPage, EqualizerPage, SettingsPage) + CollectionPage drill-down
 ├── stores/               # Zustand app store + Vitest tests
 ├── lib/                  # Typed Tauri IPC wrappers (tauri.ts), motion.ts, useSeekScrubber.ts + tests
