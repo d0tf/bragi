@@ -103,6 +103,24 @@ pub fn is_valid_https_stream_url(raw: &str) -> bool {
         && crate::plugins::sponsorblock::is_public_url_host(parsed.host())
 }
 
+pub const MAX_SAFE_HTTP_REDIRECTS: usize = 5;
+
+/// Redirect policy that permits legitimate public HTTPS CDN hops (such as
+/// `googlevideo.com` 302 redirects) up to `MAX_SAFE_HTTP_REDIRECTS`, while
+/// blocking HTTP downgrades, embedded credentials, and redirects to loopback
+/// or private/link-local hosts.
+pub fn build_safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_SAFE_HTTP_REDIRECTS {
+            return attempt.error("too many HTTP redirects");
+        }
+        if !is_valid_https_stream_url(attempt.url().as_str()) {
+            return attempt.error("blocked redirect to disallowed host or scheme");
+        }
+        attempt.follow()
+    })
+}
+
 pub fn is_valid_youtube_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -367,5 +385,78 @@ mod tests {
             "https://i.ytimg.com/vi/abc/hqdefault.jpg"
         );
         assert_eq!(normalize_thumbnail_url("   "), "");
+    }
+
+    #[tokio::test]
+    async fn safe_redirect_policy_blocks_http_downgrade_and_loopback_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect test listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 4096 {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
+                let location = if req.starts_with("GET /to-http ") {
+                    "http://example.com/audio.webm"
+                } else {
+                    "https://127.0.0.1/secret"
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(build_safe_redirect_policy())
+            .build()
+            .expect("build client with safe redirect policy");
+
+        let http_err = client
+            .get(format!("http://{addr}/to-http"))
+            .send()
+            .await
+            .expect_err("expected HTTP downgrade redirect to be blocked");
+        assert!(
+            http_err.is_redirect(),
+            "expected redirect error for HTTP downgrade, got: {http_err:?}"
+        );
+
+        let loopback_err = client
+            .get(format!("http://{addr}/to-loopback"))
+            .send()
+            .await
+            .expect_err("expected loopback redirect to be blocked");
+        assert!(
+            loopback_err.is_redirect(),
+            "expected redirect error for loopback redirect, got: {loopback_err:?}"
+        );
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }
