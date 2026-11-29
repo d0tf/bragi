@@ -92,6 +92,22 @@ impl HttpRangeMediaSource {
     }
 }
 
+fn validate_range_status(status: u16, start: u64) -> io::Result<()> {
+    if status == 206 || (start == 0 && status == 200) {
+        return Ok(());
+    }
+    if start > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("Upstream ignored Range header at offset {start} (HTTP {status})"),
+        ));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Other,
+        format!("HTTP status {status} for audio range"),
+    ))
+}
+
 fn fetch_range(
     http: &reqwest::Client,
     runtime: &tokio::runtime::Handle,
@@ -113,17 +129,13 @@ fn fetch_range(
         if let Some(ua_val) = ua {
             req = req.header(USER_AGENT, ua_val);
         }
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("HTTP range error: {e}")))?;
 
-        if !resp.status().is_success() && resp.status().as_u16() != 206 {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("HTTP status {} for audio range", resp.status()),
-            ));
-        }
+        let status = resp.status().as_u16();
+        validate_range_status(status, start)?;
 
         let total_from_header = resp
             .headers()
@@ -132,19 +144,43 @@ fn fetch_range(
             .and_then(|s| s.rsplit('/').next())
             .and_then(|n| n.parse::<u64>().ok())
             .or_else(|| {
-                if resp.status().as_u16() == 200 {
+                if status == 200 {
                     resp.content_length()
                 } else {
                     None
                 }
             });
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("HTTP body error: {e}")))?;
+        let expected_len = (end.saturating_sub(start).saturating_add(1)) as usize;
+        let data = if status == 200 {
+            let mut buf = Vec::with_capacity(expected_len.min(CHUNK_SIZE as usize));
+            while buf.len() < expected_len {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = expected_len - buf.len();
+                        let take = chunk.len().min(remaining);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("HTTP body error: {e}"),
+                        ));
+                    }
+                }
+            }
+            buf
+        } else {
+            resp.bytes()
+                .await
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::Other, format!("HTTP body error: {e}"))
+                })?
+                .to_vec()
+        };
 
-        Ok((bytes.to_vec(), total_from_header))
+        Ok((data, total_from_header))
     })
 }
 
@@ -463,5 +499,62 @@ mod tests {
         .expect("open with custom UA");
 
         assert_eq!(seen_ua.lock().unwrap().as_str(), custom_ua);
+    }
+
+    #[test]
+    fn rejects_http_200_when_nonzero_range_offset_requested() {
+        assert!(validate_range_status(206, 524_288).is_ok());
+        assert!(validate_range_status(200, 0).is_ok());
+        let err = validate_range_status(200, 524_288).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            err.to_string().contains("524288"),
+            "unexpected error message: {err}"
+        );
+
+        // End-to-end check: a server ignoring Range and always returning 200 OK
+        // caps chunk 0 to CHUNK_SIZE and fails on chunk 1 instead of corrupting offsets.
+        let rt = test_runtime();
+        let total = (CHUNK_SIZE as usize) + 1024;
+        let full_body = Arc::new(synthetic_buffer(total));
+        let srv_body = Arc::clone(&full_body);
+        let addr = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let body = Arc::clone(&srv_body);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = socket.read(&mut buf).await;
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            addr
+        });
+
+        let url = format!("http://{addr}/full-200.webm");
+        let mut source = HttpRangeMediaSource::open(
+            url,
+            0,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        )
+        .expect("chunk 0 should accept 200 OK");
+        assert_eq!(source.byte_len(), Some(total as u64));
+        assert_eq!(source.chunks.get(&0).map(|c| c.len()), Some(CHUNK_SIZE as usize));
+
+        source.seek(SeekFrom::Start(CHUNK_SIZE)).expect("seek to chunk 1");
+        let mut buf = [0u8; 16];
+        let err = source.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
     }
 }
