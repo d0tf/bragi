@@ -279,6 +279,7 @@ pub fn run() {
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(20))
+                .redirect(ytm::build_safe_redirect_policy())
                 .build()
                 .expect("failed to build HTTP client");
 
