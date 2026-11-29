@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { listen } from '@tauri-apps/api/event';
 import { bragiApi, cleanArtistName, primaryArtistName, type LibraryData } from '@/lib/tauri';
+import type { ShareCollectionKind } from '@/lib/share';
 import type {
   AppConfig,
   AuthState,
@@ -25,6 +26,10 @@ export interface NavEntry {
   activeTab: NavTab;
   activeCollection: CollectionDetail | null;
 }
+
+export type ContextMenuTarget =
+  | { track: TrackItem; queueIndex?: number }
+  | { collection: { id: string; kind: ShareCollectionKind; title: string } };
 
 interface AppStore {
   initialized: boolean;
@@ -64,11 +69,11 @@ interface AppStore {
   shareToast: string | null;
   sponsorToast: SponsorSkipEvent | null;
   seekPreviewSecs: number | null;
-  contextMenuTarget: { track: TrackItem; queueIndex?: number } | null;
+  contextMenuTarget: ContextMenuTarget | null;
 
   init: () => Promise<void>;
   setSeekPreviewSecs: (secs: number | null) => void;
-  setContextMenuTarget: (target: { track: TrackItem; queueIndex?: number } | null) => void;
+  setContextMenuTarget: (target: ContextMenuTarget | null) => void;
   copyShareLink: (url: string, label?: string) => Promise<void>;
   setActiveTab: (tab: NavTab) => void;
   navigateBack: () => void;

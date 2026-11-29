@@ -21,11 +21,10 @@ import {
   X,
 } from 'lucide-react';
 import { gsap, prefersReducedMotion } from '@/lib/motion';
-import { buildCleanTrackShareUrl } from '@/lib/share';
+import { buildCleanCollectionShareUrl, buildCleanTrackShareUrl } from '@/lib/share';
 import { formatShortcutLabel, resolvePlaybackShortcuts } from '@/lib/shortcuts';
 import { Mono } from '@/components/ui';
-import { useAppStore } from '@/stores/appStore';
-import type { TrackItem } from '@/types/bragi';
+import { useAppStore, type ContextMenuTarget } from '@/stores/appStore';
 
 interface MenuState {
   x: number;
@@ -33,7 +32,7 @@ interface MenuState {
   editableEl: HTMLInputElement | HTMLTextAreaElement | null;
   hasSelection: boolean;
   selectedText: string;
-  trackTarget: { track: TrackItem; queueIndex?: number } | null;
+  contextTarget: ContextMenuTarget | null;
 }
 
 interface MenuItem {
@@ -103,8 +102,8 @@ export function AppContextMenu() {
       e.preventDefault();
       const target = e.target;
       const editableEl = isEditableInput(target);
-      const trackTarget = useAppStore.getState().contextMenuTarget;
-      if (trackTarget) {
+      const contextTarget = useAppStore.getState().contextMenuTarget;
+      if (contextTarget) {
         useAppStore.getState().setContextMenuTarget(null);
       }
 
@@ -126,7 +125,7 @@ export function AppContextMenu() {
         editableEl,
         hasSelection: selectedText.length > 0,
         selectedText,
-        trackTarget,
+        contextTarget,
       });
     };
 
@@ -280,8 +279,8 @@ export function AppContextMenu() {
       },
     ]);
   } else {
-    if (menu.trackTarget) {
-      const { track, queueIndex: targetQueueIdx } = menu.trackTarget;
+    if (menu.contextTarget && 'track' in menu.contextTarget) {
+      const { track, queueIndex: targetQueueIdx } = menu.contextTarget;
       const trackItems: MenuItem[] = [
         {
           id: 'play-next',
@@ -314,6 +313,19 @@ export function AppContextMenu() {
         });
       }
       sections.push(trackItems);
+    } else if (menu.contextTarget && 'collection' in menu.contextTarget) {
+      const { collection } = menu.contextTarget;
+      const collectionUrl = buildCleanCollectionShareUrl(collection.id, collection.kind);
+      if (collectionUrl) {
+        sections.push([
+          {
+            id: 'copy-collection-link',
+            label: 'Copy clean link',
+            icon: <Share2 size={14} strokeWidth={1.75} />,
+            onSelect: () => void copyShareLink(collectionUrl),
+          },
+        ]);
+      }
     }
 
     const canBack = lyricsOpen || navIndex > 0;
@@ -437,7 +449,7 @@ export function AppContextMenu() {
           icon: <ListMusic size={14} strokeWidth={1.75} />,
           onSelect: () => setQueueOpen(!queueOpen),
         },
-        ...(!menu.trackTarget && currentTrack
+        ...(!menu.contextTarget && currentTrack
           ? (() => {
               const currentUrl = buildCleanTrackShareUrl(currentTrack.video_id);
               return currentUrl

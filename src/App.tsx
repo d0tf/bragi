@@ -218,8 +218,8 @@ export default function App() {
       <div className="flex-1 min-h-0 flex relative overflow-hidden">
         <Sidebar />
 
-        {/* Framed page canvas with radius-lg top-left corner inside bg-deep chrome (DESIGN.md §3) */}
-        <main className="@container/main flex-1 min-w-0 overflow-y-auto bg-bg-canvas rounded-tl-lg bragi-surface">
+        {/* Framed page canvas with symmetric rounded top corners inside bg-deep chrome */}
+        <main className="@container/main flex-1 min-w-0 overflow-y-auto bg-bg-canvas rounded-t-lg bragi-surface">
           {errorMessage && (
             <div className="mx-8 mt-5 rounded-md bg-ember-soft px-4 py-2.5">
               <Text size="sm" tone="ember">

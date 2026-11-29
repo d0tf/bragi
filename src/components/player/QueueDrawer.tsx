@@ -38,14 +38,18 @@ export function QueueDrawer() {
   const [dropTarget, setDropTarget] = useState<{ idx: number; edge: QueueDropEdge } | null>(null);
   const inFlightRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
+  const wasOpenRef = useRef(false);
 
   // Keep the currently playing track visible as playback advances downward through the queue.
+  // Jump immediately when opening the drawer (no vertical bounce), and glide smoothly on track changes.
   useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open || queue.length === 0) return;
     const activeEl = listRef.current?.querySelector<HTMLElement>('[data-queue-current="true"]');
     activeEl?.scrollIntoView({
       block: 'nearest',
-      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      behavior: justOpened || prefersReducedMotion() ? 'auto' : 'smooth',
     });
   }, [open, queueIndex, queue.length]);
 
@@ -115,7 +119,7 @@ export function QueueDrawer() {
   return (
     <aside
       aria-label="Up next queue"
-      className="bragi-drawer-right w-[360px] shrink-0 bg-bg-deep border-l border-hairline flex flex-col"
+      className="relative z-[35] w-[360px] shrink-0 bg-bg-deep border-l border-hairline flex flex-col"
     >
       <div className="h-12 px-4 border-b border-hairline flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
