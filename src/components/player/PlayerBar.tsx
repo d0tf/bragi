@@ -22,6 +22,11 @@ import {
   PlayButton,
   Text,
 } from '@/components/ui';
+import {
+  isEditableEventTarget,
+  matchesShortcut,
+  resolvePlaybackShortcuts,
+} from '@/lib/shortcuts';
 import { cleanArtistName, formatTime } from '@/lib/tauri';
 import { useSeekScrubber } from '@/lib/useSeekScrubber';
 import { useAppStore } from '@/stores/appStore';
@@ -81,34 +86,97 @@ export function PlayerBar() {
     return () => window.removeEventListener('mousedown', handler);
   }, [qualityMenuOpen]);
 
-  // Local Space / ArrowUp / ArrowDown shortcuts (instant, zero animation — DESIGN.md §6)
+  // Customizable in-app playback shortcuts + ArrowUp/ArrowDown volume (instant, zero animation — DESIGN.md §6)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.code === 'Space' && player.current_track) {
-        e.preventDefault();
-        void togglePlayPause();
+      if (e.defaultPrevented) return;
+      if (isEditableEventTarget(e.target) || isEditableEventTarget(document.activeElement)) return;
+
+      const state = useAppStore.getState();
+      if (state.authModalOpen) return;
+
+      const shortcuts = resolvePlaybackShortcuts(state.config?.shortcuts);
+      const { player: p } = state;
+
+      if (matchesShortcut(e, shortcuts.play_pause)) {
+        if (p.current_track) {
+          e.preventDefault();
+          void state.togglePlayPause();
+        }
         return;
       }
-      if (!config?.precise_volume.enabled || !config?.precise_volume.arrows_shortcut) return;
+      if (matchesShortcut(e, shortcuts.next_track)) {
+        if (p.queue.length > 0) {
+          e.preventDefault();
+          void state.playNext();
+        }
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.prev_track)) {
+        if (p.current_track) {
+          e.preventDefault();
+          void state.playPrev();
+        }
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.seek_forward)) {
+        const trackDuration = Math.max(p.duration_secs, p.current_track?.duration_secs ?? 0);
+        if (p.current_track && trackDuration > 0) {
+          e.preventDefault();
+          void state.seekTo(Math.min(trackDuration, p.position_secs + 5));
+        }
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.seek_backward)) {
+        if (p.current_track) {
+          e.preventDefault();
+          void state.seekTo(Math.max(0, p.position_secs - 5));
+        }
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggle_mute)) {
+        e.preventDefault();
+        void state.setVolume(p.volume_percent, !p.is_muted);
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggle_lyrics)) {
+        if (p.current_track) {
+          e.preventDefault();
+          state.setLyricsOpen(!state.lyricsOpen);
+        }
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggle_queue)) {
+        e.preventDefault();
+        state.setQueueOpen(!state.queueOpen);
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggle_shuffle)) {
+        e.preventDefault();
+        void state.toggleShuffle();
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.cycle_repeat)) {
+        e.preventDefault();
+        void state.cycleRepeat();
+        return;
+      }
+
+      if (!state.config?.precise_volume.enabled || !state.config?.precise_volume.arrows_shortcut) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       if (e.code === 'ArrowUp') {
         e.preventDefault();
-        void stepVolume(true);
+        void state.stepVolume(true);
       } else if (e.code === 'ArrowDown') {
         e.preventDefault();
-        void stepVolume(false);
+        void state.stepVolume(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    config?.precise_volume.enabled,
-    config?.precise_volume.arrows_shortcut,
-    stepVolume,
-    togglePlayPause,
-    player.current_track,
-  ]);
+  }, []);
 
   const handleWheelVolume = (e: React.WheelEvent) => {
     if (!config?.precise_volume.enabled) return;
