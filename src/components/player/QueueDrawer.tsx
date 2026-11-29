@@ -9,6 +9,7 @@ import {
   QueueItem,
   Text,
 } from '@/components/ui';
+import { computeQueueDropIndex, type QueueDropEdge } from '@/lib/queue';
 import { cleanArtistName } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 
@@ -34,9 +35,7 @@ export function QueueDrawer() {
 
   const [discovering, setDiscovering] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
-  const [dropTarget, setDropTarget] = useState<{ idx: number; edge: 'before' | 'after' } | null>(
-    null,
-  );
+  const [dropTarget, setDropTarget] = useState<{ idx: number; edge: QueueDropEdge } | null>(null);
   const inFlightRef = useRef(false);
 
   if (!open) return null;
@@ -71,7 +70,7 @@ export function QueueDrawer() {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
     const rect = e.currentTarget.getBoundingClientRect();
-    const edge: 'before' | 'after' = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+    const edge: QueueDropEdge = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
     setDropTarget((prev) => (prev && prev.idx === idx && prev.edge === edge ? prev : { idx, edge }));
   };
 
@@ -79,7 +78,7 @@ export function QueueDrawer() {
     e.preventDefault();
     const fromIdx = dragIndex ?? Number.parseInt(e.dataTransfer.getData('text/plain'), 10);
     const rect = e.currentTarget.getBoundingClientRect();
-    const edge: 'before' | 'after' =
+    const edge: QueueDropEdge =
       dropTarget && dropTarget.idx === targetIdx
         ? dropTarget.edge
         : e.clientY < rect.top + rect.height / 2
@@ -89,17 +88,14 @@ export function QueueDrawer() {
     setDragIndex(null);
     setDropTarget(null);
 
-    if (!Number.isInteger(fromIdx) || fromIdx <= queueIndex || fromIdx >= queue.length) {
-      return;
-    }
-
-    const rawTarget = edge === 'after' ? targetIdx + 1 : targetIdx;
-    const adjusted = fromIdx < rawTarget ? rawTarget - 1 : rawTarget;
-    const minUpcoming = queueIndex + 1;
-    const maxUpcoming = queue.length - 1;
-    const toIdx = Math.max(minUpcoming, Math.min(maxUpcoming, adjusted));
-
-    if (fromIdx !== toIdx) {
+    const toIdx = computeQueueDropIndex({
+      fromIdx,
+      targetIdx,
+      edge,
+      queueIndex,
+      queueLength: queue.length,
+    });
+    if (toIdx !== null) {
       void reorderQueue(fromIdx, toIdx);
     }
   };
