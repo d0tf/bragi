@@ -98,6 +98,14 @@ pub struct ResolvedAudioStream {
     pub duration_secs: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AudioCacheStats {
+    pub entry_count: usize,
+    pub total_bytes: u64,
+    pub max_bytes: u64,
+    pub cache_dir: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SponsorSegment {
     pub uuid: String,

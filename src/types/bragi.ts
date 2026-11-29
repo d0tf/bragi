@@ -106,6 +106,18 @@ export interface PlaybackShortcutsConfig {
   cycle_repeat: string;
 }
 
+export interface AudioCacheConfig {
+  enabled: boolean;
+  max_size_mb: number;
+}
+
+export interface AudioCacheStats {
+  entry_count: number;
+  total_bytes: number;
+  max_bytes: number;
+  cache_dir: string;
+}
+
 export interface AppConfig {
   general: GeneralConfig;
   appearance: AppearanceConfig;
@@ -117,6 +129,7 @@ export interface AppConfig {
   discord: DiscordConfig;
   do_not_track: DoNotTrackConfig;
   shortcuts?: PlaybackShortcutsConfig;
+  audio_cache?: AudioCacheConfig;
 }
 
 export interface TrackItem {
@@ -175,7 +188,7 @@ export interface AudioStreamInfo {
   bitrate_kbps: number;
   sample_rate: number;
   quality_label: string;
-  source: 'rustypipe' | 'yt-dlp';
+  source: 'rustypipe' | 'yt-dlp' | 'cache';
 }
 
 export interface SponsorSegment {

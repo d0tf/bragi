@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   AmbientVideoInfo,
   AppConfig,
+  AudioCacheStats,
   AuthState,
   CollectionDetail,
   DeviceLoginPrompt,
@@ -107,6 +108,9 @@ export const bragiApi = {
 
   getPrivacyStats: () => invoke<PrivacyStats>('get_privacy_stats'),
   sanitizeShareUrl: (url: string) => invoke<string>('sanitize_share_url', { url }),
+
+  getAudioCacheStats: () => invoke<AudioCacheStats>('get_audio_cache_stats'),
+  clearAudioCache: () => invoke<AudioCacheStats>('clear_audio_cache'),
 };
 
 export function formatTime(seconds: number): string {

@@ -16,7 +16,7 @@ use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 use symphonia_opus::OpusDecoder;
@@ -99,6 +99,7 @@ impl OutputRecoveryTracker {
 pub enum AudioCommand {
     Load {
         stream: ResolvedAudioStream,
+        local_path: Option<std::path::PathBuf>,
         start_secs: f64,
         auto_play: bool,
     },
@@ -343,6 +344,7 @@ fn run_audio_thread(
             match cmd {
                 AudioCommand::Load {
                     stream,
+                    local_path,
                     start_secs,
                     auto_play,
                 } => {
@@ -361,18 +363,43 @@ fn run_audio_thread(
                         is_buffering: true,
                     });
 
-                    match HttpRangeMediaSource::open(
-                        stream.url.clone(),
-                        stream.content_length,
-                        stream.user_agent.clone(),
-                        http.clone(),
-                        runtime.clone(),
-                    ) {
+                    let source_res: Result<Box<dyn MediaSource>, std::io::Error> = match local_path
+                    {
+                        Some(path) => match std::fs::File::open(&path) {
+                            Ok(file) => Ok(Box::new(file)),
+                            Err(file_err) => {
+                                tracing::warn!(
+                                    "Failed to open cached audio file {}: {file_err}",
+                                    path.display()
+                                );
+                                if !stream.url.is_empty() {
+                                    HttpRangeMediaSource::open(
+                                        stream.url.clone(),
+                                        stream.content_length,
+                                        stream.user_agent.clone(),
+                                        http.clone(),
+                                        runtime.clone(),
+                                    )
+                                    .map(|s| Box::new(s) as Box<dyn MediaSource>)
+                                } else {
+                                    Err(file_err)
+                                }
+                            }
+                        },
+                        None => HttpRangeMediaSource::open(
+                            stream.url.clone(),
+                            stream.content_length,
+                            stream.user_agent.clone(),
+                            http.clone(),
+                            runtime.clone(),
+                        )
+                        .map(|s| Box::new(s) as Box<dyn MediaSource>),
+                    };
+
+                    match source_res {
                         Ok(source) => {
-                            let mss = MediaSourceStream::new(
-                                Box::new(source),
-                                MediaSourceStreamOptions::default(),
-                            );
+                            let mss =
+                                MediaSourceStream::new(source, MediaSourceStreamOptions::default());
                             let mut hint = Hint::new();
                             if stream.mime_type.contains("webm") {
                                 hint.with_extension("webm");

@@ -1,3 +1,4 @@
+use crate::audio::cache::AudioCache;
 use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
 use crate::config::AppConfig;
@@ -114,6 +115,7 @@ pub struct AppState {
     pub rustypipe: RustyPipe,
     pub auth: AuthManager,
     pub audio: AudioEngineHandle,
+    pub audio_cache: AudioCache,
     pub lyrics: LyricsService,
     pub discord: DiscordHandle,
     pub dnt: DoNotTrackGuard,
