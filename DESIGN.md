@@ -175,7 +175,7 @@ Rules:
 ## 8. Screens
 
 - **TitleBar**: mark + "Bragi" wordmark (Clash Display) + Private badge · centered SearchField with `Ctrl K` · avatar + window controls.
-- **Sidebar**: five items, no "Navigation" heading — Home, Search, Library, Equalizer (badge Off/Flat/preset), Settings. Audio engine card at bottom: "Audio engine" + codec badge, mono `148 kbps · 48.0 kHz`.
+- **Sidebar**: four items, no "Navigation" heading — Home, Library, Equalizer (badge Off/Flat/preset), Settings (Search lives in the centered `TitleBar` `Ctrl K` field). Audio engine card at bottom: "Audio engine" + codec badge, mono `148 kbps · 48.0 kHz`.
 - **Home**: ASCII `aurora` hero (~208px) with Label eyebrow (e.g. "Saturday night"), `Display` greeting, one-line sub ("Synced with YouTube Music · 949 liked songs") and a **Resume** card on the right. Then **Quick picks** (3-column TrackRow grid, 9 items, "Play all" link) and **Listen again** / **Song mixes** (MediaCard rows). No promo banner. Refresh lives in a "…" menu; sync silently, toast on failure.
 - **Search**: the title-bar field *is* the search; no separate Search button. Sections: Top result · Songs (TrackRows) · Albums · Artists · Playlists. Empty state uses ASCII `fjord`.
 - **Library**: Heading + chips (All · Playlists 11 · Liked songs 949 · History 132). Saved playlists as MediaCards; Liked songs as TrackRow table with header; Play all (primary) + Shuffle (secondary).

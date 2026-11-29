@@ -12,6 +12,8 @@ Read [SPEC.md](SPEC.md) for product/technical architecture and [DESIGN.md](DESIG
 
 | Check | Command | Expected |
 |---|---|---|
+| Rust formatting check | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` | Exit 0, zero diffs |
+| Rust Clippy lint gate | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` | Exit 0, 0 warnings |
 | Rust unit & integration tests | `cargo test --manifest-path src-tauri/Cargo.toml` | Exit 0, 0 warnings |
 | Frontend unit tests | `pnpm test` | Exit 0, all Vitest suites pass |
 | Typecheck + production bundle | `pnpm build` | Exit 0, 0 errors & 0 Rollup warnings |
@@ -28,10 +30,10 @@ src/
 │   ├── ui/               # Design-system v2 primitives (Button, Select, MediaCard, AsciiField, etc.)
 │   ├── layout/           # Window chrome & navigation (TitleBar, Sidebar)
 │   ├── player/           # PlayerBar, QueueDrawer, VolumeHud, SponsorBlockToast
-│   └── overlays/         # Full-stage overlays & modals (LyricsStage, AuthModal)
-├── pages/                # 5 top-level routes (HomePage, SearchPage, LibraryPage, EqualizerPage, SettingsPage)
+│   └── overlays/         # Full-stage overlays & modals (LyricsStage, AuthModal, AppContextMenu)
+├── pages/                # 5 primary routes (HomePage, SearchPage, LibraryPage, EqualizerPage, SettingsPage) + CollectionPage drill-down
 ├── stores/               # Zustand app store + Vitest tests
-├── lib/                  # Typed Tauri IPC wrappers + helpers + tests
+├── lib/                  # Typed Tauri IPC wrappers (tauri.ts), motion.ts, useSeekScrubber.ts + tests
 └── types/                # TypeScript interfaces mirroring src-tauri/src/{models,config}.rs
 
 src-tauri/
@@ -40,7 +42,7 @@ src-tauri/
     ├── audio/            # Pure-Rust audio engine, HTTP range MediaSource, 64-bit Biquad EQ DSP
     ├── auth/             # Ephemeral WebView2 + Cookie auth + Windows Credential Manager cache
     ├── platform/         # Windows SMTC (souvlaki) & System Tray integration
-    ├── plugins/          # Curated plugins (discord, do_not_track, lyrics/, precise_volume, sponsorblock)
+    ├── plugins/          # Curated plugins (discord, do_not_track, lyrics/ incl. romanize.rs, precise_volume, sponsorblock)
     ├── ytm/              # Multi-tier audio stream resolver, InnerTube WEB_REMIX browse/search/radio
     ├── commands.rs       # Tauri IPC command handlers + validation boundaries
     ├── config.rs         # Persistent JSON configuration schema & built-in EQ presets
