@@ -25,6 +25,7 @@ export function SearchPage() {
   const playTrack = useAppStore((s) => s.playTrack);
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
+  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const initialCached = searchCache[searchQuery.trim().toLowerCase()];
   const [loading, setLoading] = useState(false);
@@ -234,6 +235,7 @@ export function SearchPage() {
                         paused={!isPlaying}
                         onClick={() => void playTrack(track, tracks, idx)}
                         onArtistClick={() => void openArtist(track.artist, track.artist_id)}
+                        onContextMenu={() => setContextMenuTarget({ track })}
                       />
                     );
                   })}

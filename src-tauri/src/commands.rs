@@ -566,6 +566,57 @@ fn apply_repeat_shuffle_state(
     }
 }
 
+fn apply_enqueue_track(ps: &mut PlayerStateSnapshot, track: TrackItem, play_next: bool) {
+    if ps.queue.is_empty() {
+        ps.queue.push(track);
+        ps.queue_index = 0;
+    } else if play_next {
+        let insert_idx = (ps.queue_index + 1).min(ps.queue.len());
+        ps.queue.insert(insert_idx, track);
+    } else {
+        ps.queue.push(track);
+    }
+}
+
+fn apply_remove_from_queue(ps: &mut PlayerStateSnapshot, index: usize) -> bool {
+    if index >= ps.queue.len() || index == ps.queue_index {
+        return false;
+    }
+    ps.queue.remove(index);
+    if index < ps.queue_index {
+        ps.queue_index -= 1;
+    }
+    true
+}
+
+fn apply_reorder_queue(ps: &mut PlayerStateSnapshot, from_index: usize, to_index: usize) -> bool {
+    if from_index >= ps.queue.len() || to_index >= ps.queue.len() || from_index == to_index {
+        return false;
+    }
+    let item = ps.queue.remove(from_index);
+    ps.queue.insert(to_index, item);
+    if ps.queue_index == from_index {
+        ps.queue_index = to_index;
+    } else if from_index < ps.queue_index && ps.queue_index <= to_index {
+        ps.queue_index -= 1;
+    } else if to_index <= ps.queue_index && ps.queue_index < from_index {
+        ps.queue_index += 1;
+    }
+    true
+}
+
+fn apply_clear_upcoming_queue(ps: &mut PlayerStateSnapshot) -> bool {
+    if ps.queue.is_empty() {
+        return false;
+    }
+    let keep_len = (ps.queue_index + 1).min(ps.queue.len());
+    if ps.queue.len() <= keep_len {
+        return false;
+    }
+    ps.queue.truncate(keep_len);
+    true
+}
+
 #[tauri::command]
 pub fn get_player_state(state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
     state.player_state.lock().clone()
@@ -794,6 +845,80 @@ pub async fn load_more_radio(
     };
     let _ = app.emit("player:state", snap.clone());
     Ok(snap)
+}
+
+#[tauri::command]
+pub fn enqueue_track(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    track: TrackItem,
+    play_next: bool,
+) -> Result<PlayerStateSnapshot, String> {
+    if !ytm::is_valid_youtube_id(&track.video_id) {
+        return Err("Invalid YouTube video ID".into());
+    }
+    let snap = {
+        let mut ps = state.player_state.lock();
+        apply_enqueue_track(&mut ps, track, play_next);
+        ps.clone()
+    };
+    state.persist_session();
+    let _ = app.emit("player:state", snap.clone());
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn remove_from_queue(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    index: usize,
+) -> PlayerStateSnapshot {
+    let (mutated, snap) = {
+        let mut ps = state.player_state.lock();
+        let mutated = apply_remove_from_queue(&mut ps, index);
+        (mutated, ps.clone())
+    };
+    if mutated {
+        state.persist_session();
+        let _ = app.emit("player:state", snap.clone());
+    }
+    snap
+}
+
+#[tauri::command]
+pub fn reorder_queue(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    from_index: usize,
+    to_index: usize,
+) -> PlayerStateSnapshot {
+    let (mutated, snap) = {
+        let mut ps = state.player_state.lock();
+        let mutated = apply_reorder_queue(&mut ps, from_index, to_index);
+        (mutated, ps.clone())
+    };
+    if mutated {
+        state.persist_session();
+        let _ = app.emit("player:state", snap.clone());
+    }
+    snap
+}
+
+#[tauri::command]
+pub fn clear_upcoming_queue(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> PlayerStateSnapshot {
+    let (mutated, snap) = {
+        let mut ps = state.player_state.lock();
+        let mutated = apply_clear_upcoming_queue(&mut ps);
+        (mutated, ps.clone())
+    };
+    if mutated {
+        state.persist_session();
+        let _ = app.emit("player:state", snap.clone());
+    }
+    snap
 }
 
 /// Like or unlike a track directly on YouTube Music (`WEB_REMIX`).
@@ -1152,7 +1277,8 @@ pub fn sanitize_share_url(state: State<'_, SharedAppState>, url: String) -> Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_play_track_state, apply_repeat_shuffle_state, apply_seek_state,
+        apply_clear_upcoming_queue, apply_enqueue_track, apply_play_track_state,
+        apply_remove_from_queue, apply_reorder_queue, apply_repeat_shuffle_state, apply_seek_state,
         apply_toggle_play_pause_state,
     };
     use crate::models::{PlayerStateSnapshot, SponsorSegment, TrackItem};
@@ -1333,5 +1459,192 @@ mod tests {
         apply_repeat_shuffle_state(&mut ps, None, None);
         assert_eq!(ps.repeat_mode, "all");
         assert!(!ps.shuffle);
+    }
+
+    #[test]
+    fn enqueue_track_play_next_inserts_after_active_and_append_adds_to_end() {
+        let track_a = make_track("aaaaaaaaaaa", 180);
+        let track_b = make_track("bbbbbbbbbbb", 200);
+        let track_c = make_track("ccccccccccc", 210);
+        let track_d = make_track("ddddddddddd", 220);
+
+        // Empty queue initializes queue_index = 0
+        let mut ps = PlayerStateSnapshot::default();
+        apply_enqueue_track(&mut ps, track_a.clone(), true);
+        assert_eq!(ps.queue.len(), 1);
+        assert_eq!(ps.queue[0].video_id, "aaaaaaaaaaa");
+        assert_eq!(ps.queue_index, 0);
+
+        // Append adds to end
+        apply_enqueue_track(&mut ps, track_b.clone(), false);
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aaaaaaaaaaa", "bbbbbbbbbbb"]
+        );
+
+        // Play next inserts immediately after active track (index 0 -> index 1)
+        apply_enqueue_track(&mut ps, track_c.clone(), true);
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aaaaaaaaaaa", "ccccccccccc", "bbbbbbbbbbb"]
+        );
+        assert_eq!(ps.queue_index, 0);
+
+        // When queue_index is at the end, play_next clamps and appends cleanly
+        ps.queue_index = 2;
+        apply_enqueue_track(&mut ps, track_d.clone(), true);
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aaaaaaaaaaa", "ccccccccccc", "bbbbbbbbbbb", "ddddddddddd"]
+        );
+        assert_eq!(ps.queue_index, 2);
+    }
+
+    #[test]
+    fn remove_from_queue_preserves_active_track_and_adjusts_queue_index() {
+        let t0 = make_track("00000000000", 180);
+        let t1 = make_track("11111111111", 180);
+        let t2 = make_track("22222222222", 180);
+        let t3 = make_track("33333333333", 180);
+        let mut ps = PlayerStateSnapshot {
+            queue: vec![t0, t1, t2, t3],
+            queue_index: 1,
+            ..Default::default()
+        };
+
+        // Out-of-bounds and active item cannot be removed
+        assert!(!apply_remove_from_queue(&mut ps, 4));
+        assert!(!apply_remove_from_queue(&mut ps, 1));
+        assert_eq!(ps.queue.len(), 4);
+        assert_eq!(ps.queue_index, 1);
+
+        // Removing an upcoming track preserves queue_index
+        assert!(apply_remove_from_queue(&mut ps, 2));
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["00000000000", "11111111111", "33333333333"]
+        );
+        assert_eq!(ps.queue_index, 1);
+        assert_eq!(ps.queue[ps.queue_index].video_id, "11111111111");
+
+        // Removing a past track decrements queue_index to keep active item intact
+        assert!(apply_remove_from_queue(&mut ps, 0));
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["11111111111", "33333333333"]
+        );
+        assert_eq!(ps.queue_index, 0);
+        assert_eq!(ps.queue[ps.queue_index].video_id, "11111111111");
+    }
+
+    #[test]
+    fn reorder_queue_moves_items_and_tracks_active_index_across_directions() {
+        let t0 = make_track("00000000000", 180);
+        let t1 = make_track("11111111111", 180);
+        let t2 = make_track("22222222222", 180);
+        let t3 = make_track("33333333333", 180);
+        let mut ps = PlayerStateSnapshot {
+            queue: vec![t0, t1, t2, t3],
+            queue_index: 1,
+            ..Default::default()
+        };
+
+        // Invalid and no-op moves return false
+        assert!(!apply_reorder_queue(&mut ps, 1, 1));
+        assert!(!apply_reorder_queue(&mut ps, 4, 0));
+        assert!(!apply_reorder_queue(&mut ps, 0, 4));
+
+        // Reorder purely within upcoming tracks (2 <-> 3) keeps queue_index unchanged
+        assert!(apply_reorder_queue(&mut ps, 3, 2));
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["00000000000", "11111111111", "33333333333", "22222222222"]
+        );
+        assert_eq!(ps.queue_index, 1);
+        assert_eq!(ps.queue[ps.queue_index].video_id, "11111111111");
+
+        // Move item from before active to after active (0 -> 2): active shifts left (1 -> 0)
+        assert!(apply_reorder_queue(&mut ps, 0, 2));
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["11111111111", "33333333333", "00000000000", "22222222222"]
+        );
+        assert_eq!(ps.queue_index, 0);
+        assert_eq!(ps.queue[ps.queue_index].video_id, "11111111111");
+
+        // Move active item itself (0 -> 2): queue_index follows to 2
+        assert!(apply_reorder_queue(&mut ps, 0, 2));
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["33333333333", "00000000000", "11111111111", "22222222222"]
+        );
+        assert_eq!(ps.queue_index, 2);
+        assert_eq!(ps.queue[ps.queue_index].video_id, "11111111111");
+
+        // Move item from after active to before active (3 -> 1): active shifts right (2 -> 3)
+        assert!(apply_reorder_queue(&mut ps, 3, 1));
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["33333333333", "22222222222", "00000000000", "11111111111"]
+        );
+        assert_eq!(ps.queue_index, 3);
+        assert_eq!(ps.queue[ps.queue_index].video_id, "11111111111");
+    }
+
+    #[test]
+    fn clear_upcoming_queue_keeps_current_and_past_tracks_only() {
+        let mut empty = PlayerStateSnapshot::default();
+        assert!(!apply_clear_upcoming_queue(&mut empty));
+
+        let t0 = make_track("00000000000", 180);
+        let t1 = make_track("11111111111", 180);
+        let t2 = make_track("22222222222", 180);
+        let t3 = make_track("33333333333", 180);
+        let mut ps = PlayerStateSnapshot {
+            queue: vec![t0, t1, t2, t3],
+            queue_index: 1,
+            ..Default::default()
+        };
+
+        assert!(apply_clear_upcoming_queue(&mut ps));
+        assert_eq!(
+            ps.queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["00000000000", "11111111111"]
+        );
+        assert_eq!(ps.queue_index, 1);
+
+        // Second call is a no-op because no upcoming items remain
+        assert!(!apply_clear_upcoming_queue(&mut ps));
+        assert_eq!(ps.queue.len(), 2);
     }
 }

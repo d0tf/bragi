@@ -64,9 +64,11 @@ interface AppStore {
   volumeHudValue: number | null;
   sponsorToast: SponsorSkipEvent | null;
   seekPreviewSecs: number | null;
+  contextMenuTarget: { track: TrackItem; queueIndex?: number } | null;
 
   init: () => Promise<void>;
   setSeekPreviewSecs: (secs: number | null) => void;
+  setContextMenuTarget: (target: { track: TrackItem; queueIndex?: number } | null) => void;
   setActiveTab: (tab: NavTab) => void;
   navigateBack: () => void;
   navigateForward: () => void;
@@ -93,6 +95,11 @@ interface AppStore {
 
   playTrack: (track: TrackItem, queue?: TrackItem[], queueIndex?: number) => Promise<void>;
   loadMoreRadio: () => Promise<void>;
+  playNextInQueue: (track: TrackItem) => Promise<void>;
+  addToQueue: (track: TrackItem) => Promise<void>;
+  removeFromQueue: (index: number) => Promise<void>;
+  reorderQueue: (fromIndex: number, toIndex: number) => Promise<void>;
+  clearUpcomingQueue: () => Promise<void>;
   toggleLikeTrack: (track: TrackItem) => Promise<void>;
   playNext: () => Promise<void>;
   playPrev: () => Promise<void>;
@@ -262,8 +269,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
   volumeHudValue: null,
   sponsorToast: null,
   seekPreviewSecs: null,
+  contextMenuTarget: null,
 
   setSeekPreviewSecs: (secs) => set({ seekPreviewSecs: secs }),
+  setContextMenuTarget: (target) => set({ contextMenuTarget: target }),
 
   init: async () => {
     if (get().initialized) return;
@@ -643,6 +652,60 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ player: snap });
     } catch (err) {
       console.error('Failed to discover more radio tracks:', err);
+    }
+  },
+
+  playNextInQueue: async (track) => {
+    if (!get().player.current_track) {
+      await get().playTrack(track);
+      return;
+    }
+    try {
+      const snap = await bragiApi.enqueueTrack(track, true);
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to enqueue track next:', err);
+    }
+  },
+
+  addToQueue: async (track) => {
+    if (!get().player.current_track) {
+      await get().playTrack(track);
+      return;
+    }
+    try {
+      const snap = await bragiApi.enqueueTrack(track, false);
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to add track to queue:', err);
+    }
+  },
+
+  removeFromQueue: async (index) => {
+    try {
+      const snap = await bragiApi.removeFromQueue(index);
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to remove track from queue:', err);
+    }
+  },
+
+  reorderQueue: async (fromIndex, toIndex) => {
+    if (fromIndex === toIndex) return;
+    try {
+      const snap = await bragiApi.reorderQueue(fromIndex, toIndex);
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to reorder queue:', err);
+    }
+  },
+
+  clearUpcomingQueue: async () => {
+    try {
+      const snap = await bragiApi.clearUpcomingQueue();
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to clear upcoming queue:', err);
     }
   },
 

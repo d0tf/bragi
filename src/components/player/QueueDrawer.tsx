@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { X, ListMusic } from 'lucide-react';
 import {
+  Button,
   Heading,
   IconButton,
   Label,
@@ -26,8 +27,16 @@ export function QueueDrawer() {
   const playTrack = useAppStore((s) => s.playTrack);
   const openArtist = useAppStore((s) => s.openArtist);
   const loadMoreRadio = useAppStore((s) => s.loadMoreRadio);
+  const removeFromQueue = useAppStore((s) => s.removeFromQueue);
+  const reorderQueue = useAppStore((s) => s.reorderQueue);
+  const clearUpcomingQueue = useAppStore((s) => s.clearUpcomingQueue);
+  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const [discovering, setDiscovering] = useState(false);
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ idx: number; edge: 'before' | 'after' } | null>(
+    null,
+  );
   const inFlightRef = useRef(false);
 
   if (!open) return null;
@@ -50,6 +59,54 @@ export function QueueDrawer() {
         setDiscovering(false);
       });
     }
+  };
+
+  const handleDragStart = (idx: number, e: React.DragEvent) => {
+    setDragIndex(idx);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(idx));
+  };
+
+  const handleDragOver = (idx: number, e: React.DragEvent) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const rect = e.currentTarget.getBoundingClientRect();
+    const edge: 'before' | 'after' = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+    setDropTarget((prev) => (prev && prev.idx === idx && prev.edge === edge ? prev : { idx, edge }));
+  };
+
+  const handleDrop = (targetIdx: number, e: React.DragEvent) => {
+    e.preventDefault();
+    const fromIdx = dragIndex ?? Number.parseInt(e.dataTransfer.getData('text/plain'), 10);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const edge: 'before' | 'after' =
+      dropTarget && dropTarget.idx === targetIdx
+        ? dropTarget.edge
+        : e.clientY < rect.top + rect.height / 2
+          ? 'before'
+          : 'after';
+
+    setDragIndex(null);
+    setDropTarget(null);
+
+    if (!Number.isInteger(fromIdx) || fromIdx <= queueIndex || fromIdx >= queue.length) {
+      return;
+    }
+
+    const rawTarget = edge === 'after' ? targetIdx + 1 : targetIdx;
+    const adjusted = fromIdx < rawTarget ? rawTarget - 1 : rawTarget;
+    const minUpcoming = queueIndex + 1;
+    const maxUpcoming = queue.length - 1;
+    const toIdx = Math.max(minUpcoming, Math.min(maxUpcoming, adjusted));
+
+    if (fromIdx !== toIdx) {
+      void reorderQueue(fromIdx, toIdx);
+    }
+  };
+
+  const handleDragEnd = () => {
+    setDragIndex(null);
+    setDropTarget(null);
   };
 
   return (
@@ -89,6 +146,7 @@ export function QueueDrawer() {
                 paused={!isPlaying}
                 onClick={() => void playTrack(currentTrack, queue, queueIndex)}
                 onArtistClick={() => void openArtist(currentTrack.artist, currentTrack.artist_id)}
+                onContextMenu={() => setContextMenuTarget({ track: currentTrack, queueIndex })}
               />
             </div>
           )}
@@ -98,7 +156,14 @@ export function QueueDrawer() {
             onScroll={handleListScroll}
             className="flex-1 overflow-y-auto px-3 py-3 space-y-1"
           >
-            <Label className="px-2 pb-1">Next up</Label>
+            <div className="px-2 pb-1 flex items-center justify-between gap-2">
+              <Label>Next up</Label>
+              {upcoming.length > 0 && (
+                <Button variant="ghost" size="sm" onClick={() => void clearUpcomingQueue()}>
+                  Clear
+                </Button>
+              )}
+            </div>
             {upcoming.length === 0 ? (
               <div className="px-2 py-4">
                 <Text size="sm" tone="secondary">
@@ -114,6 +179,25 @@ export function QueueDrawer() {
                     artist={cleanArtistName(track.artist) || track.artist}
                     durationSecs={track.duration_secs}
                     thumbnailUrl={track.thumbnail_url}
+                    draggable
+                    dragging={dragIndex === idx}
+                    dropIndicator={
+                      dropTarget && dropTarget.idx === idx && dragIndex !== idx
+                        ? dropTarget.edge
+                        : null
+                    }
+                    onDragStart={(e) => handleDragStart(idx, e)}
+                    onDragOver={(e) => handleDragOver(idx, e)}
+                    onDrop={(e) => handleDrop(idx, e)}
+                    onDragEnd={handleDragEnd}
+                    onRemove={() => void removeFromQueue(idx)}
+                    onMoveUp={
+                      idx > queueIndex + 1 ? () => void reorderQueue(idx, idx - 1) : undefined
+                    }
+                    onMoveDown={
+                      idx < queue.length - 1 ? () => void reorderQueue(idx, idx + 1) : undefined
+                    }
+                    onContextMenu={() => setContextMenuTarget({ track, queueIndex: idx })}
                     onClick={() => void playTrack(track, queue, idx)}
                     onArtistClick={() => void openArtist(track.artist, track.artist_id)}
                   />

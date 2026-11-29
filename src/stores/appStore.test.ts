@@ -29,6 +29,10 @@ const mockBragiApi = {
   getCollectionDetail: vi.fn(),
   getPlayerState: vi.fn(),
   playTrack: vi.fn(),
+  enqueueTrack: vi.fn(),
+  removeFromQueue: vi.fn(),
+  reorderQueue: vi.fn(),
+  clearUpcomingQueue: vi.fn(),
   setTrackLike: vi.fn(),
   togglePlayPause: vi.fn(),
   seekTo: vi.fn(),
@@ -233,6 +237,7 @@ describe('useAppStore', () => {
       lyricsLoading: false,
       volumeHudValue: null,
       sponsorToast: null,
+      contextMenuTarget: null,
     });
 
     mockBragiApi.getConfig.mockResolvedValue(makeConfig());
@@ -796,5 +801,96 @@ describe('useAppStore', () => {
     );
     await seekPromise;
     expect(useAppStore.getState().player.position_secs).toBe(120);
+  });
+
+  it('playNextInQueue and addToQueue start playback when idle and enqueue via IPC when active', async () => {
+    // Idle: playNextInQueue starts playback via playTrack
+    useAppStore.setState({ player: makePlayer({ current_track: null, queue: [] }) });
+    await useAppStore.getState().playNextInQueue(TRACK_A);
+    expect(mockBragiApi.playTrack).toHaveBeenCalledWith(TRACK_A, undefined, undefined);
+    expect(mockBragiApi.enqueueTrack).not.toHaveBeenCalled();
+
+    // Idle: addToQueue also starts playback via playTrack
+    mockBragiApi.playTrack.mockClear();
+    useAppStore.setState({ player: makePlayer({ current_track: null, queue: [] }) });
+    await useAppStore.getState().addToQueue(TRACK_B);
+    expect(mockBragiApi.playTrack).toHaveBeenCalledWith(TRACK_B, undefined, undefined);
+    expect(mockBragiApi.enqueueTrack).not.toHaveBeenCalled();
+
+    // Active playback: playNextInQueue calls enqueueTrack(track, true)
+    mockBragiApi.playTrack.mockClear();
+    const activePlayer = makePlayer({
+      current_track: TRACK_A,
+      is_playing: true,
+      queue: [TRACK_A, TRACK_C],
+      queue_index: 0,
+    });
+    useAppStore.setState({ player: activePlayer });
+
+    const afterPlayNext = makePlayer({
+      ...activePlayer,
+      queue: [TRACK_A, TRACK_B, TRACK_C],
+    });
+    mockBragiApi.enqueueTrack.mockResolvedValueOnce(afterPlayNext);
+
+    await useAppStore.getState().playNextInQueue(TRACK_B);
+    expect(mockBragiApi.playTrack).not.toHaveBeenCalled();
+    expect(mockBragiApi.enqueueTrack).toHaveBeenCalledWith(TRACK_B, true);
+    expect(useAppStore.getState().player.queue).toEqual([TRACK_A, TRACK_B, TRACK_C]);
+
+    // Active playback: addToQueue calls enqueueTrack(track, false)
+    const afterAddToQueue = makePlayer({
+      ...afterPlayNext,
+      queue: [TRACK_A, TRACK_B, TRACK_C, TRACK_B],
+    });
+    mockBragiApi.enqueueTrack.mockResolvedValueOnce(afterAddToQueue);
+
+    await useAppStore.getState().addToQueue(TRACK_B);
+    expect(mockBragiApi.enqueueTrack).toHaveBeenLastCalledWith(TRACK_B, false);
+    expect(useAppStore.getState().player.queue).toEqual([TRACK_A, TRACK_B, TRACK_C, TRACK_B]);
+  });
+
+  it('removeFromQueue, reorderQueue, and clearUpcomingQueue update player snapshot cleanly', async () => {
+    const initial = makePlayer({
+      current_track: TRACK_A,
+      is_playing: true,
+      queue: [TRACK_A, TRACK_B, TRACK_C],
+      queue_index: 0,
+    });
+    useAppStore.setState({ player: initial });
+
+    // No-op reorder does not call IPC
+    await useAppStore.getState().reorderQueue(1, 1);
+    expect(mockBragiApi.reorderQueue).not.toHaveBeenCalled();
+
+    // Reorder updates store snapshot
+    const reordered = makePlayer({
+      ...initial,
+      queue: [TRACK_A, TRACK_C, TRACK_B],
+    });
+    mockBragiApi.reorderQueue.mockResolvedValueOnce(reordered);
+    await useAppStore.getState().reorderQueue(2, 1);
+    expect(mockBragiApi.reorderQueue).toHaveBeenCalledWith(2, 1);
+    expect(useAppStore.getState().player.queue).toEqual([TRACK_A, TRACK_C, TRACK_B]);
+
+    // Remove updates store snapshot
+    const removed = makePlayer({
+      ...reordered,
+      queue: [TRACK_A, TRACK_B],
+    });
+    mockBragiApi.removeFromQueue.mockResolvedValueOnce(removed);
+    await useAppStore.getState().removeFromQueue(1);
+    expect(mockBragiApi.removeFromQueue).toHaveBeenCalledWith(1);
+    expect(useAppStore.getState().player.queue).toEqual([TRACK_A, TRACK_B]);
+
+    // Clear upcoming updates store snapshot
+    const cleared = makePlayer({
+      ...removed,
+      queue: [TRACK_A],
+    });
+    mockBragiApi.clearUpcomingQueue.mockResolvedValueOnce(cleared);
+    await useAppStore.getState().clearUpcomingQueue();
+    expect(mockBragiApi.clearUpcomingQueue).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().player.queue).toEqual([TRACK_A]);
   });
 });

@@ -7,6 +7,8 @@ import {
   Disc3,
   ListChecks,
   ListMusic,
+  ListPlus,
+  ListStart,
   MicVocal,
   Pause,
   Play,
@@ -14,11 +16,13 @@ import {
   Scissors,
   SkipBack,
   SkipForward,
+  Trash2,
   X,
 } from 'lucide-react';
 import { gsap, prefersReducedMotion } from '@/lib/motion';
 import { Mono } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
+import type { TrackItem } from '@/types/bragi';
 
 interface MenuState {
   x: number;
@@ -26,6 +30,7 @@ interface MenuState {
   editableEl: HTMLInputElement | HTMLTextAreaElement | null;
   hasSelection: boolean;
   selectedText: string;
+  trackTarget: { track: TrackItem; queueIndex?: number } | null;
 }
 
 interface MenuItem {
@@ -69,6 +74,7 @@ export function AppContextMenu() {
   const queueOpen = useAppStore((s) => s.queueOpen);
   const hasCurrentTrack = useAppStore((s) => Boolean(s.player.current_track));
   const isPlaying = useAppStore((s) => s.player.is_playing);
+  const queueIndex = useAppStore((s) => s.player.queue_index);
   const navigateBack = useAppStore((s) => s.navigateBack);
   const navigateForward = useAppStore((s) => s.navigateForward);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
@@ -77,6 +83,10 @@ export function AppContextMenu() {
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
   const playPrev = useAppStore((s) => s.playPrev);
   const playNext = useAppStore((s) => s.playNext);
+  const playNextInQueue = useAppStore((s) => s.playNextInQueue);
+  const addToQueue = useAppStore((s) => s.addToQueue);
+  const removeFromQueue = useAppStore((s) => s.removeFromQueue);
+  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
@@ -87,6 +97,10 @@ export function AppContextMenu() {
       e.preventDefault();
       const target = e.target;
       const editableEl = isEditableInput(target);
+      const trackTarget = useAppStore.getState().contextMenuTarget;
+      if (trackTarget) {
+        useAppStore.getState().setContextMenuTarget(null);
+      }
 
       let selectedText = '';
       if (editableEl) {
@@ -106,18 +120,22 @@ export function AppContextMenu() {
         editableEl,
         hasSelection: selectedText.length > 0,
         selectedText,
+        trackTarget,
       });
     };
 
-    const closeMenu = () => setMenu(null);
-
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
+    const closeMenu = () => {
+      useAppStore.getState().setContextMenuTarget(null);
       setMenu(null);
     };
 
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
+      closeMenu();
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenu(null);
+      if (e.key === 'Escape') closeMenu();
     };
 
     window.addEventListener('contextmenu', onContextMenu);
@@ -171,6 +189,7 @@ export function AppContextMenu() {
   if (!menu) return null;
 
   const run = (fn: () => void) => {
+    setContextMenuTarget(null);
     setMenu(null);
     fn();
   };
@@ -255,6 +274,33 @@ export function AppContextMenu() {
       },
     ]);
   } else {
+    if (menu.trackTarget) {
+      const { track, queueIndex: targetQueueIdx } = menu.trackTarget;
+      const trackItems: MenuItem[] = [
+        {
+          id: 'play-next',
+          label: 'Play Next',
+          icon: <ListStart size={14} strokeWidth={1.75} />,
+          onSelect: () => void playNextInQueue(track),
+        },
+        {
+          id: 'add-to-queue',
+          label: 'Add to Queue',
+          icon: <ListPlus size={14} strokeWidth={1.75} />,
+          onSelect: () => void addToQueue(track),
+        },
+      ];
+      if (typeof targetQueueIdx === 'number' && targetQueueIdx !== queueIndex) {
+        trackItems.push({
+          id: 'remove-from-queue',
+          label: 'Remove from Queue',
+          icon: <Trash2 size={14} strokeWidth={1.75} />,
+          onSelect: () => void removeFromQueue(targetQueueIdx),
+        });
+      }
+      sections.push(trackItems);
+    }
+
     const canBack = lyricsOpen || navIndex > 0;
     const canForward = !lyricsOpen && navIndex < navHistoryLen - 1;
 

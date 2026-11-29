@@ -30,6 +30,7 @@ export function CollectionPage() {
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
   const playTrack = useAppStore((s) => s.playTrack);
+  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const [showAllSongs, setShowAllSongs] = useState(false);
   const [bioExpanded, setBioExpanded] = useState(false);
@@ -257,6 +258,7 @@ export function CollectionPage() {
                   showDuration={hasDurations}
                   onClick={() => void playTrack(track, activeCollection.tracks, idx)}
                   onArtistClick={() => void openArtist(track.artist, track.artist_id)}
+                  onContextMenu={() => setContextMenuTarget({ track })}
                 />
               );
             })}

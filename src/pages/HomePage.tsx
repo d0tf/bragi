@@ -55,6 +55,7 @@ export function HomePage() {
   const openArtist = useAppStore((s) => s.openArtist);
   const playTrack = useAppStore((s) => s.playTrack);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
+  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -233,6 +234,7 @@ export function HomePage() {
               isPlaying={isPlaying}
               onSelect={handleShelfItemClick}
               onArtistClick={(name, id) => void openArtist(name, id)}
+              onTrackContextMenu={(track) => setContextMenuTarget({ track })}
               onPlayAll={(tracks) => {
                 if (tracks.length > 0) void playTrack(tracks[0], tracks, 0);
               }}
@@ -251,6 +253,7 @@ function ShelfSection({
   isPlaying,
   onSelect,
   onArtistClick,
+  onTrackContextMenu,
   onPlayAll,
 }: {
   shelf: HomeShelf;
@@ -259,6 +262,7 @@ function ShelfSection({
   isPlaying: boolean;
   onSelect: (item: ShelfItem) => void;
   onArtistClick: (artistName: string, artistId?: string | null) => void;
+  onTrackContextMenu: (track: TrackItem) => void;
   onPlayAll: (tracks: TrackItem[]) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -297,6 +301,7 @@ function ShelfSection({
                 paused={!isPlaying}
                 onClick={() => onSelect(item)}
                 onArtistClick={() => onArtistClick(track.artist, track.artist_id)}
+                onContextMenu={() => onTrackContextMenu(track)}
               />
             );
           })}

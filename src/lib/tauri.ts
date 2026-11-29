@@ -60,6 +60,13 @@ export const bragiApi = {
       queueIndex: queueIndex ?? null,
     }),
   loadMoreRadio: () => invoke<PlayerStateSnapshot>('load_more_radio'),
+  enqueueTrack: (track: TrackItem, playNext: boolean) =>
+    invoke<PlayerStateSnapshot>('enqueue_track', { track, playNext }),
+  removeFromQueue: (index: number) =>
+    invoke<PlayerStateSnapshot>('remove_from_queue', { index }),
+  reorderQueue: (fromIndex: number, toIndex: number) =>
+    invoke<PlayerStateSnapshot>('reorder_queue', { fromIndex, toIndex }),
+  clearUpcomingQueue: () => invoke<PlayerStateSnapshot>('clear_upcoming_queue'),
   setTrackLike: (videoId: string, liked: boolean) =>
     invoke<boolean>('set_track_like', { videoId, liked }),
   togglePlayPause: () => invoke<PlayerStateSnapshot>('toggle_play_pause'),
