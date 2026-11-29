@@ -9,7 +9,7 @@ use tokio::time::timeout;
 
 use super::parsers::{clean_ytm_track_subtitle, normalize_track_key};
 use super::resolver::{InnertubePlayerClient, get_or_fetch_visitor_data};
-use super::{YT_PLAYER_GAPIS_URL, YTM_NEXT_URL, is_valid_youtube_id};
+use super::{YT_PLAYER_GAPIS_URL, YTM_NEXT_URL, is_valid_https_stream_url, is_valid_youtube_id};
 
 /// Extract lightweight H.264 (`avc1`) MP4 video-only streams (preferring 480p–720p)
 /// for Apple Music-style muted ambient video backdrops in WebView2.
@@ -39,7 +39,7 @@ pub fn parse_innertube_player_video_streams(
         let Some(url) = f
             .get("url")
             .and_then(|v| v.as_str())
-            .filter(|u| !u.is_empty())
+            .filter(|u| is_valid_https_stream_url(u))
         else {
             continue;
         };
@@ -466,12 +466,33 @@ mod tests {
                         "fps": 30,
                         "bitrate": 620000,
                         "contentLength": "4200000"
+                    },
+                    {
+                        "url": "http://rr1.googlevideo.com/insecure720",
+                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                        "height": 720,
+                        "fps": 30,
+                        "bitrate": 500000,
+                        "contentLength": "4000000"
+                    },
+                    {
+                        "url": "https://127.0.0.1/loopback720",
+                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                        "height": 720,
+                        "fps": 30,
+                        "bitrate": 500000,
+                        "contentLength": "4000000"
                     }
                 ]
             }
         });
         let streams = parse_innertube_player_video_streams(&sample, Some(VISIONOS_UA), true);
         assert_eq!(streams.len(), 4);
+        assert!(
+            streams
+                .iter()
+                .all(|s| s.url.starts_with("https://rr1.googlevideo.com/"))
+        );
         assert_eq!(streams[0].url, "https://rr1.googlevideo.com/avc720");
         assert_eq!(streams[1].url, "https://rr1.googlevideo.com/avc480");
         assert_eq!(streams[2].url, "https://rr1.googlevideo.com/avc720_60");

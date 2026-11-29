@@ -11,7 +11,7 @@ use tokio::sync::RwLock;
 
 use super::{
     ANDROID_VR_UA, IOS_UA, VISIONOS_UA, YT_PLAYER_GAPIS_URL, YT_VISITOR_ID_URL,
-    is_valid_youtube_id, validate_yt_dlp_path,
+    is_valid_https_stream_url, is_valid_youtube_id, validate_yt_dlp_path,
 };
 
 static VISITOR_DATA_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
@@ -208,7 +208,7 @@ pub fn parse_innertube_player_audio_streams(
         let Some(url) = f
             .get("url")
             .and_then(|v| v.as_str())
-            .filter(|u| !u.is_empty())
+            .filter(|u| is_valid_https_stream_url(u))
         else {
             continue;
         };
@@ -409,7 +409,7 @@ pub async fn resolve_audio_streams(
         if let Ok(player) = player_res {
             let mut rp_candidates = Vec::new();
             for s in player.audio_streams {
-                if s.url.is_empty() {
+                if !is_valid_https_stream_url(&s.url) {
                     continue;
                 }
                 let codec_str = match s.codec {
@@ -557,7 +557,11 @@ async fn resolve_via_yt_dlp(
         if vcodec != "none" || acodec == "none" {
             continue;
         }
-        let Some(stream_url) = f.get("url").and_then(|v| v.as_str()) else {
+        let Some(stream_url) = f
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| is_valid_https_stream_url(u))
+        else {
             continue;
         };
         let codec_label = if acodec.contains("opus") {
@@ -802,5 +806,40 @@ mod tests {
         assert_eq!(aac.info.codec, "AAC");
         assert_eq!(aac.info.sample_rate, 44_100);
         assert!((aac.duration_secs - 176.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn skips_non_https_and_loopback_audio_stream_urls() {
+        let sample = json!({
+            "videoDetails": { "lengthSeconds": "120" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "url": "http://cdn.example/insecure",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 128000
+                    },
+                    {
+                        "itag": 250,
+                        "url": "https://127.0.0.1/loopback",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 128000
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://rr1.googlevideo.com/valid-audio",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000
+                    }
+                ]
+            }
+        });
+
+        let streams =
+            parse_innertube_player_audio_streams(&sample, "innertube-visionos", Some(VISIONOS_UA));
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].info.itag, 140);
+        assert_eq!(streams[0].url, "https://rr1.googlevideo.com/valid-audio");
     }
 }

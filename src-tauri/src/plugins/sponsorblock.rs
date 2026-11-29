@@ -3,6 +3,22 @@ use crate::models::SponsorSegment;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use reqwest::Client;
 use serde::Deserialize;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+const MAX_SPONSORBLOCK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+static SPONSORBLOCK_HTTP: OnceLock<Client> = OnceLock::new();
+
+fn sponsorblock_http_client() -> &'static Client {
+    SPONSORBLOCK_HTTP.get_or_init(|| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("failed to build SponsorBlock HTTP client")
+    })
+}
 
 #[derive(Debug, Deserialize)]
 struct RawSkipSegment {
@@ -21,12 +37,52 @@ struct HashPrefixVideoEntry {
 }
 
 fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
+    let is_shared_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    let is_benchmarking = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+    let is_reserved = octets[0] >= 240;
+
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || ip.is_documentation()
+        || is_this_network
+        || is_shared_cgnat
+        || is_benchmarking
+        || is_reserved
+}
+
+pub(crate) fn is_public_url_host(host: Option<url::Host<&str>>) -> bool {
+    match host {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            !lower.is_empty()
+                && lower != "localhost"
+                && !lower.ends_with(".localhost")
+                && !lower.ends_with(".local")
+                && !lower.ends_with(".internal")
+        }
+        Some(url::Host::Ipv4(ip)) => !is_non_public_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => {
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_mapped_non_public = ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4);
+            let is_compat_non_public = ip.to_ipv4().is_some_and(is_non_public_ipv4);
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_unique_local
+                || is_link_local
+                || is_mapped_non_public
+                || is_compat_non_public)
+        }
+        None => false,
+    }
 }
 
 pub fn validate_sponsorblock_url(raw: &str) -> Result<String, String> {
@@ -44,45 +100,51 @@ pub fn validate_sponsorblock_url(raw: &str) -> Result<String, String> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err("SponsorBlock API URL must not include query or fragment".into());
     }
-    match parsed.host() {
-        Some(url::Host::Domain(domain)) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-                return Err("SponsorBlock API URL must point to a public host".into());
-            }
-        }
-        Some(url::Host::Ipv4(ip)) => {
-            if is_non_public_ipv4(ip) {
-                return Err("SponsorBlock API URL must point to a public host".into());
-            }
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            let seg0 = ip.segments()[0];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_mapped_non_public = ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4);
-            if ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || is_unique_local
-                || is_link_local
-                || is_mapped_non_public
-            {
-                return Err("SponsorBlock API URL must point to a public host".into());
-            }
-        }
-        None => {
-            return Err("SponsorBlock API URL must include a host".into());
-        }
+    if !is_public_url_host(parsed.host()) {
+        return Err("SponsorBlock API URL must point to a public host".into());
     }
     Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+async fn fetch_json_bytes_bounded(
+    client: &Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    query: &[(&str, &str)],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut resp = client
+        .get(url)
+        .headers(headers)
+        .query(query)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 /// Fetch skip segments for `video_id` from SponsorBlock API.
 /// When Do-Not-Track hash-prefix mode is enabled, uses `/api/skipSegments/{sha256_prefix}`
 /// so the full video ID is never sent to SponsorBlock in plaintext.
 pub async fn fetch_segments(
-    http: &Client,
+    _http: &Client,
     video_id: &str,
     sb_cfg: &SponsorBlockConfig,
     dnt_cfg: &DoNotTrackConfig,
@@ -97,46 +159,49 @@ pub async fn fetch_segments(
     };
     let categories_json = serde_json::to_string(&sb_cfg.categories).unwrap_or_else(|_| "[]".into());
     let headers = dnt_guard.privacy_headers(dnt_cfg);
+    let client = sponsorblock_http_client();
 
     let raw_segments: Vec<RawSkipSegment> =
         if dnt_cfg.enabled && dnt_cfg.use_sponsorblock_hash_prefix {
             let prefix = DoNotTrackGuard::sponsorblock_hash_prefix(video_id);
             let url = format!("{base}/api/skipSegments/{prefix}");
-            match http
-                .get(&url)
-                .headers(headers)
-                .query(&[("categories", categories_json.as_str())])
-                .send()
-                .await
+            match fetch_json_bytes_bounded(
+                client,
+                &url,
+                headers,
+                &[("categories", categories_json.as_str())],
+                MAX_SPONSORBLOCK_RESPONSE_BYTES,
+            )
+            .await
             {
-                Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<Vec<HashPrefixVideoEntry>>().await {
-                        Ok(entries) => entries
-                            .into_iter()
-                            .find(|e| e.video_id == video_id)
-                            .map(|e| e.segments)
-                            .unwrap_or_default(),
-                        Err(_) => Vec::new(),
-                    }
-                }
-                _ => Vec::new(),
+                Some(bytes) => match serde_json::from_slice::<Vec<HashPrefixVideoEntry>>(&bytes) {
+                    Ok(entries) => entries
+                        .into_iter()
+                        .find(|e| e.video_id == video_id)
+                        .map(|e| e.segments)
+                        .unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                },
+                None => Vec::new(),
             }
         } else {
             let url = format!("{base}/api/skipSegments");
-            match http
-                .get(&url)
-                .headers(headers)
-                .query(&[
+            match fetch_json_bytes_bounded(
+                client,
+                &url,
+                headers,
+                &[
                     ("videoID", video_id),
                     ("categories", categories_json.as_str()),
-                ])
-                .send()
-                .await
+                ],
+                MAX_SPONSORBLOCK_RESPONSE_BYTES,
+            )
+            .await
             {
-                Ok(resp) if resp.status().is_success() => {
-                    resp.json::<Vec<RawSkipSegment>>().await.unwrap_or_default()
+                Some(bytes) => {
+                    serde_json::from_slice::<Vec<RawSkipSegment>>(&bytes).unwrap_or_default()
                 }
-                _ => Vec::new(),
+                None => Vec::new(),
             }
         };
 
@@ -259,14 +324,21 @@ mod tests {
             "https://localhost:8443",
             "https://api.localhost",
             "https://nas.local",
+            "https://service.internal",
             "https://127.0.0.1",
             "https://192.168.1.10",
             "https://10.0.0.1",
             "https://169.254.169.254",
+            "https://100.64.0.1",
+            "https://100.127.255.254",
+            "https://0.1.2.3",
+            "https://198.18.0.1",
+            "https://240.0.0.1",
             "https://[::1]",
             "https://[fe80::1]",
             "https://[fd00::1]",
             "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:100.64.0.1]",
         ];
         for raw in rejected {
             assert!(
@@ -274,5 +346,95 @@ mod tests {
                 "expected rejected SponsorBlock URL: {raw}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sponsorblock_client_does_not_follow_redirects_and_caps_response_size() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target listener");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_hits_srv = Arc::clone(&target_hits);
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = target_listener.accept().await {
+                target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect listener");
+        let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build no-redirect test client");
+
+        let redirect_url = format!("http://{redirect_addr}/api/skipSegments");
+        let redirect_res = fetch_json_bytes_bounded(
+            &client,
+            &redirect_url,
+            reqwest::header::HeaderMap::new(),
+            &[],
+            1024,
+        )
+        .await;
+        assert!(redirect_res.is_none());
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        let oversized_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind oversized listener");
+        let oversized_addr = oversized_listener.local_addr().expect("oversized addr");
+        let oversized_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = oversized_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let body = vec![b'a'; 128];
+                let header = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(header).await;
+                let _ = socket.write_all(&body).await;
+            }
+        });
+
+        let oversized_url = format!("http://{oversized_addr}/api/skipSegments");
+        let oversized_res = fetch_json_bytes_bounded(
+            &client,
+            &oversized_url,
+            reqwest::header::HeaderMap::new(),
+            &[],
+            64,
+        )
+        .await;
+        assert!(oversized_res.is_none());
+
+        target_task.abort();
+        let _ = redirect_task.await;
+        let _ = oversized_task.await;
     }
 }
