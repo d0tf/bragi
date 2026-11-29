@@ -509,6 +509,28 @@ pub fn pick_preferred_stream(
     selected.cloned().or_else(|| candidates.first().cloned())
 }
 
+const MAX_YT_DLP_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_bounded_stdout<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("yt-dlp stdout read error: {e}"))?;
+
+    if buf.len() > max_bytes {
+        return Err(format!("yt-dlp output exceeded {max_bytes} byte limit"));
+    }
+
+    Ok(buf)
+}
+
 async fn resolve_via_yt_dlp(
     video_id: &str,
     custom_path: &str,
@@ -516,10 +538,11 @@ async fn resolve_via_yt_dlp(
     if !is_valid_youtube_id(video_id) {
         return Err("Invalid video ID".into());
     }
-    let bin = validate_yt_dlp_path(custom_path)?;
+    let validated = validate_yt_dlp_path(custom_path)?;
+    let bin_path = super::resolve_yt_dlp_executable(&validated)?;
 
     let url = format!("https://music.youtube.com/watch?v={video_id}");
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = tokio::process::Command::new(&bin_path);
     cmd.args([
         "--ignore-config",
         "--no-exec",
@@ -529,21 +552,44 @@ async fn resolve_via_yt_dlp(
         "--",
         &url,
     ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
     .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-        .await
-        .map_err(|_| "yt-dlp timed out after 15s".to_string())?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("yt-dlp not available: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "yt-dlp stdout pipe unavailable".to_string())?;
 
-    if !output.status.success() {
+    let (stdout_bytes, status) = tokio::time::timeout(Duration::from_secs(15), async {
+        let bytes = match read_bounded_stdout(stdout, MAX_YT_DLP_STDOUT_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = child.kill().await;
+                return Err(err);
+            }
+        };
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("yt-dlp wait failed: {e}"))?;
+        Ok((bytes, status))
+    })
+    .await
+    .map_err(|_| "yt-dlp timed out after 15s".to_string())??;
+
+    if !status.success() {
         return Err("yt-dlp exited with error".into());
     }
 
     let json: Value =
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("yt-dlp json parse: {e}"))?;
+        serde_json::from_slice(&stdout_bytes).map_err(|e| format!("yt-dlp json parse: {e}"))?;
     let formats = json
         .get("formats")
         .and_then(|v| v.as_array())
@@ -841,5 +887,22 @@ mod tests {
         assert_eq!(streams.len(), 1);
         assert_eq!(streams[0].info.itag, 140);
         assert_eq!(streams[0].url, "https://rr1.googlevideo.com/valid-audio");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_stdout_accepts_within_limit_and_rejects_oversized_payload() {
+        let ok = read_bounded_stdout(&b"{\"ok\":true}"[..], 64)
+            .await
+            .expect("payload within limit should succeed");
+        assert_eq!(ok, b"{\"ok\":true}");
+
+        let oversized = vec![b'x'; 65];
+        let err = read_bounded_stdout(oversized.as_slice(), 64)
+            .await
+            .expect_err("payload exceeding limit should fail");
+        assert!(
+            err.contains("exceeded"),
+            "expected error mentioning exceeded limit, got: {err}"
+        );
     }
 }

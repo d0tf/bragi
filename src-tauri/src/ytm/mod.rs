@@ -93,6 +93,55 @@ pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
     }
 }
 
+/// Resolve a bare executable name (`yt-dlp`, `yt-dlp.exe`, `yt-dlp_x86`, `yt-dlp_x86.exe`)
+/// strictly from absolute directories listed in `path_env`, skipping empty or relative entries
+/// (such as `.`) so Windows `CreateProcessW` never falls back to searching the current working
+/// directory.
+pub(crate) fn find_executable_in_path_env(
+    bin_name: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let path_env = path_env?;
+    let candidates: Vec<String> = if cfg!(windows) {
+        if bin_name.to_ascii_lowercase().ends_with(".exe") {
+            vec![bin_name.to_string()]
+        } else {
+            vec![format!("{bin_name}.exe"), bin_name.to_string()]
+        }
+    } else {
+        vec![bin_name.to_string()]
+    };
+
+    for dir in std::env::split_paths(path_env) {
+        // Reject empty or relative PATH entries (e.g. `.` or `.\bin`) to prevent CWD hijacking.
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        for cand in &candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+/// Convert a `validate_yt_dlp_path`-approved value into a concrete executable file path.
+pub(crate) fn resolve_yt_dlp_executable(validated: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::Path::new(validated);
+    if p.is_absolute() {
+        if p.is_file() {
+            Ok(p.to_path_buf())
+        } else {
+            Err("Configured yt-dlp executable was not found".into())
+        }
+    } else {
+        find_executable_in_path_env(validated, std::env::var_os("PATH").as_deref())
+            .ok_or_else(|| "yt-dlp executable not found in PATH".to_string())
+    }
+}
+
 pub fn is_valid_https_stream_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
         return false;
@@ -458,5 +507,43 @@ mod tests {
 
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[test]
+    fn find_executable_in_path_env_skips_relative_entries_and_resolves_absolute_dir() {
+        use std::path::PathBuf;
+
+        let unique = format!(
+            "bragi-yt-dlp-path-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp test dir");
+
+        let bin_filename = if cfg!(windows) {
+            "yt-dlp.exe"
+        } else {
+            "yt-dlp"
+        };
+        let expected_bin = temp_dir.join(bin_filename);
+        std::fs::write(&expected_bin, b"dummy").expect("write dummy yt-dlp binary");
+
+        let path_with_abs =
+            std::env::join_paths([PathBuf::from("."), PathBuf::from(""), temp_dir.clone()])
+                .expect("join synthetic PATH");
+        let resolved = find_executable_in_path_env("yt-dlp", Some(path_with_abs.as_os_str()));
+
+        let path_only_relative = std::env::join_paths([PathBuf::from("."), PathBuf::from("")])
+            .expect("join relative-only PATH");
+        let rejected = find_executable_in_path_env("yt-dlp", Some(path_only_relative.as_os_str()));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert_eq!(resolved.as_deref(), Some(expected_bin.as_path()));
+        assert_eq!(rejected, None);
     }
 }
