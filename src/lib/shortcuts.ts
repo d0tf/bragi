@@ -369,3 +369,76 @@ export function resolvePlaybackShortcuts(
     cycle_repeat: shortcuts.cycle_repeat ?? DEFAULT_PLAYBACK_SHORTCUTS.cycle_repeat,
   };
 }
+
+const SUPPRESSED_BROWSER_FUNCTION_KEYS = new Set(['F1', 'F3', 'F5', 'F6', 'F7', 'F11']);
+const SUPPRESSED_BROWSER_CTRL_KEYS = new Set([
+  'e', // browser search bar
+  'f', // WebView2 Find-in-page bar
+  'g', // Find next/previous
+  'h', // browser History
+  'j', // browser Downloads
+  'l', // browser Address bar
+  'n', // New browser window
+  'o', // Open file dialog
+  'p', // Print dialog
+  's', // Save Page As
+  't', // New browser tab
+  'u', // View Source
+  'w', // Close tab/window
+]);
+const SUPPRESSED_BROWSER_CTRL_SHIFT_KEYS = new Set([
+  'b', // bookmarks bar
+  'e', // browser search
+  'f', // find
+  'g', // find previous
+  'm', // profile switcher
+  'n', // InPrivate window
+  'o', // favorites manager
+  'p', // system print
+  'r', // hard reload
+  't', // reopen closed tab
+  'delete', // clear browsing data
+]);
+
+/**
+ * Returns true when a keydown event would trigger an unwanted native Edge/WebView2 browser
+ * feature (Find bar, Caret browsing, Print, Save, Downloads, History, View Source, etc.).
+ * Preserves standard text editing (`Ctrl+C/V/X/A/Z/Y`), Bragi chrome shortcuts (`Ctrl+K`,
+ * `Ctrl+B`, `Ctrl+,`, `Ctrl++/-/0`), and customizable playback shortcuts.
+ */
+export function shouldSuppressBrowserShortcut(e: ShortcutKeyEvent, isDev: boolean): boolean {
+  const key = e.key;
+  const lowerKey = key.toLowerCase();
+
+  if (SUPPRESSED_BROWSER_FUNCTION_KEYS.has(key)) {
+    return true;
+  }
+  if (!isDev && key === 'F12') {
+    return true;
+  }
+
+  // Alt+D focuses Edge's browser address bar
+  if (e.altKey && !e.ctrlKey && !e.metaKey && lowerKey === 'd') {
+    return true;
+  }
+
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) {
+    return false;
+  }
+
+  if (!isDev && lowerKey === 'r') {
+    return true;
+  }
+
+  if (e.shiftKey) {
+    if (SUPPRESSED_BROWSER_CTRL_SHIFT_KEYS.has(lowerKey)) {
+      return true;
+    }
+    if (!isDev && (lowerKey === 'i' || lowerKey === 'j' || lowerKey === 'c')) {
+      return true;
+    }
+    return false;
+  }
+
+  return SUPPRESSED_BROWSER_CTRL_KEYS.has(lowerKey);
+}

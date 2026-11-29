@@ -33,49 +33,95 @@ pub fn get_builtin_eq_presets() -> Vec<EqPreset> {
     builtin_eq_presets()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigUpdateEffects {
+    eq_changed: bool,
+    volume_curve_changed: bool,
+    discord_changed: bool,
+    cache_enabled_changed: bool,
+    cache_budget_changed: bool,
+    autostart_changed: bool,
+    global_shortcuts_changed: bool,
+}
+
+fn merge_config_update(
+    prev: &AppConfig,
+    mut incoming: AppConfig,
+) -> (AppConfig, ConfigUpdateEffects) {
+    // Do Not Track privacy protection is always enabled by default and cannot be disabled.
+    incoming.do_not_track = crate::config::DoNotTrackConfig::default();
+    // Runtime playback volume is owned exclusively by `set_volume` / `step_precise_volume` /
+    // global volume shortcuts; never let a stale frontend `AppConfig` snapshot clobber it.
+    incoming.precise_volume.saved_volume = prev.precise_volume.saved_volume;
+
+    let effects = ConfigUpdateEffects {
+        eq_changed: prev.equalizer != incoming.equalizer,
+        volume_curve_changed: prev.precise_volume.exponential_curve
+            != incoming.precise_volume.exponential_curve,
+        discord_changed: prev.discord != incoming.discord,
+        cache_enabled_changed: prev.audio_cache.enabled != incoming.audio_cache.enabled,
+        cache_budget_changed: prev.audio_cache.max_size_mb != incoming.audio_cache.max_size_mb,
+        autostart_changed: prev.general.start_at_login != incoming.general.start_at_login,
+        global_shortcuts_changed: prev.precise_volume.enabled != incoming.precise_volume.enabled
+            || prev.precise_volume.global_volume_up != incoming.precise_volume.global_volume_up
+            || prev.precise_volume.global_volume_down != incoming.precise_volume.global_volume_down,
+    };
+
+    (incoming, effects)
+}
+
 #[tauri::command]
 pub fn update_config(
     app: AppHandle,
     state: State<'_, SharedAppState>,
-    mut new_config: AppConfig,
+    new_config: AppConfig,
 ) -> Result<AppConfig, String> {
     ytm::validate_yt_dlp_path(&new_config.quality_changer.yt_dlp_path)?;
     sponsorblock::validate_sponsorblock_url(&new_config.sponsorblock.api_url)?;
-    // Do Not Track privacy protection is always enabled by default and cannot be disabled.
-    new_config.do_not_track = crate::config::DoNotTrackConfig::default();
 
-    let prev = state.config.lock().clone();
-    *state.config.lock() = new_config.clone();
+    let (merged, effects) = {
+        let mut cfg = state.config.lock();
+        let (merged, effects) = merge_config_update(&cfg, new_config);
+        *cfg = merged.clone();
+        (merged, effects)
+    };
     state.persist_config();
 
-    // Sync Equalizer DSP live
-    state
-        .audio
-        .send(AudioCommand::UpdateEq(new_config.equalizer.clone()));
+    // Sync Equalizer DSP live only when EQ settings actually changed
+    if effects.eq_changed {
+        state
+            .audio
+            .send(AudioCommand::UpdateEq(merged.equalizer.clone()));
+    }
 
-    // Sync Precise Volume curve/value live
-    let muted = state.player_state.lock().is_muted;
-    state.apply_volume(new_config.precise_volume.saved_volume, muted);
+    // Re-apply live volume only when the exponential volume curve setting changed
+    if effects.volume_curve_changed {
+        let (live_vol, muted) = {
+            let ps = state.player_state.lock();
+            (ps.volume_percent, ps.is_muted)
+        };
+        state.apply_volume(live_vol, muted);
+    }
 
-    // Sync Discord Rich Presence live
-    state.discord.update_config(new_config.discord.clone());
+    // Sync Discord Rich Presence live only when Discord settings actually changed
+    if effects.discord_changed {
+        state.discord.update_config(merged.discord.clone());
+    }
 
     // Sync offline audio cache enabled state & budget if changed
-    if prev.audio_cache.enabled != new_config.audio_cache.enabled {
-        state
-            .audio_cache
-            .set_enabled(new_config.audio_cache.enabled);
+    if effects.cache_enabled_changed {
+        state.audio_cache.set_enabled(merged.audio_cache.enabled);
     }
-    if prev.audio_cache.max_size_mb != new_config.audio_cache.max_size_mb {
+    if effects.cache_budget_changed {
         state
             .audio_cache
-            .set_max_bytes(new_config.audio_cache.max_bytes());
+            .set_max_bytes(merged.audio_cache.max_bytes());
     }
 
     // Sync Windows Start-at-Login if changed
-    if prev.general.start_at_login != new_config.general.start_at_login {
+    if effects.autostart_changed {
         let autostart = app.autolaunch();
-        if new_config.general.start_at_login {
+        if merged.general.start_at_login {
             let _ = autostart.enable();
         } else {
             let _ = autostart.disable();
@@ -83,15 +129,12 @@ pub fn update_config(
     }
 
     // Re-register global volume hotkeys if changed
-    if prev.precise_volume.enabled != new_config.precise_volume.enabled
-        || prev.precise_volume.global_volume_up != new_config.precise_volume.global_volume_up
-        || prev.precise_volume.global_volume_down != new_config.precise_volume.global_volume_down
-    {
-        sync_global_volume_shortcuts(&app, &state, &new_config);
+    if effects.global_shortcuts_changed {
+        sync_global_volume_shortcuts(&app, &state, &merged);
     }
 
-    let _ = app.emit("config:updated", new_config.clone());
-    Ok(new_config)
+    let _ = app.emit("config:updated", merged.clone());
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -1537,8 +1580,9 @@ mod tests {
     use super::{
         apply_clear_upcoming_queue, apply_enqueue_track, apply_play_track_state,
         apply_remove_from_queue, apply_reorder_queue, apply_repeat_shuffle_state, apply_seek_state,
-        apply_toggle_play_pause_state,
+        apply_toggle_play_pause_state, merge_config_update,
     };
+    use crate::config::AppConfig;
     use crate::models::{PlayerStateSnapshot, SponsorSegment, TrackItem};
 
     fn make_track(id: &str, duration_secs: u32) -> TrackItem {
@@ -1904,5 +1948,44 @@ mod tests {
         // Second call is a no-op because no upcoming items remain
         assert!(!apply_clear_upcoming_queue(&mut ps));
         assert_eq!(ps.queue.len(), 2);
+    }
+
+    #[test]
+    fn merge_config_update_preserves_live_volume_and_gates_unrelated_side_effects() {
+        let mut prev = AppConfig::default();
+        prev.precise_volume.saved_volume = 28.0;
+
+        // Toggling ambient video backdrop with a stale frontend saved_volume must NOT jump volume
+        // or trigger EQ / Discord updates.
+        let mut incoming = prev.clone();
+        incoming.precise_volume.saved_volume = 65.0; // stale frontend snapshot
+        incoming.synced_lyrics.ambient_backdrop = !prev.synced_lyrics.ambient_backdrop;
+
+        let (merged, effects) = merge_config_update(&prev, incoming);
+        assert_eq!(merged.precise_volume.saved_volume, 28.0);
+        assert_eq!(
+            merged.synced_lyrics.ambient_backdrop,
+            !prev.synced_lyrics.ambient_backdrop
+        );
+        assert!(!effects.eq_changed);
+        assert!(!effects.volume_curve_changed);
+        assert!(!effects.discord_changed);
+        assert!(!effects.cache_enabled_changed);
+        assert!(!effects.cache_budget_changed);
+        assert!(!effects.autostart_changed);
+        assert!(!effects.global_shortcuts_changed);
+
+        // Changing exponential_curve sets volume_curve_changed while still preserving live volume.
+        let mut curve_change = merged.clone();
+        curve_change.precise_volume.saved_volume = 99.0;
+        curve_change.precise_volume.exponential_curve = !merged.precise_volume.exponential_curve;
+        curve_change.equalizer.preamp_db = -3.0;
+        curve_change.discord.enabled = !merged.discord.enabled;
+
+        let (merged2, effects2) = merge_config_update(&merged, curve_change);
+        assert_eq!(merged2.precise_volume.saved_volume, 28.0);
+        assert!(effects2.volume_curve_changed);
+        assert!(effects2.eq_changed);
+        assert!(effects2.discord_changed);
     }
 }

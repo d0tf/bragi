@@ -195,7 +195,7 @@ pub fn builtin_eq_presets() -> Vec<EqPreset> {
     ]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct EqualizerConfig {
     pub enabled: bool,
@@ -322,7 +322,7 @@ impl Default for SyncedLyricsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DiscordConfig {
     pub enabled: bool,

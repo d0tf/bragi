@@ -893,4 +893,23 @@ describe('useAppStore', () => {
     expect(mockBragiApi.clearUpcomingQueue).toHaveBeenCalledTimes(1);
     expect(useAppStore.getState().player.queue).toEqual([TRACK_A]);
   });
+
+  it('setVolume and player:state keep config.precise_volume.saved_volume synced to prevent stale volume jumps', async () => {
+    const initialConfig = makeConfig();
+    expect(initialConfig.precise_volume.saved_volume).toBe(65);
+    mockBragiApi.getConfig.mockResolvedValue(initialConfig);
+    mockBragiApi.setVolume.mockResolvedValueOnce(makePlayer({ volume_percent: 28 }));
+
+    await useAppStore.getState().init();
+    await useAppStore.getState().setVolume(28);
+
+    expect(useAppStore.getState().player.volume_percent).toBe(28);
+    expect(useAppStore.getState().config?.precise_volume.saved_volume).toBe(28);
+
+    // Subsequent player:state volume changes (e.g. global shortcut / wheel) also stay synced
+    eventHandlers.get('player:state')?.({
+      payload: makePlayer({ volume_percent: 42 }),
+    });
+    expect(useAppStore.getState().config?.precise_volume.saved_volume).toBe(42);
+  });
 });

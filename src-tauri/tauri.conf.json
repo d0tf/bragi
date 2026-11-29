@@ -22,6 +22,9 @@
         "decorations": false,
         "resizable": true,
         "center": true,
+        "dragDropEnabled": false,
+        "zoomHotkeysEnabled": false,
+        "browserExtensionsEnabled": false,
         "backgroundColor": "#0a0a0c",
         "additionalBrowserArgs": "--js-flags=--max-old-space-size=96 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate --disable-background-networking"
       }

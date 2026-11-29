@@ -1359,6 +1359,7 @@ export function QueueItem({
     'group relative bragi-pressable w-full flex items-center gap-2.5 p-2 rounded-md text-left cursor-pointer',
     'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
     current ? 'bg-accent-soft' : 'hover:bg-bg-raised',
+    draggable && 'select-none',
     dragging && 'opacity-45',
   );
 
@@ -1402,7 +1403,7 @@ export function QueueItem({
           <GripVertical size={14} strokeWidth={1.75} />
         </span>
       )}
-      <div className="relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
+      <div className="pointer-events-none relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
         <MediaCover src={thumbnailUrl} alt={title} iconSize={15} className="h-full w-full" />
         {current && (
           <span className="absolute inset-0 bg-bg-deep/70 flex items-center justify-center">
@@ -1463,6 +1464,7 @@ export function QueueItem({
     ? {
         draggable: true,
         onDragStart,
+        onDragEnter: (e: React.DragEvent) => e.preventDefault(),
         onDragOver,
         onDrop,
         onDragEnd,
