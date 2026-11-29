@@ -49,7 +49,33 @@ pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Ok("yt-dlp".to_string());
     }
+    if trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\/")
+        || trimmed.starts_with(r"/\")
+    {
+        return Err("Custom yt-dlp path must be a local path, not a network or device path".into());
+    }
     let path = std::path::Path::new(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Custom yt-dlp path must not contain parent directory traversal".into());
+    }
+    if trimmed.contains('\\') || trimmed.contains('/') || trimmed.contains(':') {
+        let bytes = trimmed.as_bytes();
+        let is_windows_drive_abs = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        let is_posix_abs = trimmed.starts_with('/');
+        if !is_windows_drive_abs && !is_posix_abs {
+            return Err(
+                "Custom yt-dlp path must be an absolute local path or executable name".into(),
+            );
+        }
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -65,6 +91,16 @@ pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
         Some("yt-dlp") | Some("yt-dlp_x86") => Ok(trimmed.to_string()),
         _ => Err("Custom yt-dlp path must point to a yt-dlp executable".into()),
     }
+}
+
+pub fn is_valid_https_stream_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && crate::plugins::sponsorblock::is_public_url_host(parsed.host())
 }
 
 pub fn is_valid_youtube_id(id: &str) -> bool {
@@ -262,6 +298,62 @@ mod tests {
         assert!(!is_valid_youtube_id("../etc"));
         assert!(!is_valid_youtube_id("id with spaces"));
         assert!(!is_valid_youtube_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn rejects_unc_device_and_relative_traversal_yt_dlp_paths() {
+        assert_eq!(validate_yt_dlp_path("").unwrap(), "yt-dlp");
+        assert_eq!(validate_yt_dlp_path("yt-dlp").unwrap(), "yt-dlp");
+        assert_eq!(validate_yt_dlp_path("yt-dlp.exe").unwrap(), "yt-dlp.exe");
+        assert_eq!(
+            validate_yt_dlp_path(r"C:\Program Files\yt-dlp\yt-dlp.exe").unwrap(),
+            r"C:\Program Files\yt-dlp\yt-dlp.exe"
+        );
+        assert_eq!(
+            validate_yt_dlp_path("/usr/local/bin/yt-dlp").unwrap(),
+            "/usr/local/bin/yt-dlp"
+        );
+
+        let rejected = [
+            r"\\attacker\share\yt-dlp.exe",
+            "//attacker/share/yt-dlp.exe",
+            r"\\?\C:\tools\yt-dlp.exe",
+            r"\\.\pipe\yt-dlp.exe",
+            r"..\yt-dlp.exe",
+            r".\yt-dlp.exe",
+            r"C:\tools\..\evil\yt-dlp.exe",
+            "C:yt-dlp.exe",
+            r"tools\yt-dlp.exe",
+        ];
+        for path in rejected {
+            assert!(
+                validate_yt_dlp_path(path).is_err(),
+                "expected rejected yt-dlp path: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_https_public_stream_urls_only() {
+        assert!(is_valid_https_stream_url(
+            "https://rr1.googlevideo.com/videoplayback?id=1"
+        ));
+        assert!(is_valid_https_stream_url("https://cdn.example/251"));
+
+        let rejected = [
+            "http://rr1.googlevideo.com/videoplayback",
+            "file:///C:/audio.webm",
+            "https://127.0.0.1/stream",
+            "https://100.64.0.1/stream",
+            "https://user:pass@rr1.googlevideo.com/stream",
+            "",
+        ];
+        for raw in rejected {
+            assert!(
+                !is_valid_https_stream_url(raw),
+                "expected rejected stream URL: {raw}"
+            );
+        }
     }
 
     #[test]
