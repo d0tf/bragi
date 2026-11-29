@@ -1,5 +1,45 @@
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `contents` to `path` by writing to a unique sibling temp file,
+/// syncing it to disk, and renaming it over `path`.
+pub fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bragi");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -418,11 +458,80 @@ impl AppConfig {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), std::io::Error> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        std::fs::write(path, json)
+        atomic_write_file(path, json.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{atomic_write_file, AppConfig};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_temp_dir(label: &str) -> std::path::PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bragi-config-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn atomic_write_file_creates_and_overwrites_without_leaving_temp_files() {
+        let dir = make_temp_dir("atomic");
+        let cfg_path = dir.join("config.json");
+
+        atomic_write_file(&cfg_path, b"{\"first\":1}").expect("initial atomic write");
+        atomic_write_file(&cfg_path, b"{\"second\":2}").expect("overwrite atomic write");
+
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read config.json"),
+            "{\"second\":2}"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read temp dir")
+            .map(|e| {
+                e.expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec!["config.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_load_config_roundtrips_via_atomic_write() {
+        let dir = make_temp_dir("roundtrip");
+        let cfg_path = dir.join("config.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.precise_volume.saved_volume = 42.5;
+        cfg.precise_volume.enabled = false;
+        cfg.do_not_track.enabled = false;
+        cfg.do_not_track.send_dnt_headers = false;
+        cfg.do_not_track.strip_tracking_params = false;
+        cfg.do_not_track.use_sponsorblock_hash_prefix = false;
+
+        cfg.save_to_file(&cfg_path).expect("save config");
+        let loaded = AppConfig::load_from_file(&cfg_path);
+
+        assert!((loaded.precise_volume.saved_volume - 42.5).abs() < f32::EPSILON);
+        assert!(!loaded.precise_volume.enabled);
+        assert!(loaded.do_not_track.enabled);
+        assert!(loaded.do_not_track.send_dnt_headers);
+        assert!(loaded.do_not_track.strip_tracking_params);
+        assert!(loaded.do_not_track.use_sponsorblock_hash_prefix);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
