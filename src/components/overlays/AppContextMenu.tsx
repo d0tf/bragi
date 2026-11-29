@@ -299,7 +299,7 @@ export function AppContextMenu() {
       if (trackShareUrl) {
         trackItems.push({
           id: 'copy-track-link',
-          label: 'Copy clean link',
+          label: 'Copy link',
           icon: <Share2 size={14} strokeWidth={1.75} />,
           onSelect: () => void copyShareLink(trackShareUrl),
         });
@@ -320,7 +320,7 @@ export function AppContextMenu() {
         sections.push([
           {
             id: 'copy-collection-link',
-            label: 'Copy clean link',
+            label: 'Copy link',
             icon: <Share2 size={14} strokeWidth={1.75} />,
             onSelect: () => void copyShareLink(collectionUrl),
           },
@@ -456,7 +456,7 @@ export function AppContextMenu() {
                 ? [
                     {
                       id: 'copy-current-track-link',
-                      label: 'Copy clean link',
+                      label: 'Copy link',
                       icon: <Share2 size={14} strokeWidth={1.75} />,
                       onSelect: () => void copyShareLink(currentUrl),
                     },

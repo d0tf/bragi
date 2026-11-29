@@ -332,7 +332,7 @@ export function PlayerBar() {
               />
             </IconButton>
             <IconButton
-              label="Copy clean YouTube Music link"
+              label="Copy link"
               size="sm"
               onClick={() => {
                 const url = buildCleanTrackShareUrl(track.video_id);

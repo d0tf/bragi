@@ -592,7 +592,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
                 />
               </IconButton>
               <IconButton
-                label="Copy clean YouTube Music link"
+                label="Copy link"
                 onClick={() => {
                   const url = buildCleanTrackShareUrl(track.video_id);
                   if (url) void copyShareLink(url);
