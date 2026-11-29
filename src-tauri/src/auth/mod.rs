@@ -47,35 +47,233 @@ fn compute_next_poll_interval_secs(current_secs: u64, slowed_down: bool) -> u64 
     }
 }
 
+/// Official Google regional domains (`https://www.google.com/supported_domains`) used during
+/// Google Sign-In / 2-Step Verification `CheckCookie` -> `SetSID` cross-domain cookie redirects
+/// (e.g. `accounts.google.co.id`, `accounts.google.co.uk`, `accounts.google.com.sg`).
+const GOOGLE_REGIONAL_DOMAINS: &[&str] = &[
+    "google.com",
+    "google.ad",
+    "google.ae",
+    "google.com.af",
+    "google.com.ag",
+    "google.al",
+    "google.am",
+    "google.co.ao",
+    "google.com.ar",
+    "google.as",
+    "google.at",
+    "google.com.au",
+    "google.az",
+    "google.ba",
+    "google.com.bd",
+    "google.be",
+    "google.bf",
+    "google.bg",
+    "google.com.bh",
+    "google.bi",
+    "google.bj",
+    "google.com.bn",
+    "google.com.bo",
+    "google.com.br",
+    "google.bs",
+    "google.bt",
+    "google.co.bw",
+    "google.by",
+    "google.com.bz",
+    "google.ca",
+    "google.cd",
+    "google.cf",
+    "google.cg",
+    "google.ch",
+    "google.ci",
+    "google.co.ck",
+    "google.cl",
+    "google.cm",
+    "google.cn",
+    "google.com.co",
+    "google.co.cr",
+    "google.com.cu",
+    "google.cv",
+    "google.com.cy",
+    "google.cz",
+    "google.de",
+    "google.dj",
+    "google.dk",
+    "google.dm",
+    "google.com.do",
+    "google.dz",
+    "google.com.ec",
+    "google.ee",
+    "google.com.eg",
+    "google.es",
+    "google.com.et",
+    "google.fi",
+    "google.com.fj",
+    "google.fm",
+    "google.fr",
+    "google.ga",
+    "google.ge",
+    "google.gg",
+    "google.com.gh",
+    "google.com.gi",
+    "google.gl",
+    "google.gm",
+    "google.gr",
+    "google.com.gt",
+    "google.gy",
+    "google.com.hk",
+    "google.hn",
+    "google.hr",
+    "google.ht",
+    "google.hu",
+    "google.co.id",
+    "google.ie",
+    "google.co.il",
+    "google.im",
+    "google.co.in",
+    "google.iq",
+    "google.is",
+    "google.it",
+    "google.je",
+    "google.com.jm",
+    "google.jo",
+    "google.co.jp",
+    "google.co.ke",
+    "google.com.kh",
+    "google.ki",
+    "google.kg",
+    "google.co.kr",
+    "google.com.kw",
+    "google.kz",
+    "google.la",
+    "google.com.lb",
+    "google.li",
+    "google.lk",
+    "google.co.ls",
+    "google.lt",
+    "google.lu",
+    "google.lv",
+    "google.com.ly",
+    "google.co.ma",
+    "google.md",
+    "google.me",
+    "google.mg",
+    "google.mk",
+    "google.ml",
+    "google.com.mm",
+    "google.mn",
+    "google.com.mt",
+    "google.mu",
+    "google.mv",
+    "google.mw",
+    "google.com.mx",
+    "google.com.my",
+    "google.co.mz",
+    "google.com.na",
+    "google.com.ng",
+    "google.com.ni",
+    "google.ne",
+    "google.nl",
+    "google.no",
+    "google.com.np",
+    "google.nr",
+    "google.nu",
+    "google.co.nz",
+    "google.com.om",
+    "google.com.pa",
+    "google.com.pe",
+    "google.com.pg",
+    "google.com.ph",
+    "google.com.pk",
+    "google.pl",
+    "google.pn",
+    "google.com.pr",
+    "google.ps",
+    "google.pt",
+    "google.com.py",
+    "google.com.qa",
+    "google.ro",
+    "google.ru",
+    "google.rw",
+    "google.com.sa",
+    "google.com.sb",
+    "google.sc",
+    "google.se",
+    "google.com.sg",
+    "google.sh",
+    "google.si",
+    "google.sk",
+    "google.com.sl",
+    "google.sn",
+    "google.so",
+    "google.sm",
+    "google.sr",
+    "google.st",
+    "google.com.sv",
+    "google.td",
+    "google.tg",
+    "google.co.th",
+    "google.com.tj",
+    "google.tl",
+    "google.tm",
+    "google.tn",
+    "google.to",
+    "google.com.tr",
+    "google.tt",
+    "google.com.tw",
+    "google.co.tz",
+    "google.com.ua",
+    "google.co.ug",
+    "google.co.uk",
+    "google.com.uy",
+    "google.co.uz",
+    "google.com.vc",
+    "google.co.ve",
+    "google.co.vi",
+    "google.com.vn",
+    "google.vu",
+    "google.ws",
+    "google.rs",
+    "google.co.za",
+    "google.co.zm",
+    "google.co.zw",
+    "google.cat",
+];
+
+fn matches_domain_or_subdomain(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    host.strip_suffix(domain)
+        .and_then(|prefix| prefix.strip_suffix('.'))
+        .is_some_and(|sub| {
+            !sub.is_empty() && !sub.starts_with('.') && !sub.ends_with('.') && !sub.contains("..")
+        })
+}
+
 /// Allowlist for navigations inside the ephemeral YouTube Music sign-in WebView2 popup.
 /// Permits `about:blank` and HTTPS navigations to Google / YouTube auth origins (including
-/// subdomains needed for Google 2FA, passkey, and challenge frames) while rejecting insecure
-/// schemes and unrelated third-party hosts.
+/// subdomains and official regional Google ccTLDs needed for 2-Step Verification `SetSID`
+/// redirects such as `accounts.google.co.id`) while rejecting insecure schemes, embedded
+/// credentials, and unrelated third-party hosts.
 pub fn is_allowed_login_navigation_url(url: &url::Url) -> bool {
     if url.as_str().eq_ignore_ascii_case("about:blank") {
         return true;
     }
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     let Some(raw_host) = url.host_str() else {
         return false;
     };
     let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.starts_with('.') {
+    if host.is_empty() || host.starts_with('.') || host.contains("..") {
         return false;
     }
-    matches!(
-        host.as_str(),
-        "accounts.google.com"
-            | "google.com"
-            | "music.youtube.com"
-            | "www.youtube.com"
-            | "youtube.com"
-            | "myaccount.google.com"
-            | "gds.google.com"
-    ) || host.ends_with(".google.com")
-        || host.ends_with(".youtube.com")
+    matches_domain_or_subdomain(&host, "youtube.com")
+        || GOOGLE_REGIONAL_DOMAINS
+            .iter()
+            .any(|domain| matches_domain_or_subdomain(&host, domain))
 }
 
 /// Validates that an OAuth device verification URL is an HTTPS Google URL with no embedded
@@ -436,13 +634,21 @@ mod tests {
         let allowed = [
             "about:blank",
             "https://accounts.google.com/ServiceLogin?service=youtube",
+            "https://accounts.google.co.id/accounts/SetSID?ssdc=1",
+            "https://accounts.google.co.uk/accounts/SetSID",
+            "https://accounts.google.com.sg/accounts/SetSID",
+            "https://accounts.google.co.jp/accounts/SetSID",
+            "https://accounts.google.de/accounts/SetSID",
+            "https://google.co.id/",
             "https://google.com/",
+            "https://accounts.youtube.com/accounts/SetSID",
             "https://music.youtube.com/",
             "https://www.youtube.com/signin",
             "https://youtube.com/",
             "https://myaccount.google.com/security",
             "https://gds.google.com/web/chip",
             "https://ACCOUNTS.GOOGLE.COM/v3/signin",
+            "https://ACCOUNTS.GOOGLE.CO.ID/accounts/SetSID",
         ];
         for raw in allowed {
             let parsed = url::Url::parse(raw).expect("valid allowed url");
@@ -456,12 +662,18 @@ mod tests {
         // images/scripts from those hosts still load without being permitted for top-level navigation).
         let rejected = [
             "http://accounts.google.com/",
+            "http://accounts.google.co.id/",
             "http://music.youtube.com/",
+            "https://user:pass@accounts.google.co.id/",
             "https://ssl.gstatic.com/accounts/ui/logo.png",
             "https://lh3.googleusercontent.com/a/default",
             "https://evil.example.com/accounts.google.com",
             "https://evilgoogle.com/",
+            "https://evilgoogle.co.id/",
+            "https://accounts.google.co.id.evil.com/",
             "https://.google.com/",
+            "https://.google.co.id/",
+            "https://a..google.co.id/",
             "javascript:alert(1)",
             "file:///C:/Windows/win.ini",
             "data:text/html,<script>alert(1)</script>",
