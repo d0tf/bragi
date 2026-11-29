@@ -69,6 +69,55 @@ fn empty_media_response(status: u16) -> tauri::http::Response<Vec<u8>> {
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+async fn read_media_response_body(
+    upstream: &mut reqwest::Response,
+    upstream_status: u16,
+    max_chunk_len: usize,
+) -> Result<Vec<u8>, &'static str> {
+    if upstream_status == 206
+        && upstream
+            .content_length()
+            .is_some_and(|len| len > max_chunk_len as u64)
+    {
+        return Err("upstream 206 body exceeded requested chunk length");
+    }
+
+    let initial_cap = upstream
+        .content_length()
+        .map(|len| (len as usize).min(max_chunk_len))
+        .unwrap_or_else(|| max_chunk_len.min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    if upstream_status == 200 {
+        while buf.len() < max_chunk_len {
+            match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = max_chunk_len - buf.len();
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => break,
+                Err(_) => return Err("upstream 200 read failed"),
+            }
+        }
+        Ok(buf)
+    } else {
+        loop {
+            match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > max_chunk_len {
+                        return Err("upstream 206 body exceeded requested chunk length");
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return Err("upstream 206 read failed"),
+            }
+        }
+        Ok(buf)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -147,30 +196,9 @@ pub fn run() {
                         };
 
                         let max_chunk_len = (end.saturating_sub(start).saturating_add(1)) as usize;
-                        let body_res: Result<Vec<u8>, reqwest::Error> = if upstream_status == 200 {
-                            let mut buf = Vec::with_capacity(max_chunk_len);
-                            let mut read_err = None;
-                            while buf.len() < max_chunk_len {
-                                match upstream.chunk().await {
-                                    Ok(Some(chunk)) => {
-                                        let remaining = max_chunk_len - buf.len();
-                                        let take = chunk.len().min(remaining);
-                                        buf.extend_from_slice(&chunk[..take]);
-                                    }
-                                    Ok(None) => break,
-                                    Err(e) => {
-                                        read_err = Some(e);
-                                        break;
-                                    }
-                                }
-                            }
-                            match read_err {
-                                Some(e) => Err(e),
-                                None => Ok(buf),
-                            }
-                        } else {
-                            upstream.bytes().await.map(|b| b.to_vec())
-                        };
+                        let body_res =
+                            read_media_response_body(&mut upstream, upstream_status, max_chunk_len)
+                                .await;
 
                         match body_res {
                             Ok(bytes) => {
@@ -498,7 +526,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{empty_media_response, parse_byte_range};
+    use super::{empty_media_response, parse_byte_range, read_media_response_body};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn parse_byte_range_respects_open_ranges_and_unknown_total_length() {
@@ -536,5 +566,102 @@ mod tests {
         let bad_gateway = empty_media_response(502);
         assert_eq!(bad_gateway.status().as_u16(), 502);
         assert!(bad_gateway.body().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_media_response_body_accepts_bounded_206_and_rejects_oversized_206() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    if first_line.contains("/chunked") {
+                        let header = "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let chunk = vec![0xCDu8; 64];
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(b"40\r\n").await;
+                        let _ = socket.write_all(&chunk).await;
+                        let _ = socket.write_all(b"\r\n40\r\n").await;
+                        let _ = socket.write_all(&chunk).await;
+                        let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                    } else {
+                        let body = vec![0xABu8; 128];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-127/256\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build reqwest client");
+
+        // 1. Content-Length 128 within 128-byte cap -> Ok
+        let mut resp = client
+            .get(format!("http://{addr}/with-cl"))
+            .send()
+            .await
+            .expect("send /with-cl");
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(resp.content_length(), Some(128));
+        let body = read_media_response_body(&mut resp, 206, 128)
+            .await
+            .expect("bounded 206 with Content-Length should succeed");
+        assert_eq!(body, vec![0xABu8; 128]);
+
+        // 2. Content-Length 128 exceeding 64-byte cap -> Err (fast-fail)
+        let mut resp = client
+            .get(format!("http://{addr}/with-cl"))
+            .send()
+            .await
+            .expect("send /with-cl oversized");
+        assert_eq!(resp.status().as_u16(), 206);
+        let err = read_media_response_body(&mut resp, 206, 64)
+            .await
+            .expect_err("oversized 206 with Content-Length should fail");
+        assert!(err.contains("exceeded"), "unexpected error: {err}");
+
+        // 3. Chunked (unknown length) 128 bytes within 128-byte cap -> Ok
+        let mut resp = client
+            .get(format!("http://{addr}/chunked"))
+            .send()
+            .await
+            .expect("send /chunked");
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(resp.content_length(), None);
+        let body = read_media_response_body(&mut resp, 206, 128)
+            .await
+            .expect("bounded chunked 206 should succeed");
+        assert_eq!(body, vec![0xCDu8; 128]);
+
+        // 4. Chunked (unknown length) 128 bytes exceeding 64-byte cap -> Err (streaming check)
+        let mut resp = client
+            .get(format!("http://{addr}/chunked"))
+            .send()
+            .await
+            .expect("send /chunked oversized");
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(resp.content_length(), None);
+        let err = read_media_response_body(&mut resp, 206, 64)
+            .await
+            .expect_err("oversized chunked 206 should fail");
+        assert!(err.contains("exceeded"), "unexpected error: {err}");
+
+        server.abort();
     }
 }

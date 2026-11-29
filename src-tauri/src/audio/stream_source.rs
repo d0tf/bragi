@@ -171,10 +171,32 @@ fn fetch_range(
             }
             buf
         } else {
-            resp.bytes()
+            if resp
+                .content_length()
+                .is_some_and(|len| len > expected_len as u64)
+            {
+                return Err(io::Error::other(format!(
+                    "HTTP 206 body exceeded requested range length ({expected_len} bytes)"
+                )));
+            }
+            let initial_cap = resp
+                .content_length()
+                .map(|len| (len as usize).min(expected_len))
+                .unwrap_or_else(|| expected_len.min(64 * 1024));
+            let mut buf = Vec::with_capacity(initial_cap);
+            while let Some(chunk) = resp
+                .chunk()
                 .await
                 .map_err(|e| io::Error::other(format!("HTTP body error: {e}")))?
-                .to_vec()
+            {
+                if buf.len().saturating_add(chunk.len()) > expected_len {
+                    return Err(io::Error::other(format!(
+                        "HTTP 206 body exceeded requested range length ({expected_len} bytes)"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            buf
         };
 
         Ok((data, total_from_header))
@@ -540,5 +562,83 @@ mod tests {
         let mut buf = [0u8; 16];
         let err = source.read(&mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn rejects_oversized_http_206_response_body() {
+        let rt = test_runtime();
+        let oversized_len = (CHUNK_SIZE as usize) + 4096;
+        let payload = Arc::new(synthetic_buffer(oversized_len));
+
+        // 1. Oversized 206 with Content-Length header (fast-fail path).
+        let payload_cl = Arc::clone(&payload);
+        let addr_cl = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_cl.len() - 1,
+                        payload_cl.len(),
+                        payload_cl.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload_cl).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            addr
+        });
+
+        let err = match HttpRangeMediaSource::open(
+            format!("http://{addr_cl}/oversized-cl.webm"),
+            0,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        ) {
+            Ok(_) => panic!("expected oversized 206 with Content-Length to fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("exceeded requested range length"),
+            "unexpected error message (Content-Length): {err}"
+        );
+
+        // 2. Oversized 206 without Content-Length header (streaming chunk-cap path).
+        let payload_stream = Arc::clone(&payload);
+        let addr_stream = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let header = "HTTP/1.1 206 Partial Content\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload_stream).await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+            addr
+        });
+
+        let err = match HttpRangeMediaSource::open(
+            format!("http://{addr_stream}/oversized-stream.webm"),
+            0,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        ) {
+            Ok(_) => panic!("expected oversized 206 without Content-Length to fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("exceeded requested range length"),
+            "unexpected error message (streaming): {err}"
+        );
     }
 }
