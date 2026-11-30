@@ -112,8 +112,8 @@ export function LibraryPage() {
   return (
     <div className="p-8 max-w-[1280px] mx-auto space-y-6 pb-12">
       {/* Header with subtle Aurora ASCII band (DESIGN.md §5 & §8) */}
-      <div className="relative rounded-lg overflow-hidden py-3 space-y-4">
-        <div className="absolute inset-y-0 right-0 w-[52%] pointer-events-none">
+      <div className="relative py-3 space-y-5">
+        <div className="absolute inset-y-0 right-0 w-[52%] rounded-lg overflow-hidden pointer-events-none">
           <AsciiField mode="aurora" mask="hero" />
         </div>
 
