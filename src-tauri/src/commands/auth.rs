@@ -113,6 +113,7 @@ pub async fn start_ytm_webview_login(
             {
                 Ok(auth_state) => {
                     st.fetch_cache.lock().invalidate_library();
+                    st.next_prefetch.lock().clear();
                     let _ = win.destroy();
                     let _ = app_h.emit("auth:state-changed", auth_state);
                     st.auth.purge_webview_profile_dir().await;
@@ -181,6 +182,7 @@ pub async fn login_with_cookie(
         )
         .await?;
     state.fetch_cache.lock().invalidate_library();
+    state.next_prefetch.lock().clear();
     let _ = app.emit("auth:state-changed", auth_state.clone());
     Ok(auth_state)
 }
@@ -216,6 +218,7 @@ pub async fn poll_browser_login(
         .await?;
     if let Some(ref auth_state) = res {
         state.fetch_cache.lock().invalidate_library();
+        state.next_prefetch.lock().clear();
         let _ = app.emit("auth:state-changed", auth_state.clone());
     }
     Ok(res)
@@ -233,6 +236,7 @@ pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<
         let _ = win.destroy();
     }
     state.fetch_cache.lock().clear();
+    state.next_prefetch.lock().clear();
     let cleared = state.auth.logout(&state.rustypipe).await;
     let _ = app.emit("auth:state-changed", cleared.clone());
     Ok(cleared)

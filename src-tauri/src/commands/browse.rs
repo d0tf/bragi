@@ -216,5 +216,7 @@ pub fn get_audio_cache_stats(state: State<'_, SharedAppState>) -> AudioCacheStat
 
 #[tauri::command]
 pub fn clear_audio_cache(state: State<'_, SharedAppState>) -> AudioCacheStats {
-    state.audio_cache.clear()
+    let stats = state.audio_cache.clear();
+    state.next_prefetch.lock().clear();
+    stats
 }

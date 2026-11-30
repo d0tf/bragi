@@ -17,7 +17,8 @@ use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::LyricsService;
 use crate::state::{
-    AppState, FetchCache, PlaybackGeneration, SharedAppState, apply_last_session, load_last_session,
+    AppState, FetchCache, NextTrackPrefetchState, PlaybackGeneration, SharedAppState,
+    apply_last_session, load_last_session,
 };
 use parking_lot::Mutex;
 use rustypipe::client::RustyPipe;
@@ -315,7 +316,7 @@ pub fn run() {
                             if !st.is_playback_generation_current(generation) {
                                 return;
                             }
-                            let Some(dur_final) = ({
+                            let Some((dur_final, prefetch_vid)) = ({
                                 let mut ps = st.player_state.lock();
                                 if !st.is_playback_generation_current(generation) {
                                     None
@@ -326,7 +327,12 @@ pub fn run() {
                                     }
                                     ps.is_playing = is_playing;
                                     ps.is_buffering = is_buffering;
-                                    Some(ps.duration_secs)
+                                    let prefetch_vid = state::select_prefetch_candidate(
+                                        &ps,
+                                        position_secs,
+                                        ps.duration_secs,
+                                    );
+                                    Some((ps.duration_secs, prefetch_vid))
                                 }
                             }) else {
                                 return;
@@ -341,6 +347,11 @@ pub fn run() {
                                         "is_playing": is_playing,
                                         "is_buffering": is_buffering
                                     }),
+                                );
+                            }
+                            if let Some(next_vid) = prefetch_vid {
+                                crate::commands::maybe_spawn_next_track_prefetch(
+                                    &st, generation, next_vid,
                                 );
                             }
                         }
@@ -462,6 +473,7 @@ pub fn run() {
                 window_visible: AtomicBool::new(true),
                 quitting: AtomicBool::new(false),
                 saved_window_geometry: Mutex::new(None),
+                next_prefetch: Mutex::new(NextTrackPrefetchState::default()),
             });
 
             *shared_state_cell.lock() = Some(state.clone());
