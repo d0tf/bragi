@@ -280,6 +280,286 @@ fn open_output_stream(
     Ok((stream, out_sample_rate))
 }
 
+struct ActiveDecoder {
+    stream: ResolvedAudioStream,
+    local_path: Option<std::path::PathBuf>,
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
+    track_id: u32,
+    src_rate: u32,
+    src_channels: usize,
+    duration_secs: f64,
+    base_position_secs: f64,
+    eof_reached: bool,
+    ended_emitted: bool,
+    consecutive_errors: u32,
+}
+
+const CORRUPT_CACHE_ERROR: &str =
+    "Cached audio file was unreadable and removed — play again to re-stream";
+
+fn open_active_decoder(
+    stream: ResolvedAudioStream,
+    local_path: Option<std::path::PathBuf>,
+    start_secs: f64,
+    remove_corrupt_cache: bool,
+    http: &reqwest::Client,
+    runtime: &tokio::runtime::Handle,
+    codec_registry: &CodecRegistry,
+) -> Result<ActiveDecoder, String> {
+    let local_file_path = local_path.clone();
+    let mut used_local_file = false;
+    let source_res: Result<Box<dyn MediaSource>, std::io::Error> = match local_path {
+        Some(path) => match std::fs::File::open(&path) {
+            Ok(file) => {
+                used_local_file = true;
+                Ok(Box::new(file))
+            }
+            Err(file_err) => {
+                tracing::warn!(
+                    "Failed to open cached audio file {}: {file_err}",
+                    path.display()
+                );
+                if remove_corrupt_cache {
+                    let _ = std::fs::remove_file(&path);
+                }
+                if !stream.url.is_empty() {
+                    HttpRangeMediaSource::open(
+                        stream.url.clone(),
+                        stream.content_length,
+                        stream.user_agent.clone(),
+                        http.clone(),
+                        runtime.clone(),
+                    )
+                    .map(|s| Box::new(s) as Box<dyn MediaSource>)
+                } else {
+                    Err(file_err)
+                }
+            }
+        },
+        None => HttpRangeMediaSource::open(
+            stream.url.clone(),
+            stream.content_length,
+            stream.user_agent.clone(),
+            http.clone(),
+            runtime.clone(),
+        )
+        .map(|s| Box::new(s) as Box<dyn MediaSource>),
+    };
+
+    let source = source_res.map_err(|e| {
+        if local_file_path.is_some() && stream.url.is_empty() {
+            CORRUPT_CACHE_ERROR.into()
+        } else {
+            format!("Failed to open audio stream: {e}")
+        }
+    })?;
+
+    let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    if stream.mime_type.contains("webm") {
+        hint.with_extension("webm");
+    } else if stream.mime_type.contains("mp4") {
+        hint.with_extension("m4a");
+    }
+
+    let mut format = match symphonia::default::get_probe().probe(
+        &hint,
+        mss,
+        FormatOptions::default(),
+        MetadataOptions::default(),
+    ) {
+        Ok(format) => format,
+        Err(e) => {
+            if used_local_file && remove_corrupt_cache {
+                if let Some(ref path) = local_file_path {
+                    tracing::warn!(
+                        "Removing unreadable cached audio file {} after probe error: {e}",
+                        path.display()
+                    );
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            return Err(if used_local_file && stream.url.is_empty() {
+                CORRUPT_CACHE_ERROR.into()
+            } else {
+                format!("Failed to probe audio container: {e}")
+            });
+        }
+    };
+
+    let track_info = format.first_track(TrackType::Audio).and_then(|t| {
+        if let Some(CodecParameters::Audio(ap)) = &t.codec_params {
+            let dur = t
+                .num_frames
+                .zip(t.time_base)
+                .map(|(f, tb)| f as f64 * (tb.numer.get() as f64 / tb.denom.get() as f64))
+                .unwrap_or(0.0);
+            Some((t.id, ap.clone(), dur))
+        } else {
+            None
+        }
+    });
+
+    let Some((track_id, audio_params, probed_dur)) = track_info else {
+        // Drop FormatReader first so Windows releases the file handle before unlink.
+        drop(format);
+        if used_local_file && remove_corrupt_cache {
+            if let Some(ref path) = local_file_path {
+                tracing::warn!(
+                    "Removing cached audio file {} with no decodable audio track",
+                    path.display()
+                );
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        return Err(if used_local_file && stream.url.is_empty() {
+            CORRUPT_CACHE_ERROR.into()
+        } else {
+            "No decodable audio track in stream".into()
+        });
+    };
+
+    let duration_secs = if probed_dur > 1.0 {
+        probed_dur
+    } else {
+        stream.duration_secs.max(0.0)
+    };
+    let src_rate = audio_params
+        .sample_rate
+        .unwrap_or(stream.info.sample_rate.max(48_000));
+    let src_channels = audio_params
+        .channels
+        .as_ref()
+        .map(|c| c.count())
+        .unwrap_or(2)
+        .max(1);
+
+    let mut decoder = match codec_registry
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+    {
+        Ok(decoder) => decoder,
+        Err(e) => {
+            // Drop FormatReader first so Windows releases the file handle before unlink.
+            drop(format);
+            if used_local_file && remove_corrupt_cache {
+                if let Some(ref path) = local_file_path {
+                    tracing::warn!(
+                        "Removing unreadable cached audio file {} after codec init error ({}): {e}",
+                        path.display(),
+                        stream.info.codec
+                    );
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            return Err(if used_local_file && stream.url.is_empty() {
+                CORRUPT_CACHE_ERROR.into()
+            } else {
+                format!("Audio codec init failed ({}): {e}", stream.info.codec)
+            });
+        }
+    };
+
+    let mut actual_start = 0.0;
+    if start_secs > 0.25 {
+        let seek_time = secs_to_time(start_secs);
+        if format
+            .seek(
+                SeekMode::Coarse,
+                SeekTo::Time {
+                    time: seek_time,
+                    track_id: Some(track_id),
+                },
+            )
+            .is_ok()
+        {
+            decoder.reset();
+            actual_start = start_secs;
+        }
+    }
+
+    Ok(ActiveDecoder {
+        stream,
+        local_path: if used_local_file {
+            local_file_path
+        } else {
+            None
+        },
+        format,
+        decoder,
+        track_id,
+        src_rate,
+        src_channels,
+        duration_secs,
+        base_position_secs: actual_start,
+        eof_reached: false,
+        ended_emitted: false,
+        consecutive_errors: 0,
+    })
+}
+
+fn seek_or_reopen_active_decoder(
+    active: &mut Option<ActiveDecoder>,
+    target_secs: f64,
+    pipe: &SharedAudioPipe,
+    http: &reqwest::Client,
+    runtime: &tokio::runtime::Handle,
+    codec_registry: &CodecRegistry,
+) -> Result<(f64, f64), String> {
+    let clamped = target_secs.max(0.0);
+    let seek_time = secs_to_time(clamped);
+
+    let (seek_err, stream, local_path) = {
+        let Some(dec) = active.as_mut() else {
+            return Err("No active audio decoder".into());
+        };
+        match dec.format.seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: seek_time,
+                track_id: Some(dec.track_id),
+            },
+        ) {
+            Ok(_) => {
+                dec.decoder.reset();
+                dec.base_position_secs = clamped;
+                dec.eof_reached = false;
+                dec.ended_emitted = false;
+                dec.consecutive_errors = 0;
+                pipe.pcm_queue.lock().clear();
+                pipe.samples_played.store(0, Ordering::Relaxed);
+                return Ok((clamped, dec.duration_secs));
+            }
+            Err(err) => (err.to_string(), dec.stream.clone(), dec.local_path.clone()),
+        }
+    };
+
+    // Symphonia's MKV/WebM EBML demuxer can fail in-place seek after reaching EOF
+    // ("the element is not an ancestor of the current element"). Drop the old reader
+    // and cleanly reopen the container at `clamped` (0.0 starts at packet 0 without seeking).
+    tracing::debug!(
+        "In-place seek to {clamped:.2}s failed ({seek_err}); reopening audio container"
+    );
+    *active = None;
+    let fresh = open_active_decoder(
+        stream,
+        local_path,
+        clamped,
+        false,
+        http,
+        runtime,
+        codec_registry,
+    )
+    .map_err(|reopen_err| format!("{seek_err} (reopen failed: {reopen_err})"))?;
+
+    let actual_pos = fresh.base_position_secs;
+    let duration_secs = fresh.duration_secs;
+    pipe.pcm_queue.lock().clear();
+    pipe.samples_played.store(0, Ordering::Relaxed);
+    *active = Some(fresh);
+    Ok((actual_pos, duration_secs))
+}
+
 fn run_audio_thread(
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
@@ -319,19 +599,6 @@ fn run_audio_thread(
 
     let codec_registry = build_codec_registry();
 
-    struct ActiveDecoder {
-        format: Box<dyn symphonia::core::formats::FormatReader>,
-        decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
-        track_id: u32,
-        src_rate: u32,
-        src_channels: usize,
-        duration_secs: f64,
-        base_position_secs: f64,
-        eof_reached: bool,
-        ended_emitted: bool,
-        consecutive_errors: u32,
-    }
-
     let mut active: Option<ActiveDecoder> = None;
     let mut sponsor_segments: Vec<SponsorSegment> = Vec::new();
     let mut ignored_sponsor_uuids: HashSet<String> = HashSet::new();
@@ -363,258 +630,56 @@ fn run_audio_thread(
                         is_buffering: true,
                     });
 
-                    let local_file_path = local_path.clone();
-                    let mut used_local_file = false;
-                    let source_res: Result<Box<dyn MediaSource>, std::io::Error> = match local_path
-                    {
-                        Some(path) => match std::fs::File::open(&path) {
-                            Ok(file) => {
-                                used_local_file = true;
-                                Ok(Box::new(file))
-                            }
-                            Err(file_err) => {
-                                tracing::warn!(
-                                    "Failed to open cached audio file {}: {file_err}",
-                                    path.display()
-                                );
-                                let _ = std::fs::remove_file(&path);
-                                if !stream.url.is_empty() {
-                                    HttpRangeMediaSource::open(
-                                        stream.url.clone(),
-                                        stream.content_length,
-                                        stream.user_agent.clone(),
-                                        http.clone(),
-                                        runtime.clone(),
-                                    )
-                                    .map(|s| Box::new(s) as Box<dyn MediaSource>)
-                                } else {
-                                    Err(file_err)
-                                }
-                            }
-                        },
-                        None => HttpRangeMediaSource::open(
-                            stream.url.clone(),
-                            stream.content_length,
-                            stream.user_agent.clone(),
-                            http.clone(),
-                            runtime.clone(),
-                        )
-                        .map(|s| Box::new(s) as Box<dyn MediaSource>),
-                    };
-
-                    const CORRUPT_CACHE_ERROR: &str =
-                        "Cached audio file was unreadable and removed — play again to re-stream";
-
-                    match source_res {
-                        Ok(source) => {
-                            let mss =
-                                MediaSourceStream::new(source, MediaSourceStreamOptions::default());
-                            let mut hint = Hint::new();
-                            if stream.mime_type.contains("webm") {
-                                hint.with_extension("webm");
-                            } else if stream.mime_type.contains("mp4") {
-                                hint.with_extension("m4a");
-                            }
-
-                            match symphonia::default::get_probe().probe(
-                                &hint,
-                                mss,
-                                FormatOptions::default(),
-                                MetadataOptions::default(),
-                            ) {
-                                Ok(mut format) => {
-                                    let track_info =
-                                        format.first_track(TrackType::Audio).and_then(|t| {
-                                            if let Some(CodecParameters::Audio(ap)) =
-                                                &t.codec_params
-                                            {
-                                                let dur = t
-                                                    .num_frames
-                                                    .zip(t.time_base)
-                                                    .map(|(f, tb)| {
-                                                        f as f64
-                                                            * (tb.numer.get() as f64
-                                                                / tb.denom.get() as f64)
-                                                    })
-                                                    .unwrap_or(0.0);
-                                                Some((t.id, ap.clone(), dur))
-                                            } else {
-                                                None
-                                            }
-                                        });
-
-                                    match track_info {
-                                        Some((track_id, audio_params, probed_dur)) => {
-                                            let duration_secs = if probed_dur > 1.0 {
-                                                probed_dur
-                                            } else {
-                                                stream.duration_secs.max(0.0)
-                                            };
-                                            let src_rate = audio_params
-                                                .sample_rate
-                                                .unwrap_or(stream.info.sample_rate.max(48_000));
-                                            let src_channels = audio_params
-                                                .channels
-                                                .as_ref()
-                                                .map(|c| c.count())
-                                                .unwrap_or(2)
-                                                .max(1);
-
-                                            match codec_registry.make_audio_decoder(
-                                                &audio_params,
-                                                &AudioDecoderOptions::default(),
-                                            ) {
-                                                Ok(mut decoder) => {
-                                                    let mut actual_start = 0.0;
-                                                    if start_secs > 0.25 {
-                                                        let seek_time = secs_to_time(start_secs);
-                                                        if format
-                                                            .seek(
-                                                                SeekMode::Coarse,
-                                                                SeekTo::Time {
-                                                                    time: seek_time,
-                                                                    track_id: Some(track_id),
-                                                                },
-                                                            )
-                                                            .is_ok()
-                                                        {
-                                                            decoder.reset();
-                                                            actual_start = start_secs;
-                                                        }
-                                                    }
-
-                                                    active = Some(ActiveDecoder {
-                                                        format,
-                                                        decoder,
-                                                        track_id,
-                                                        src_rate,
-                                                        src_channels,
-                                                        duration_secs,
-                                                        base_position_secs: actual_start,
-                                                        eof_reached: false,
-                                                        ended_emitted: false,
-                                                        consecutive_errors: 0,
-                                                    });
-                                                    pipe.is_playing
-                                                        .store(auto_play, Ordering::Relaxed);
-                                                    event_cb(AudioEvent::Position {
-                                                        position_secs: actual_start,
-                                                        duration_secs,
-                                                        is_playing: auto_play,
-                                                        is_buffering: false,
-                                                    });
-                                                }
-                                                Err(e) => {
-                                                    // Drop FormatReader first so Windows releases the file handle before unlink.
-                                                    drop(format);
-                                                    if used_local_file {
-                                                        if let Some(ref path) = local_file_path {
-                                                            tracing::warn!(
-                                                                "Removing unreadable cached audio file {} after codec init error ({}): {e}",
-                                                                path.display(),
-                                                                stream.info.codec
-                                                            );
-                                                            let _ = std::fs::remove_file(path);
-                                                        }
-                                                    }
-                                                    let msg = if used_local_file
-                                                        && stream.url.is_empty()
-                                                    {
-                                                        CORRUPT_CACHE_ERROR.into()
-                                                    } else {
-                                                        format!(
-                                                            "Audio codec init failed ({}): {e}",
-                                                            stream.info.codec
-                                                        )
-                                                    };
-                                                    event_cb(AudioEvent::Error(msg));
-                                                }
-                                            }
-                                        }
-                                        None => {
-                                            // Drop FormatReader first so Windows releases the file handle before unlink.
-                                            drop(format);
-                                            if used_local_file {
-                                                if let Some(ref path) = local_file_path {
-                                                    tracing::warn!(
-                                                        "Removing cached audio file {} with no decodable audio track",
-                                                        path.display()
-                                                    );
-                                                    let _ = std::fs::remove_file(path);
-                                                }
-                                            }
-                                            let msg = if used_local_file && stream.url.is_empty() {
-                                                CORRUPT_CACHE_ERROR.into()
-                                            } else {
-                                                "No decodable audio track in stream".into()
-                                            };
-                                            event_cb(AudioEvent::Error(msg));
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    // `probe` consumed and dropped `mss`, so the file handle is closed.
-                                    if used_local_file {
-                                        if let Some(ref path) = local_file_path {
-                                            tracing::warn!(
-                                                "Removing unreadable cached audio file {} after probe error: {e}",
-                                                path.display()
-                                            );
-                                            let _ = std::fs::remove_file(path);
-                                        }
-                                    }
-                                    let msg = if used_local_file && stream.url.is_empty() {
-                                        CORRUPT_CACHE_ERROR.into()
-                                    } else {
-                                        format!("Failed to probe audio container: {e}")
-                                    };
-                                    event_cb(AudioEvent::Error(msg));
-                                }
-                            }
+                    match open_active_decoder(
+                        stream,
+                        local_path,
+                        start_secs,
+                        true,
+                        &http,
+                        &runtime,
+                        &codec_registry,
+                    ) {
+                        Ok(dec) => {
+                            let actual_start = dec.base_position_secs;
+                            let duration_secs = dec.duration_secs;
+                            active = Some(dec);
+                            pipe.is_playing.store(auto_play, Ordering::Relaxed);
+                            event_cb(AudioEvent::Position {
+                                position_secs: actual_start,
+                                duration_secs,
+                                is_playing: auto_play,
+                                is_buffering: false,
+                            });
                         }
-                        Err(e) => {
-                            let msg = if local_file_path.is_some() && stream.url.is_empty() {
-                                CORRUPT_CACHE_ERROR.into()
-                            } else {
-                                format!("Failed to open audio stream: {e}")
-                            };
+                        Err(msg) => {
                             event_cb(AudioEvent::Error(msg));
                         }
                     }
                 }
                 AudioCommand::Play => {
                     recovery.reset();
-                    if let Some(dec) = active.as_mut() {
-                        if dec.ended_emitted
-                            || (dec.eof_reached && pipe.pcm_queue.lock().is_empty())
-                        {
-                            match dec.format.seek(
-                                SeekMode::Coarse,
-                                SeekTo::Time {
-                                    time: secs_to_time(0.0),
-                                    track_id: Some(dec.track_id),
-                                },
-                            ) {
-                                Ok(_) => {
-                                    dec.decoder.reset();
-                                    dec.base_position_secs = 0.0;
-                                    dec.eof_reached = false;
-                                    dec.ended_emitted = false;
-                                    dec.consecutive_errors = 0;
-                                    pipe.pcm_queue.lock().clear();
-                                    pipe.samples_played.store(0, Ordering::Relaxed);
-                                    ignored_sponsor_uuids.clear();
-                                    pipe.is_playing.store(true, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    pipe.is_playing.store(false, Ordering::Relaxed);
-                                    event_cb(AudioEvent::Error(format!(
-                                        "Failed to rewind track for replay: {e}"
-                                    )));
-                                }
+                    let needs_rewind = active.as_ref().is_some_and(|dec| {
+                        dec.ended_emitted || (dec.eof_reached && pipe.pcm_queue.lock().is_empty())
+                    });
+                    if needs_rewind {
+                        match seek_or_reopen_active_decoder(
+                            &mut active,
+                            0.0,
+                            &pipe,
+                            &http,
+                            &runtime,
+                            &codec_registry,
+                        ) {
+                            Ok(_) => {
+                                ignored_sponsor_uuids.clear();
+                                pipe.is_playing.store(true, Ordering::Relaxed);
                             }
-                        } else {
-                            pipe.is_playing.store(true, Ordering::Relaxed);
+                            Err(e) => {
+                                pipe.is_playing.store(false, Ordering::Relaxed);
+                                event_cb(AudioEvent::Error(format!(
+                                    "Failed to rewind track for replay: {e}"
+                                )));
+                            }
                         }
                     } else {
                         pipe.is_playing.store(true, Ordering::Relaxed);
@@ -630,33 +695,26 @@ fn run_audio_thread(
                     active = None;
                 }
                 AudioCommand::Seek(secs) => {
-                    if let Some(dec) = active.as_mut() {
-                        let clamped = secs.max(0.0);
-                        let seek_time = secs_to_time(clamped);
-                        if dec
-                            .format
-                            .seek(
-                                SeekMode::Coarse,
-                                SeekTo::Time {
-                                    time: seek_time,
-                                    track_id: Some(dec.track_id),
-                                },
-                            )
-                            .is_ok()
-                        {
-                            dec.decoder.reset();
-                            dec.base_position_secs = clamped;
-                            dec.eof_reached = false;
-                            dec.ended_emitted = false;
-                            dec.consecutive_errors = 0;
-                            pipe.pcm_queue.lock().clear();
-                            pipe.samples_played.store(0, Ordering::Relaxed);
-                            event_cb(AudioEvent::Position {
-                                position_secs: clamped,
-                                duration_secs: dec.duration_secs,
-                                is_playing: pipe.is_playing.load(Ordering::Relaxed),
-                                is_buffering: false,
-                            });
+                    if active.is_some() {
+                        match seek_or_reopen_active_decoder(
+                            &mut active,
+                            secs,
+                            &pipe,
+                            &http,
+                            &runtime,
+                            &codec_registry,
+                        ) {
+                            Ok((actual_pos, duration_secs)) => {
+                                event_cb(AudioEvent::Position {
+                                    position_secs: actual_pos,
+                                    duration_secs,
+                                    is_playing: pipe.is_playing.load(Ordering::Relaxed),
+                                    is_buffering: false,
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!("Audio seek to {secs:.2}s failed: {err}");
+                            }
                         }
                     }
                 }
@@ -681,26 +739,16 @@ fn run_audio_thread(
                 }
                 AudioCommand::UndoSponsorSkip { uuid, seek_to_secs } => {
                     ignored_sponsor_uuids.insert(uuid);
-                    if let Some(dec) = active.as_mut() {
-                        let clamped = seek_to_secs.max(0.0);
-                        if dec
-                            .format
-                            .seek(
-                                SeekMode::Coarse,
-                                SeekTo::Time {
-                                    time: secs_to_time(clamped),
-                                    track_id: Some(dec.track_id),
-                                },
-                            )
-                            .is_ok()
-                        {
-                            dec.decoder.reset();
-                            dec.base_position_secs = clamped;
-                            dec.eof_reached = false;
-                            dec.ended_emitted = false;
-                            dec.consecutive_errors = 0;
-                            pipe.pcm_queue.lock().clear();
-                            pipe.samples_played.store(0, Ordering::Relaxed);
+                    if active.is_some() {
+                        if let Err(err) = seek_or_reopen_active_decoder(
+                            &mut active,
+                            seek_to_secs,
+                            &pipe,
+                            &http,
+                            &runtime,
+                            &codec_registry,
+                        ) {
+                            tracing::warn!("Undo sponsor skip seek failed: {err}");
                         }
                     }
                 }
@@ -1095,5 +1143,149 @@ mod tests {
             rms_err < 0.002,
             "expected cubic resampler RMS error < 0.002, got {rms_err}"
         );
+    }
+
+    struct FailingSeekFormatReader {
+        inner: Box<dyn symphonia::core::formats::FormatReader>,
+    }
+
+    impl symphonia::core::formats::FormatReader for FailingSeekFormatReader {
+        fn format_info(&self) -> &symphonia::core::formats::FormatInfo {
+            self.inner.format_info()
+        }
+
+        fn media_info(&self) -> &symphonia::core::formats::MediaInfo {
+            self.inner.media_info()
+        }
+
+        fn metadata(&mut self) -> symphonia::core::meta::Metadata<'_> {
+            self.inner.metadata()
+        }
+
+        fn seek(
+            &mut self,
+            _mode: SeekMode,
+            _to: SeekTo,
+        ) -> symphonia::core::errors::Result<symphonia::core::formats::SeekedTo> {
+            Err(symphonia::core::errors::Error::DecodeError(
+                "mkv (ebml): the element is not an ancestor of the current element",
+            ))
+        }
+
+        fn tracks(&self) -> &[symphonia::core::formats::Track] {
+            self.inner.tracks()
+        }
+
+        fn next_packet(
+            &mut self,
+        ) -> symphonia::core::errors::Result<Option<symphonia::core::packet::Packet>> {
+            self.inner.next_packet()
+        }
+
+        fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+        where
+            Self: 's,
+        {
+            self.inner.into_inner()
+        }
+    }
+
+    #[test]
+    fn seek_or_reopen_recovers_when_in_place_seek_fails_with_mkv_ebml_error() {
+        // Minimal valid MPEG1 Layer 3 128 kbps 44.1 kHz stereo frames (417 bytes each)
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x00;
+        let mut mp3_bytes = Vec::with_capacity(417 * 6);
+        for _ in 0..6 {
+            mp3_bytes.extend_from_slice(&frame);
+        }
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "bragi-rewind-test-{}-{}.mp3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&temp_path, &mp3_bytes).expect("write temp mp3");
+
+        let stream = ResolvedAudioStream {
+            url: String::new(),
+            mime_type: "audio/mpeg".into(),
+            content_length: mp3_bytes.len() as u64,
+            duration_secs: 1.0,
+            user_agent: None,
+            info: crate::models::AudioStreamInfo {
+                itag: 140,
+                codec: "mp3".into(),
+                bitrate_kbps: 128,
+                sample_rate: 44_100,
+                quality_label: "MP3 128k".into(),
+                source: "cache".into(),
+            },
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+        let http = reqwest::Client::new();
+        let registry = build_codec_registry();
+
+        let mut initial = open_active_decoder(
+            stream,
+            Some(temp_path.clone()),
+            0.0,
+            false,
+            &http,
+            rt.handle(),
+            &registry,
+        )
+        .expect("open initial mp3 decoder");
+
+        // Simulate EOF + MKV/EBML seek failure by wrapping the reader
+        initial.eof_reached = true;
+        initial.ended_emitted = true;
+        initial.base_position_secs = 1.0;
+        let inner = initial.format;
+        initial.format = Box::new(FailingSeekFormatReader { inner });
+
+        let pipe = SharedAudioPipe {
+            pcm_queue: Mutex::new(VecDeque::from(vec![0.1, 0.2, 0.3, 0.4])),
+            eq: Mutex::new(EqualizerDsp::new(48_000.0, &EqualizerConfig::default())),
+            is_playing: AtomicBool::new(false),
+            target_gain_bits: AtomicU64::new(1.0_f64.to_bits()),
+            samples_played: AtomicU64::new(42),
+            output_sample_rate: AtomicU32::new(48_000),
+        };
+
+        let mut active = Some(initial);
+        let (actual_pos, _) =
+            seek_or_reopen_active_decoder(&mut active, 0.0, &pipe, &http, rt.handle(), &registry)
+                .expect("reopen fallback should recover cleanly from MKV/EBML seek failure");
+
+        assert_eq!(actual_pos, 0.0);
+        assert!(pipe.pcm_queue.lock().is_empty());
+        assert_eq!(pipe.samples_played.load(Ordering::Relaxed), 0);
+
+        let reopened = active.as_mut().expect("fresh active decoder installed");
+        assert!(!reopened.eof_reached);
+        assert!(!reopened.ended_emitted);
+        assert_eq!(reopened.base_position_secs, 0.0);
+        // Fresh container starts cleanly at packet 0 and decodes again
+        assert!(
+            reopened
+                .format
+                .next_packet()
+                .expect("read packet after reopen")
+                .is_some()
+        );
+
+        drop(active);
+        let _ = std::fs::remove_file(&temp_path);
     }
 }
