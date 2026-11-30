@@ -438,6 +438,23 @@ export function SettingsPage() {
               />
 
               <SettingRow
+                title="Volume normalization"
+                description="Balance loudness across tracks using YouTube's loudness metadata."
+                control={
+                  <Toggle
+                    label="Volume normalization"
+                    checked={Boolean(config.general.loudness_normalization)}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.general.loudness_normalization = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
                 title="Precise volume"
                 description="Adjust volume with the scroll wheel over the player bar."
                 control={
