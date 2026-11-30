@@ -141,6 +141,24 @@ pub enum AudioEvent {
 }
 
 #[inline]
+fn find_pending_sponsor_skip(
+    segments: &[SponsorSegment],
+    ignored_uuids: &HashSet<String>,
+    pos_secs: f64,
+) -> Option<SponsorSkipEvent> {
+    segments
+        .iter()
+        .find(|s| {
+            !ignored_uuids.contains(&s.uuid) && pos_secs >= s.start && pos_secs < (s.end - 0.35)
+        })
+        .map(|seg| SponsorSkipEvent {
+            category: seg.category.clone(),
+            from_secs: pos_secs,
+            to_secs: seg.end,
+            uuid: seg.uuid.clone(),
+        })
+}
+
 fn is_generation_current(latest_generation: &AtomicU64, generation: u64) -> bool {
     latest_generation.load(Ordering::SeqCst) == generation
 }
@@ -1084,18 +1102,11 @@ fn run_audio_thread(
 
                         // SponsorBlock frame-accurate auto-skip check
                         if pipe.is_playing.load(Ordering::Relaxed) && !sponsor_segments.is_empty() {
-                            if let Some(seg) = sponsor_segments.iter().find(|s| {
-                                !ignored_sponsor_uuids.contains(&s.uuid)
-                                    && pos_secs >= s.start
-                                    && pos_secs < (s.end - 0.35)
-                            }) {
-                                pending_sponsor_skip = Some(SponsorSkipEvent {
-                                    category: seg.category.clone(),
-                                    from_secs: pos_secs,
-                                    to_secs: seg.end,
-                                    uuid: seg.uuid.clone(),
-                                });
-                            }
+                            pending_sponsor_skip = find_pending_sponsor_skip(
+                                &sponsor_segments,
+                                &ignored_sponsor_uuids,
+                                pos_secs,
+                            );
                         }
 
                         // Check end-of-track
@@ -1153,8 +1164,12 @@ fn run_audio_thread(
                         &pipe,
                         evt.to_secs,
                     ) {
-                        Ok(_) => {
+                        Ok(actual_pos) => {
                             if is_generation_current(&latest_generation, generation) {
+                                // Prevent infinite re-skipping if coarse keyframe quantization snaps back inside segment
+                                if actual_pos < evt.to_secs - 0.35 {
+                                    ignored_sponsor_uuids.insert(evt.uuid.clone());
+                                }
                                 event_cb(AudioEvent::SponsorSkipped(evt));
                             } else {
                                 stale_active = true;
@@ -1162,8 +1177,9 @@ fn run_audio_thread(
                         }
                         Err(e) => {
                             if is_generation_current(&latest_generation, generation) {
+                                ignored_sponsor_uuids.insert(evt.uuid);
                                 tracing::warn!(
-                                    "SponsorBlock auto-skip to {:.2}s failed: {e}",
+                                    "SponsorBlock auto-skip to {:.2}s failed; suppressing retries for segment: {e}",
                                     evt.to_secs
                                 );
                             } else {
@@ -1725,5 +1741,43 @@ mod tests {
         // Drop active decoder so Windows releases the file handle before cleanup.
         drop(active);
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn sponsor_skip_matcher_respects_bounds_and_ignored_uuids() {
+        let segs = vec![
+            SponsorSegment {
+                uuid: "seg-1".into(),
+                category: "sponsor".into(),
+                start: 10.0,
+                end: 25.0,
+            },
+            SponsorSegment {
+                uuid: "seg-2".into(),
+                category: "outro".into(),
+                start: 40.0,
+                end: 55.0,
+            },
+        ];
+        let mut ignored = HashSet::new();
+
+        assert!(find_pending_sponsor_skip(&segs, &ignored, 9.9).is_none());
+        assert!(find_pending_sponsor_skip(&segs, &ignored, 24.7).is_none());
+
+        let hit = find_pending_sponsor_skip(&segs, &ignored, 10.0).expect("segment start matches");
+        assert_eq!(hit.uuid, "seg-1");
+        assert_eq!(hit.to_secs, 25.0);
+
+        let mid_hit =
+            find_pending_sponsor_skip(&segs, &ignored, 20.0).expect("segment mid matches");
+        ignored.insert(mid_hit.uuid);
+
+        assert!(
+            find_pending_sponsor_skip(&segs, &ignored, 20.0).is_none(),
+            "suppressed segment UUID must not retry in a loop"
+        );
+        let next_hit = find_pending_sponsor_skip(&segs, &ignored, 45.0)
+            .expect("distinct later segment must still match");
+        assert_eq!(next_hit.uuid, "seg-2");
     }
 }

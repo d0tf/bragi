@@ -122,6 +122,31 @@ struct LastPresenceSnapshot {
     recorded_at: Instant,
 }
 
+fn compute_worker_wait(
+    enabled: bool,
+    connected: bool,
+    auto_reconnect: bool,
+    pending_send_at: Option<Instant>,
+    last_connect_attempt: Option<Instant>,
+    now: Instant,
+    reconnect_backoff: Duration,
+) -> Duration {
+    if !enabled {
+        return reconnect_backoff;
+    }
+    if connected {
+        return pending_send_at
+            .map(|deadline| reconnect_backoff.min(deadline.saturating_duration_since(now)))
+            .unwrap_or(reconnect_backoff);
+    }
+    if pending_send_at.is_some() || auto_reconnect {
+        return last_connect_attempt
+            .map(|last| reconnect_backoff.saturating_sub(now.saturating_duration_since(last)))
+            .unwrap_or(reconnect_backoff);
+    }
+    reconnect_backoff
+}
+
 fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut connected = false;
@@ -133,10 +158,15 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
 
     loop {
         let now = Instant::now();
-        let mut wait = RECONNECT_BACKOFF;
-        if let Some(deadline) = pending_send_at {
-            wait = wait.min(deadline.saturating_duration_since(now));
-        }
+        let wait = compute_worker_wait(
+            cfg.enabled,
+            connected,
+            cfg.auto_reconnect,
+            pending_send_at,
+            last_connect_attempt,
+            now,
+            RECONNECT_BACKOFF,
+        );
 
         let first_cmd = match rx.recv_timeout(wait) {
             Ok(cmd) => Some(cmd),
@@ -556,5 +586,95 @@ mod tests {
         assert!((effective_position_secs(10.0, 120.0, true, t0, t2) - 12.0).abs() < 1e-6);
         assert!((effective_position_secs(10.0, 120.0, false, t0, t2) - 10.0).abs() < 1e-6);
         assert!((effective_position_secs(119.5, 120.0, true, t0, t2) - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn worker_wait_never_busy_spins_when_disconnected_with_elapsed_deadline() {
+        let t0 = Instant::now();
+        let backoff = Duration::from_secs(5);
+        let elapsed_pending = Some(t0 + Duration::from_millis(600));
+
+        // Regression: disconnected with elapsed pending_send_at & recent failed connect
+        // must sleep for the remaining reconnect backoff instead of Duration::ZERO.
+        assert_eq!(
+            compute_worker_wait(
+                true,
+                false,
+                true,
+                elapsed_pending,
+                Some(t0),
+                t0 + Duration::from_secs(1),
+                backoff
+            ),
+            Duration::from_secs(4)
+        );
+
+        // Once the full reconnect backoff has elapsed, wake immediately to retry once.
+        assert_eq!(
+            compute_worker_wait(
+                true,
+                false,
+                true,
+                elapsed_pending,
+                Some(t0),
+                t0 + Duration::from_secs(5),
+                backoff
+            ),
+            Duration::ZERO
+        );
+
+        // Disconnected idle (auto_reconnect off & no pending send) sleeps full backoff even with stale last_connect_attempt.
+        assert_eq!(
+            compute_worker_wait(
+                true,
+                false,
+                false,
+                None,
+                Some(t0),
+                t0 + Duration::from_secs(20),
+                backoff
+            ),
+            backoff
+        );
+
+        // Disabled worker always sleeps full backoff regardless of pending/last attempt.
+        assert_eq!(
+            compute_worker_wait(
+                false,
+                false,
+                true,
+                elapsed_pending,
+                Some(t0),
+                t0 + Duration::from_secs(10),
+                backoff
+            ),
+            backoff
+        );
+
+        // Connected with future debounce deadline waits until deadline; without deadline waits full backoff.
+        assert_eq!(
+            compute_worker_wait(
+                true,
+                true,
+                true,
+                elapsed_pending,
+                Some(t0),
+                t0 + Duration::from_millis(200),
+                backoff
+            ),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            compute_worker_wait(
+                true,
+                true,
+                true,
+                None,
+                Some(t0),
+                t0 + Duration::from_millis(200),
+                backoff
+            ),
+            backoff
+        );
     }
 }

@@ -7,10 +7,31 @@ use serde_json::{Value, json};
 const TV_USER_AGENT: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/5.0 NativeTVAds Safari/538.1";
 const TV_CLIENT_VERSION: &str = "7.20241211.14.00";
 
-/// Resolve the user's real Google / YouTube Music profile directly via `music.youtube.com/youtubei/v1/account/account_menu`
-/// using `WEB_REMIX` + `SAPISIDHASH` cookie authentication.
-pub async fn fetch_web_remix_profile(http: &Client, cookie: &str) -> Option<AuthState> {
-    let headers = build_web_remix_auth_headers(cookie).ok()?;
+#[derive(Debug, Clone)]
+pub enum WebRemixProfileCheck {
+    Authenticated(AuthState),
+    Unauthorized,
+    TransientError,
+}
+
+pub(crate) fn classify_account_menu_status(
+    status: reqwest::StatusCode,
+) -> Option<WebRemixProfileCheck> {
+    if status.is_success() {
+        None
+    } else if status.as_u16() == 401 || status.as_u16() == 403 {
+        Some(WebRemixProfileCheck::Unauthorized)
+    } else {
+        Some(WebRemixProfileCheck::TransientError)
+    }
+}
+
+/// Check the user's YouTube Music session via `music.youtube.com/youtubei/v1/account/account_menu`,
+/// distinguishing explicit rejection (`Unauthorized`) from offline / transient server errors.
+pub async fn check_web_remix_profile(http: &Client, cookie: &str) -> WebRemixProfileCheck {
+    let Ok(headers) = build_web_remix_auth_headers(cookie) else {
+        return WebRemixProfileCheck::Unauthorized;
+    };
     let body = json!({
         "context": {
             "client": {
@@ -22,21 +43,41 @@ pub async fn fetch_web_remix_profile(http: &Client, cookie: &str) -> Option<Auth
         }
     });
 
-    let resp = http
+    let resp = match http
         .post("https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false")
         .headers(headers)
         .json(&body)
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!("WEB_REMIX account_menu request failed (network/timeout): {err}");
+            return WebRemixProfileCheck::TransientError;
+        }
+    };
 
-    if !resp.status().is_success() {
+    if let Some(verdict) = classify_account_menu_status(resp.status()) {
         tracing::warn!("WEB_REMIX account_menu returned HTTP {}", resp.status());
-        return None;
+        return verdict;
     }
 
-    let val: Value = resp.json().await.ok()?;
-    parse_account_menu_profile(&val)
+    let Ok(val) = resp.json::<Value>().await else {
+        return WebRemixProfileCheck::TransientError;
+    };
+    match parse_account_menu_profile(&val) {
+        Some(profile) => WebRemixProfileCheck::Authenticated(profile),
+        None => WebRemixProfileCheck::Unauthorized,
+    }
+}
+
+/// Resolve the user's real Google / YouTube Music profile directly via `music.youtube.com/youtubei/v1/account/account_menu`
+/// using `WEB_REMIX` + `SAPISIDHASH` cookie authentication.
+pub async fn fetch_web_remix_profile(http: &Client, cookie: &str) -> Option<AuthState> {
+    match check_web_remix_profile(http, cookie).await {
+        WebRemixProfileCheck::Authenticated(profile) => Some(profile),
+        WebRemixProfileCheck::Unauthorized | WebRemixProfileCheck::TransientError => None,
+    }
 }
 
 pub(crate) async fn build_authenticated_state(http: &Client, rp: &RustyPipe) -> AuthState {
@@ -372,5 +413,29 @@ mod tests {
         let prof = parse_data_api_channel_profile(&sample).expect("profile");
         assert_eq!(prof.account_name.as_deref(), Some("Naufal Music"));
         assert_eq!(prof.account_handle.as_deref(), Some("@naufalmusic"));
+    }
+
+    #[test]
+    fn account_menu_status_distinguishes_unauthorized_from_transient_errors() {
+        assert!(classify_account_menu_status(reqwest::StatusCode::OK).is_none());
+        assert!(matches!(
+            classify_account_menu_status(reqwest::StatusCode::UNAUTHORIZED),
+            Some(WebRemixProfileCheck::Unauthorized)
+        ));
+        assert!(matches!(
+            classify_account_menu_status(reqwest::StatusCode::FORBIDDEN),
+            Some(WebRemixProfileCheck::Unauthorized)
+        ));
+        for transient in [
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(matches!(
+                classify_account_menu_status(transient),
+                Some(WebRemixProfileCheck::TransientError)
+            ));
+        }
     }
 }

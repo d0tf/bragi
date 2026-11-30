@@ -27,19 +27,19 @@ export function SearchPage() {
   const openArtist = useAppStore((s) => s.openArtist);
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
-  const initialCached = searchCache[searchQuery.trim().toLowerCase()];
+  const trimmed = searchQuery.trim();
+  const cacheKey = trimmed.toLowerCase();
+  const cachedEntry = cacheKey ? searchCache[cacheKey] : undefined;
   const [loading, setLoading] = useState(false);
-  const [tracks, setTracks] = useState<TrackItem[]>(initialCached?.tracks ?? []);
-  const [collections, setCollections] = useState<ShelfItem[]>(initialCached?.collections ?? []);
-  const [completedQuery, setCompletedQuery] = useState(
-    initialCached ? searchQuery.trim() : '',
-  );
+  const [tracks, setTracks] = useState<TrackItem[]>(cachedEntry?.tracks ?? []);
+  const [collections, setCollections] = useState<ShelfItem[]>(cachedEntry?.collections ?? []);
+  const [completedQuery, setCompletedQuery] = useState(cachedEntry ? trimmed : '');
   const requestSeq = useRef(0);
 
   // Title-bar SearchField drives live results with 200ms debounce & instant cache restoration
   useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
+    const trimmedQuery = searchQuery.trim();
+    if (!trimmedQuery) {
       requestSeq.current += 1;
       setLoading(false);
       setTracks([]);
@@ -48,12 +48,12 @@ export function SearchPage() {
       return;
     }
 
-    const cached = useAppStore.getState().searchCache[trimmed.toLowerCase()];
+    const cached = useAppStore.getState().searchCache[trimmedQuery.toLowerCase()];
     if (cached) {
       requestSeq.current += 1;
       setTracks(cached.tracks);
       setCollections(cached.collections);
-      setCompletedQuery(trimmed);
+      setCompletedQuery(trimmedQuery);
       setLoading(false);
       return;
     }
@@ -62,24 +62,27 @@ export function SearchPage() {
     setLoading(true);
     const timer = setTimeout(() => {
       void bragiApi
-        .searchMusic(trimmed)
+        .searchMusic(trimmedQuery)
         .then(([foundTracks, foundCollections]) => {
           if (requestSeq.current !== seq) return;
           setTracks(foundTracks);
           setCollections(foundCollections);
-          setCompletedQuery(trimmed);
+          setCompletedQuery(trimmedQuery);
           if (foundTracks.length > 0 || foundCollections.length > 0) {
-            cacheSearchResults(trimmed, foundTracks, foundCollections);
+            cacheSearchResults(trimmedQuery, foundTracks, foundCollections);
           }
-          if (trimmed.length >= 2 && (foundTracks.length > 0 || foundCollections.length > 0)) {
-            addRecentSearch(trimmed);
+          if (
+            trimmedQuery.length >= 2 &&
+            (foundTracks.length > 0 || foundCollections.length > 0)
+          ) {
+            addRecentSearch(trimmedQuery);
           }
         })
         .catch(() => {
           if (requestSeq.current !== seq) return;
           setTracks([]);
           setCollections([]);
-          setCompletedQuery(trimmed);
+          setCompletedQuery(trimmedQuery);
         })
         .finally(() => {
           if (requestSeq.current === seq) setLoading(false);
@@ -88,6 +91,16 @@ export function SearchPage() {
 
     return () => clearTimeout(timer);
   }, [searchQuery, addRecentSearch, cacheSearchResults]);
+
+  // Sync mounted search view immediately when Ctrl+R / refreshCurrentView updates searchCache
+  useEffect(() => {
+    if (!trimmed || !cachedEntry) return;
+    requestSeq.current += 1;
+    setTracks(cachedEntry.tracks);
+    setCollections(cachedEntry.collections);
+    setCompletedQuery(trimmed);
+    setLoading(false);
+  }, [cachedEntry, trimmed]);
 
   const albums = useMemo(
     () => collections.filter((c) => c.kind === 'album'),
@@ -104,7 +117,6 @@ export function SearchPage() {
 
   const topTrack = tracks[0] ?? null;
   const topCollection = !topTrack ? collections[0] ?? null : null;
-  const trimmed = searchQuery.trim();
   const hasResults = tracks.length > 0 || collections.length > 0;
 
   if (!trimmed) {

@@ -609,6 +609,7 @@ impl AudioCache {
             .connect_timeout(CACHE_DOWNLOAD_CONNECT_TIMEOUT)
             .timeout(CACHE_DOWNLOAD_TIMEOUT)
             .redirect(crate::ytm::build_safe_redirect_policy())
+            .dns_resolver(Arc::new(crate::plugins::sponsorblock::PublicIpDnsResolver))
             .build()
             .ok()?;
         let _ = self.inner.http.set(built);

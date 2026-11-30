@@ -105,7 +105,7 @@ interface AppStore {
 
   loadHome: (force?: boolean) => Promise<void>;
   loadLibrary: (force?: boolean) => Promise<void>;
-  openCollection: (id: string, kind: string) => Promise<void>;
+  openCollection: (id: string, kind: string, force?: boolean) => Promise<void>;
   openArtist: (artistName: string, artistId?: string | null) => Promise<void>;
   closeCollection: () => void;
 
@@ -270,7 +270,12 @@ function pushNavEntry(
     current.activeTab === entry.activeTab &&
     current.activeCollection?.id === entry.activeCollection?.id
   ) {
-    return { navHistory: history, navIndex: index };
+    if (current.activeCollection === entry.activeCollection) {
+      return { navHistory: history, navIndex: index };
+    }
+    const updated = history.slice();
+    updated[index] = entry;
+    return { navHistory: updated, navIndex: index };
   }
   const truncated = history.slice(0, index + 1);
   truncated.push(entry);
@@ -605,7 +610,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return;
     }
     if (state.activeCollection) {
-      await state.openCollection(state.activeCollection.id, state.activeCollection.kind);
+      await state.openCollection(state.activeCollection.id, state.activeCollection.kind, true);
       return;
     }
     switch (state.activeTab) {
@@ -618,8 +623,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       case 'search': {
         const q = state.searchQuery.trim();
         if (q) {
-          const [tracks, collections] = await bragiApi.searchMusic(q);
-          state.cacheSearchResults(q, tracks, collections);
+          try {
+            const [tracks, collections] = await bragiApi.searchMusic(q, true);
+            state.cacheSearchResults(q, tracks, collections);
+          } catch {
+            set({ homeSyncError: 'Could not refresh search results.' });
+          }
         }
         return;
       }
@@ -664,11 +673,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
-  openCollection: async (id, kind) => {
+  openCollection: async (id, kind, force = false) => {
     const seq = ++collectionRequestSeq;
     set({ lyricsOpen: false, collectionLoading: true });
     try {
-      const detail = await bragiApi.getCollectionDetail(id, kind);
+      const detail = force
+        ? await bragiApi.getCollectionDetail(id, kind, true)
+        : await bragiApi.getCollectionDetail(id, kind);
       if (seq !== collectionRequestSeq) return;
       const { activeTab, navHistory, navIndex } = get();
       const next = pushNavEntry(navHistory, navIndex, {

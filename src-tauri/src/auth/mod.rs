@@ -7,8 +7,8 @@ pub use cookies::{
     build_web_remix_auth_headers, compact_ytm_cookie, extract_sapisid, parse_cookie_input,
 };
 pub use profile::{
-    fetch_web_remix_profile, parse_account_menu_profile, parse_accounts_list_profile,
-    parse_data_api_channel_profile,
+    WebRemixProfileCheck, check_web_remix_profile, fetch_web_remix_profile,
+    parse_account_menu_profile, parse_accounts_list_profile, parse_data_api_channel_profile,
 };
 pub use storage::SecureCacheStorage;
 
@@ -349,6 +349,35 @@ pub struct AuthManager {
     login_generation: Arc<AtomicU64>,
 }
 
+fn offline_signed_in_state() -> AuthState {
+    AuthState {
+        is_logged_in: true,
+        account_name: Some("YouTube Music".into()),
+        account_handle: Some("Offline — will sync when connected".into()),
+        avatar_url: None,
+    }
+}
+
+fn decide_startup_cookie_outcome(
+    verdict: WebRemixProfileCheck,
+    clear_stored_cookie: impl FnOnce(),
+) -> Option<AuthState> {
+    match verdict {
+        WebRemixProfileCheck::Authenticated(profile) => Some(profile),
+        WebRemixProfileCheck::TransientError => {
+            tracing::warn!(
+                "Could not verify YouTube Music session (network unavailable); keeping saved session"
+            );
+            Some(offline_signed_in_state())
+        }
+        WebRemixProfileCheck::Unauthorized => {
+            tracing::warn!("Cached YouTube Music web cookie expired or invalid; clearing");
+            clear_stored_cookie();
+            None
+        }
+    }
+}
+
 impl AuthManager {
     pub fn new(fallback_file: PathBuf, webview_profile_dir: PathBuf) -> Self {
         Self {
@@ -389,15 +418,20 @@ impl AuthManager {
         }
 
         if let Some(cookie) = self.cookie_store.load() {
-            if let Some(profile) = fetch_web_remix_profile(http, &cookie).await {
+            let verdict = check_web_remix_profile(http, &cookie).await;
+            let mut should_clear_rp = false;
+            if let Some(profile) = decide_startup_cookie_outcome(verdict, || {
+                self.cookie_store.clear();
+                should_clear_rp = true;
+            }) {
                 *self.ytm_cookie.lock().await = Some(cookie.clone());
                 let _ = rp.user_auth_set_cookie(&cookie).await;
                 *self.state.lock().await = profile.clone();
                 return profile;
             }
-            tracing::warn!("Cached YouTube Music web cookie expired or invalid; clearing");
-            self.cookie_store.clear();
-            let _ = rp.user_auth_remove_cookie().await;
+            if should_clear_rp {
+                let _ = rp.user_auth_remove_cookie().await;
+            }
         }
 
         // Legacy fallback: check existing RustyPipe OAuth token
@@ -750,5 +784,43 @@ mod tests {
             !dir.exists(),
             "ephemeral webview profile dir should be purged"
         );
+    }
+
+    #[test]
+    fn startup_cookie_decision_preserves_session_on_transient_error_and_clears_on_unauthorized() {
+        let mut cleared = false;
+        let transient = decide_startup_cookie_outcome(WebRemixProfileCheck::TransientError, || {
+            cleared = true;
+        })
+        .expect("transient error must keep offline signed-in state");
+        assert!(transient.is_logged_in);
+        assert!(!cleared, "saved cookie must NOT be cleared when offline");
+
+        let mut unauth_cleared = false;
+        let unauth = decide_startup_cookie_outcome(WebRemixProfileCheck::Unauthorized, || {
+            unauth_cleared = true;
+        });
+        assert!(unauth.is_none());
+        assert!(
+            unauth_cleared,
+            "expired/unauthorized cookie must be cleared"
+        );
+
+        let authed_profile = AuthState {
+            is_logged_in: true,
+            account_name: Some("Tester".into()),
+            account_handle: Some("@tester".into()),
+            avatar_url: None,
+        };
+        let mut ok_cleared = false;
+        let ok = decide_startup_cookie_outcome(
+            WebRemixProfileCheck::Authenticated(authed_profile),
+            || ok_cleared = true,
+        )
+        .expect("authenticated profile should return Some");
+        assert!(ok.is_logged_in);
+        assert_eq!(ok.account_name.as_deref(), Some("Tester"));
+        assert_eq!(ok.account_handle.as_deref(), Some("@tester"));
+        assert!(!ok_cleared);
     }
 }
