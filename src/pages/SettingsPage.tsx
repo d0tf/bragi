@@ -302,9 +302,13 @@ export function SettingsPage() {
   };
 
   const savedOutputDevice = config.general.audio_output_device?.trim() ?? '';
-  const matchedOutputDevice = audioDevices.find(
-    (d) => d.name.toLowerCase() === savedOutputDevice.toLowerCase(),
-  );
+  const matchedOutputDevice =
+    savedOutputDevice.length > 0
+      ? (audioDevices.find((d) => d.name.trim() === savedOutputDevice) ??
+        audioDevices.find(
+          (d) => d.name.trim().toLowerCase() === savedOutputDevice.toLowerCase(),
+        ))
+      : undefined;
   const selectOutputValue = matchedOutputDevice ? matchedOutputDevice.name : savedOutputDevice;
 
   const toggleSponsorCategory = (cat: string) => {

@@ -288,12 +288,15 @@ pub(crate) fn select_output_device_index(
     if target.is_empty() {
         return None;
     }
-    if let Some(idx) = available_names.iter().position(|name| name == target) {
+    if let Some(idx) = available_names
+        .iter()
+        .position(|name| name.trim() == target)
+    {
         return Some(idx);
     }
     available_names
         .iter()
-        .position(|name| name.eq_ignore_ascii_case(target))
+        .position(|name| name.trim().eq_ignore_ascii_case(target))
 }
 
 fn dedup_and_sort_output_devices(
@@ -301,8 +304,9 @@ fn dedup_and_sort_output_devices(
 ) -> Vec<AudioOutputDevice> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<AudioOutputDevice> = Vec::new();
-    for (name, is_default) in entries {
-        if name.trim().is_empty() {
+    for (raw_name, is_default) in entries {
+        let name = raw_name.trim().to_string();
+        if name.is_empty() {
             continue;
         }
         if let Some(&idx) = seen.get(&name) {
@@ -330,12 +334,12 @@ pub fn list_output_devices() -> Vec<AudioOutputDevice> {
     let default_name = host
         .default_output_device()
         .and_then(|d| d.description().ok())
-        .map(|d| d.name().to_string());
+        .map(|d| d.name().trim().to_string());
     let Ok(devices) = host.output_devices() else {
         return Vec::new();
     };
     let entries = devices.filter_map(|dev| {
-        let name = dev.description().ok()?.name().to_string();
+        let name = dev.description().ok()?.name().trim().to_string();
         let is_default = default_name.as_deref() == Some(name.as_str());
         Some((name, is_default))
     });
@@ -352,7 +356,7 @@ fn resolve_cpal_output_device(
             let mut candidates: Vec<(String, cpal::Device)> = Vec::new();
             for dev in devices {
                 if let Ok(desc) = dev.description() {
-                    candidates.push((desc.name().to_string(), dev));
+                    candidates.push((desc.name().trim().to_string(), dev));
                 }
             }
             let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
@@ -1066,18 +1070,20 @@ fn run_audio_thread(
                 }
                 AudioCommand::SetOutputDevice(next_device) => {
                     preferred_output_device = next_device;
+                    // Drop the active CPAL stream first so Windows WASAPI releases the previous
+                    // endpoint handle cleanly and no audio callback can advance `samples_played`
+                    // or pop from `pcm_queue` while we snapshot position and update the pipe.
+                    drop(output_stream.take());
+
                     let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1);
+                    let played = pipe.samples_played.swap(0, Ordering::Relaxed);
                     if let Some(dec) = active.as_mut() {
-                        let played = pipe.samples_played.swap(0, Ordering::Relaxed);
                         dec.base_position_secs += played as f64 / (prev_rate as f64);
                     } else {
-                        pipe.samples_played.store(0, Ordering::Relaxed);
+                        pipe.pcm_queue.lock().clear();
+                        pipe.eq.lock().reset_state();
                     }
-                    pipe.pcm_queue.lock().clear();
-                    pipe.eq.lock().reset_state();
-                    // Drop the active CPAL stream before opening the new device so Windows WASAPI
-                    // releases the previous endpoint handle cleanly.
-                    drop(output_stream.take());
+
                     recovery.reset();
                     stream_error_flag.store(false, Ordering::Release);
 
@@ -1090,6 +1096,14 @@ fn run_audio_thread(
                             pipe.output_sample_rate.store(new_rate, Ordering::Relaxed);
                             if new_rate != prev_rate {
                                 *pipe.eq.lock() = EqualizerDsp::new(new_rate as f64, &eq_cfg);
+                                if active.is_some() {
+                                    let mut q = pipe.pcm_queue.lock();
+                                    resample_pcm_queue_for_rate_change(&mut q, prev_rate, new_rate);
+                                } else {
+                                    pipe.pcm_queue.lock().clear();
+                                }
+                            } else if active.is_none() {
+                                pipe.pcm_queue.lock().clear();
                             }
                             output_stream = Some(new_stream);
                             tracing::info!(
@@ -1098,6 +1112,7 @@ fn run_audio_thread(
                             );
                         }
                         Err(e) => {
+                            let _ = recovery.record_failure(Instant::now());
                             tracing::warn!(
                                 "Failed to switch audio output device to {:?}: {e}",
                                 preferred_output_device
@@ -1174,13 +1189,15 @@ fn run_audio_thread(
         let now = Instant::now();
         let had_stream_error = stream_error_flag.swap(false, Ordering::AcqRel);
         if had_stream_error {
-            output_stream = None;
+            drop(output_stream.take());
+            let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1);
+            let played = pipe.samples_played.swap(0, Ordering::Relaxed);
             if let Some(dec) = active.as_mut() {
-                let played = pipe.samples_played.swap(0, Ordering::Relaxed);
-                let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1) as f64;
-                dec.base_position_secs += played as f64 / prev_rate;
+                dec.base_position_secs += played as f64 / (prev_rate as f64);
+            } else {
+                pipe.pcm_queue.lock().clear();
+                pipe.eq.lock().reset_state();
             }
-            pipe.pcm_queue.lock().clear();
         }
 
         if output_stream.is_none()
@@ -1193,9 +1210,20 @@ fn run_audio_thread(
                 preferred_output_device.as_deref(),
             ) {
                 Ok((new_stream, new_rate)) => {
-                    let prev_rate = pipe.output_sample_rate.swap(new_rate, Ordering::Relaxed);
+                    let prev_rate = pipe
+                        .output_sample_rate
+                        .swap(new_rate, Ordering::Relaxed)
+                        .max(1);
                     if new_rate != prev_rate {
                         *pipe.eq.lock() = EqualizerDsp::new(new_rate as f64, &eq_cfg);
+                        if active.is_some() {
+                            let mut q = pipe.pcm_queue.lock();
+                            resample_pcm_queue_for_rate_change(&mut q, prev_rate, new_rate);
+                        } else {
+                            pipe.pcm_queue.lock().clear();
+                        }
+                    } else if active.is_none() {
+                        pipe.pcm_queue.lock().clear();
                     }
                     output_stream = Some(new_stream);
                     recovery.record_success();
@@ -1502,6 +1530,21 @@ fn convert_and_resample_to_stereo(
     }
 
     out
+}
+
+/// Preserve queued interleaved stereo PCM across same-rate output switches, or resample
+/// it in-place when switching between endpoints with different sample rates.
+pub(crate) fn resample_pcm_queue_for_rate_change(
+    pcm_queue: &mut VecDeque<f32>,
+    prev_rate: u32,
+    new_rate: u32,
+) {
+    if prev_rate == new_rate || prev_rate == 0 || new_rate == 0 || pcm_queue.is_empty() {
+        return;
+    }
+    let old_pcm: Vec<f32> = pcm_queue.drain(..).collect();
+    let resampled = convert_and_resample_to_stereo(&old_pcm, 2, prev_rate, new_rate);
+    pcm_queue.extend(resampled);
 }
 
 #[cfg(test)]
@@ -2050,19 +2093,34 @@ mod tests {
             Some(1)
         );
 
+        // Untrimmed CPAL/driver descriptor names still match trimmed saved preferences
+        let untrimmed_devices = vec![
+            "Speakers (Realtek)".to_string(),
+            "USB Audio DAC ".to_string(),
+            "  Studio Monitor\t".to_string(),
+        ];
+        assert_eq!(
+            select_output_device_index(Some("USB Audio DAC"), &untrimmed_devices),
+            Some(1)
+        );
+        assert_eq!(
+            select_output_device_index(Some("studio monitor"), &untrimmed_devices),
+            Some(2)
+        );
+
         // Unplugged / missing device => None (graceful fallback to default)
         assert_eq!(
             select_output_device_index(Some("Bluetooth Studio Monitors"), &devices),
             None
         );
 
-        // Deduplication & sorting: default first, then case-insensitive alphabetical
+        // Deduplication & sorting: default first, then case-insensitive alphabetical, trimmed
         let sorted = dedup_and_sort_output_devices([
             ("zeta DAC".to_string(), false),
             ("Alpha Speakers".to_string(), false),
             ("   ".to_string(), false),
             ("Main Headphones".to_string(), false),
-            ("Main Headphones".to_string(), true),
+            ("  Main Headphones  ".to_string(), true),
             ("beta Monitor".to_string(), false),
         ]);
         assert_eq!(
@@ -2086,5 +2144,35 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn resample_pcm_queue_preserves_same_rate_and_rescales_rate_change() {
+        // Same-rate switch leaves buffered stereo PCM untouched
+        let original = vec![0.1_f32, -0.1, 0.25, -0.25, 0.5, -0.5];
+        let mut same_rate_q = VecDeque::from(original.clone());
+        resample_pcm_queue_for_rate_change(&mut same_rate_q, 48_000, 48_000);
+        assert_eq!(same_rate_q.into_iter().collect::<Vec<f32>>(), original);
+
+        // Empty queue remains empty across rate change
+        let mut empty_q = VecDeque::new();
+        resample_pcm_queue_for_rate_change(&mut empty_q, 48_000, 44_100);
+        assert!(empty_q.is_empty());
+
+        // 10ms stereo sine @ 48 kHz (480 frames) -> 44.1 kHz (~441 frames)
+        let mut rate_change_q: VecDeque<f32> = (0..480)
+            .flat_map(|i| {
+                let s = (std::f64::consts::TAU * 1_000.0 * i as f64 / 48_000.0).sin() as f32;
+                [s, -s]
+            })
+            .collect();
+        resample_pcm_queue_for_rate_change(&mut rate_change_q, 48_000, 44_100);
+        assert_eq!(rate_change_q.len() % 2, 0);
+        let out_frames = rate_change_q.len() / 2;
+        assert!(
+            (439..=443).contains(&out_frames),
+            "expected ~441 resampled frames for 48kHz -> 44.1kHz, got {out_frames}"
+        );
+        assert!(rate_change_q.iter().all(|s| s.is_finite()));
     }
 }
