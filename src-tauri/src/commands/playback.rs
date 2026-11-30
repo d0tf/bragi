@@ -216,6 +216,17 @@ async fn resolve_track_stream_and_segments(
             )
         }
         CacheLookup::StaleQualityHit(fallback_path, fallback_stream) => {
+            if let Some(pf) = state.next_prefetch.lock().take_matching(
+                video_id,
+                quality_cfg.preference.clone(),
+                quality_cfg.codec_preference.clone(),
+            ) {
+                return ResolvedTrackLoad {
+                    stream_res: Ok((pf.chosen, pf.available)),
+                    local_path: None,
+                    segments: pf.segments,
+                };
+            }
             let is_logged_in = state.auth.get_state().await.is_logged_in;
             // Attempt live resolution for updated quality/codec; fall back to cached copy if offline.
             let (res, segs) = tokio::join!(
@@ -240,6 +251,17 @@ async fn resolve_track_stream_and_segments(
             }
         }
         CacheLookup::Miss => {
+            if let Some(pf) = state.next_prefetch.lock().take_matching(
+                video_id,
+                quality_cfg.preference.clone(),
+                quality_cfg.codec_preference.clone(),
+            ) {
+                return ResolvedTrackLoad {
+                    stream_res: Ok((pf.chosen, pf.available)),
+                    local_path: None,
+                    segments: pf.segments,
+                };
+            }
             let is_logged_in = state.auth.get_state().await.is_logged_in;
             // Resolve adaptive audio streams + SponsorBlock segments in parallel
             let (res, segs) = tokio::join!(
@@ -286,6 +308,153 @@ fn spawn_background_cache_download(
                 quality_cfg.codec_preference,
             )
             .await;
+    });
+}
+
+struct PrefetchInFlightGuard {
+    state: SharedAppState,
+    generation: u64,
+    epoch: u64,
+    video_id: String,
+}
+
+impl Drop for PrefetchInFlightGuard {
+    fn drop(&mut self) {
+        self.state.next_prefetch.lock().clear_in_flight_if_matches(
+            self.generation,
+            self.epoch,
+            &self.video_id,
+        );
+    }
+}
+
+/// Triggered from `AudioEvent::Position` on the dedicated OS audio thread (`bragi-audio-engine`).
+/// Must never perform blocking disk/network I/O or call `tokio::spawn` directly on the audio thread.
+pub(crate) fn maybe_spawn_next_track_prefetch(
+    state: &SharedAppState,
+    generation: u64,
+    video_id: String,
+) {
+    if !state.is_playback_generation_current(generation) || !ytm::is_valid_youtube_id(&video_id) {
+        return;
+    }
+
+    let (quality_cfg, sb_cfg, dnt_cfg, cache_enabled) = {
+        let cfg = state.config.lock();
+        (
+            cfg.quality_changer.clone(),
+            cfg.sponsorblock.clone(),
+            cfg.do_not_track.clone(),
+            cfg.audio_cache.enabled,
+        )
+    };
+
+    let Some(started_epoch) = state.next_prefetch.lock().begin_attempt(
+        generation,
+        &video_id,
+        quality_cfg.preference.clone(),
+        quality_cfg.codec_preference.clone(),
+    ) else {
+        return;
+    };
+
+    let st = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let _in_flight_guard = PrefetchInFlightGuard {
+            state: st.clone(),
+            generation,
+            epoch: started_epoch,
+            video_id: video_id.clone(),
+        };
+
+        if !st.is_playback_generation_current(generation) {
+            return;
+        }
+
+        // Check local cache inside the async worker (get_for_quality does disk metadata + index I/O).
+        if cache_enabled
+            && matches!(
+                st.audio_cache.get_for_quality(&video_id, &quality_cfg),
+                CacheLookup::ExactHit(_, _)
+            )
+        {
+            // Suppress remaining 12 Hz ticks for this (generation, epoch, video_id)
+            // so an already-cached next track does not trigger repeated disk metadata checks.
+            let mut pf = st.next_prefetch.lock();
+            if st.is_playback_generation_current(generation) {
+                pf.finish_suppressed(generation, started_epoch, &video_id);
+            }
+            return;
+        }
+
+        if !st.is_playback_generation_current(generation) {
+            return;
+        }
+
+        let is_logged_in = st.auth.get_state().await.is_logged_in;
+        if !st.is_playback_generation_current(generation) {
+            return;
+        }
+
+        let (stream_res, segments) = tokio::join!(
+            ytm::resolve_audio_streams(
+                &st.http,
+                &st.rustypipe,
+                &video_id,
+                &quality_cfg,
+                is_logged_in
+            ),
+            sponsorblock::fetch_segments(&st.http, &video_id, &sb_cfg, &dnt_cfg, &st.dnt)
+        );
+
+        if !st.is_playback_generation_current(generation) {
+            return;
+        }
+
+        let quality_matches = {
+            let cfg = st.config.lock();
+            cfg.quality_changer.preference == quality_cfg.preference
+                && cfg.quality_changer.codec_preference == quality_cfg.codec_preference
+                && cfg.quality_changer.yt_dlp_fallback == quality_cfg.yt_dlp_fallback
+                && cfg.quality_changer.yt_dlp_path == quality_cfg.yt_dlp_path
+        };
+        if !quality_matches {
+            return;
+        }
+
+        match stream_res {
+            Ok((chosen, available)) => {
+                let prefetched = crate::state::PrefetchedTrack {
+                    video_id: video_id.clone(),
+                    quality_pref: quality_cfg.preference.clone(),
+                    codec_pref: quality_cfg.codec_preference.clone(),
+                    chosen: chosen.clone(),
+                    available,
+                    segments,
+                    fetched_at: std::time::Instant::now(),
+                };
+                let stored = {
+                    let mut pf = st.next_prefetch.lock();
+                    if st.is_playback_generation_current(generation) {
+                        pf.finish_ready(generation, started_epoch, prefetched)
+                    } else {
+                        false
+                    }
+                };
+                let cache_still_enabled = st.config.lock().audio_cache.enabled;
+                if stored && cache_still_enabled && st.is_playback_generation_current(generation) {
+                    spawn_background_cache_download(&st, video_id, chosen, quality_cfg);
+                }
+            }
+            Err(_) => {
+                // Suppress remaining 12 Hz ticks in this (generation, epoch, video_id)
+                // so offline or unplayable next tracks do not cause a retry storm.
+                let mut pf = st.next_prefetch.lock();
+                if st.is_playback_generation_current(generation) {
+                    pf.finish_suppressed(generation, started_epoch, &video_id);
+                }
+            }
+        }
     });
 }
 
@@ -1390,6 +1559,7 @@ pub async fn switch_audio_quality(
         let mut cfg = state.config.lock();
         cfg.quality_changer.preference = preference;
     }
+    state.next_prefetch.lock().clear();
     state.persist_config();
     let _ = app.emit("config:updated", state.config.lock().clone());
 
