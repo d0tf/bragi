@@ -113,6 +113,7 @@ pub enum AudioCommand {
         exponential: bool,
         muted: bool,
     },
+    SetLoudnessNormalization(bool),
     UpdateEq(EqualizerConfig),
     SetSponsorSegments(Vec<SponsorSegment>),
     UndoSponsorSkip {
@@ -166,6 +167,31 @@ fn find_pending_sponsor_skip(
         })
 }
 
+/// Convert YouTube's `loudnessDb` (dB relative to YouTube's -14 LUFS target;
+/// positive = track is louder than target) into a bounded linear gain multiplier.
+/// Returns `1.0` when disabled, missing, or non-finite.
+pub(crate) fn compute_loudness_gain(enabled: bool, loudness_db: Option<f32>) -> f64 {
+    if !enabled {
+        return 1.0;
+    }
+    let Some(db) = loudness_db.filter(|v| v.is_finite()) else {
+        return 1.0;
+    };
+    // Attenuate loud tracks up to -12 dB; allow gentle boost up to +4 dB for quiet tracks
+    // (output sample clamping prevents harsh digital clipping).
+    let delta_db = (-(db as f64)).clamp(-12.0, 4.0);
+    10.0_f64.powf(delta_db / 20.0)
+}
+
+pub(crate) fn compute_effective_gain(
+    base_volume_gain: f64,
+    loudness_norm_enabled: bool,
+    active_loudness_db: Option<f32>,
+) -> f64 {
+    (base_volume_gain * compute_loudness_gain(loudness_norm_enabled, active_loudness_db))
+        .clamp(0.0, 2.0)
+}
+
 #[inline]
 fn is_generation_current(latest_generation: &AtomicU64, generation: u64) -> bool {
     latest_generation.load(Ordering::SeqCst) == generation
@@ -175,6 +201,7 @@ struct InitialAudioSettings {
     eq_cfg: EqualizerConfig,
     volume: f32,
     exponential: bool,
+    loudness_normalization: bool,
 }
 
 struct SharedAudioPipe {
@@ -187,9 +214,9 @@ struct SharedAudioPipe {
 }
 
 impl SharedAudioPipe {
-    fn set_target_gain(&self, gain: f32) {
+    fn set_target_gain(&self, gain: f64) {
         self.target_gain_bits
-            .store((gain as f64).to_bits(), Ordering::Relaxed);
+            .store(gain.to_bits(), Ordering::Relaxed);
     }
 
     fn target_gain(&self) -> f64 {
@@ -209,12 +236,14 @@ pub struct AudioEngineHandle {
 }
 
 impl AudioEngineHandle {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         http: reqwest::Client,
         runtime: tokio::runtime::Handle,
         initial_eq: EqualizerConfig,
         initial_volume: f32,
         initial_exp: bool,
+        initial_loudness_norm: bool,
         latest_generation: Arc<AtomicU64>,
         event_cb: impl Fn(AudioEvent) + Send + 'static,
     ) -> Self {
@@ -223,6 +252,7 @@ impl AudioEngineHandle {
             eq_cfg: initial_eq,
             volume: initial_volume,
             exponential: initial_exp,
+            loudness_normalization: initial_loudness_norm,
         };
         thread::Builder::new()
             .name("bragi-audio-engine".into())
@@ -293,8 +323,8 @@ fn open_output_stream(
 
                     current_gain += (target_gain - current_gain) * smooth_vol_alpha;
                     let (eq_l, eq_r) = eq.process_stereo(raw_l, raw_r);
-                    let out_l = (eq_l as f64 * current_gain) as f32;
-                    let out_r = (eq_r as f64 * current_gain) as f32;
+                    let out_l = (eq_l as f64 * current_gain).clamp(-1.0, 1.0) as f32;
+                    let out_r = (eq_r as f64 * current_gain).clamp(-1.0, 1.0) as f32;
 
                     let base = frame_idx * out_channels;
                     if out_channels == 1 {
@@ -667,13 +697,17 @@ fn run_audio_thread(
     let mut eq_cfg = initial.eq_cfg;
     let initial_volume = initial.volume;
     let initial_exp = initial.exponential;
+    let mut base_volume_gain: f64 = volume_percent_to_gain(initial_volume, initial_exp) as f64;
+    let mut loudness_norm_enabled: bool = initial.loudness_normalization;
+    let mut active_loudness_db: Option<f32> = None;
     let default_sample_rate = 48_000u32;
     let pipe = Arc::new(SharedAudioPipe {
         pcm_queue: Mutex::new(VecDeque::with_capacity(MAX_PCM_BUFFER_SAMPLES)),
         eq: Mutex::new(EqualizerDsp::new(default_sample_rate as f64, &eq_cfg)),
         is_playing: AtomicBool::new(false),
         target_gain_bits: AtomicU64::new(
-            (volume_percent_to_gain(initial_volume, initial_exp) as f64).to_bits(),
+            compute_effective_gain(base_volume_gain, loudness_norm_enabled, active_loudness_db)
+                .to_bits(),
         ),
         samples_played: AtomicU64::new(0),
         output_sample_rate: AtomicU32::new(default_sample_rate),
@@ -769,6 +803,12 @@ fn run_audio_thread(
                                 pipe.clear_playback_state();
                                 continue;
                             }
+                            active_loudness_db = dec.stream.loudness_db;
+                            pipe.set_target_gain(compute_effective_gain(
+                                base_volume_gain,
+                                loudness_norm_enabled,
+                                active_loudness_db,
+                            ));
                             let actual_start = dec.base_position_secs;
                             let duration_secs = dec.duration_secs;
                             active = Some(dec);
@@ -859,6 +899,12 @@ fn run_audio_thread(
                     pipe.clear_playback_state();
                     ignored_sponsor_uuids.clear();
                     active = None;
+                    active_loudness_db = None;
+                    pipe.set_target_gain(compute_effective_gain(
+                        base_volume_gain,
+                        loudness_norm_enabled,
+                        active_loudness_db,
+                    ));
                 }
                 AudioCommand::Seek(secs) => {
                     if active.as_ref().is_some_and(|dec| {
@@ -903,12 +949,24 @@ fn run_audio_thread(
                     exponential,
                     muted,
                 } => {
-                    let gain = if muted {
+                    base_volume_gain = if muted {
                         0.0
                     } else {
-                        volume_percent_to_gain(volume_percent, exponential)
+                        volume_percent_to_gain(volume_percent, exponential) as f64
                     };
-                    pipe.set_target_gain(gain);
+                    pipe.set_target_gain(compute_effective_gain(
+                        base_volume_gain,
+                        loudness_norm_enabled,
+                        active_loudness_db,
+                    ));
+                }
+                AudioCommand::SetLoudnessNormalization(enabled) => {
+                    loudness_norm_enabled = enabled;
+                    pipe.set_target_gain(compute_effective_gain(
+                        base_volume_gain,
+                        loudness_norm_enabled,
+                        active_loudness_db,
+                    ));
                 }
                 AudioCommand::UpdateEq(new_cfg) => {
                     eq_cfg = new_cfg;
@@ -1459,6 +1517,7 @@ mod tests {
             EqualizerConfig::default(),
             80.0,
             true,
+            false,
             Arc::clone(&latest_generation),
             move |evt| {
                 let _ = evt_tx.send(evt);
@@ -1471,6 +1530,7 @@ mod tests {
             content_length: 0,
             duration_secs: 180.0,
             user_agent: None,
+            loudness_db: None,
             info: crate::models::AudioStreamInfo {
                 itag: 251,
                 codec: "opus".into(),
@@ -1663,6 +1723,7 @@ mod tests {
             content_length: 0,
             duration_secs: 0.04,
             user_agent: None,
+            loudness_db: None,
             info: crate::models::AudioStreamInfo {
                 itag: 251,
                 codec: "opus".into(),
@@ -1790,5 +1851,31 @@ mod tests {
         let next_hit = find_pending_sponsor_skip(&segs, &ignored, 45.0)
             .expect("distinct later segment must still match");
         assert_eq!(next_hit.uuid, "seg-2");
+    }
+
+    #[test]
+    fn loudness_gain_attenuates_loud_tracks_bounds_boost_and_bypasses_when_disabled() {
+        assert!((compute_loudness_gain(false, Some(6.0)) - 1.0).abs() < f64::EPSILON);
+        assert!((compute_loudness_gain(true, None) - 1.0).abs() < f64::EPSILON);
+        assert!((compute_loudness_gain(true, Some(f32::NAN)) - 1.0).abs() < f64::EPSILON);
+        assert!((compute_loudness_gain(true, Some(f32::INFINITY)) - 1.0).abs() < f64::EPSILON);
+
+        // +6 dB louder than target => attenuate by -6 dB (~0.501187)
+        let atten = compute_loudness_gain(true, Some(6.0));
+        assert!((atten - 10.0_f64.powf(-6.0 / 20.0)).abs() < 1e-6);
+
+        // Extreme positive loudnessDb (+20 dB) => clamped at -12 dB attenuation
+        let max_atten = compute_loudness_gain(true, Some(20.0));
+        assert!((max_atten - 10.0_f64.powf(-12.0 / 20.0)).abs() < 1e-6);
+
+        // Quiet track (-15 dB) => clamped at +4 dB boost
+        let max_boost = compute_loudness_gain(true, Some(-15.0));
+        assert!((max_boost - 10.0_f64.powf(4.0 / 20.0)).abs() < 1e-6);
+
+        // Muted base gain (0.0) stays silent even when normalization boost is enabled
+        assert_eq!(compute_effective_gain(0.0, true, Some(-15.0)), 0.0);
+        // Unmuted base gain scales by bounded loudness gain
+        let unmuted = compute_effective_gain(0.5, true, Some(6.0));
+        assert!((unmuted - 0.5 * 10.0_f64.powf(-6.0 / 20.0)).abs() < 1e-6);
     }
 }

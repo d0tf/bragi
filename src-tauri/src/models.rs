@@ -96,6 +96,8 @@ pub struct ResolvedAudioStream {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub duration_secs: f64,
+    #[serde(default)]
+    pub loudness_db: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
