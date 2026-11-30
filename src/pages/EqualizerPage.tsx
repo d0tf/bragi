@@ -120,6 +120,9 @@ export function EqualizerPage() {
     const toY = (db: number) => H / 2 - (Math.max(-14, Math.min(14, db)) / 14) * (H / 2 - 14);
 
     const active = eq.enabled && !eq.bypass;
+    const maxBoostDb = eq.bands.reduce((max, b) => Math.max(max, b.gain_db), 0);
+    const autoTrimDb = eq.auto_preamp && maxBoostDb > 1 ? -Math.min(maxBoostDb * 0.45, 6) : 0;
+    const effectivePreampDb = Math.max(-18, Math.min(12, eq.preamp_db + autoTrimDb));
     const points: [number, number][] = [];
     const samples = 140;
 
@@ -127,7 +130,7 @@ export function EqualizerPage() {
       const f = Math.pow(10, minLog + (i / samples) * (maxLog - minLog));
       let db = 0;
       if (active) {
-        db = eq.preamp_db;
+        db = effectivePreampDb;
         for (const band of eq.bands) {
           db += computeBiquadMagDb(band, f, SAMPLE_RATE);
         }
@@ -143,7 +146,7 @@ export function EqualizerPage() {
     const dots = eq.bands.map((b) => {
       let db = 0;
       if (active) {
-        db = eq.preamp_db;
+        db = effectivePreampDb;
         for (const other of eq.bands) {
           db += computeBiquadMagDb(other, b.freq_hz, SAMPLE_RATE);
         }
