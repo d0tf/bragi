@@ -147,11 +147,14 @@ pub async fn fetch_lrclib_lyrics(
         }
 
         if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(item) = resp.json::<LrcLibItem>().await {
-                    if let Some(res) = convert_item(item, duration_secs, false) {
-                        return Some(res);
-                    }
+            if let Some(item) = super::read_bounded_json_response::<LrcLibItem>(
+                resp,
+                super::MAX_LYRICS_RESPONSE_BYTES,
+            )
+            .await
+            {
+                if let Some(res) = convert_item(item, duration_secs, false) {
+                    return Some(res);
                 }
             }
         }
@@ -199,10 +202,13 @@ async fn search_lrclib(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => {
-            resp.json::<Vec<LrcLibItem>>().await.unwrap_or_default()
-        }
-        _ => Vec::new(),
+        Ok(resp) => super::read_bounded_json_response::<Vec<LrcLibItem>>(
+            resp,
+            super::MAX_LYRICS_RESPONSE_BYTES,
+        )
+        .await
+        .unwrap_or_default(),
+        Err(_) => Vec::new(),
     }
 }
 
