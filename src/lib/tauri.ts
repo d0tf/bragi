@@ -3,6 +3,7 @@ import type {
   AmbientVideoInfo,
   AppConfig,
   AudioCacheStats,
+  AudioOutputDevice,
   AuthState,
   CollectionDetail,
   DeviceLoginPrompt,
@@ -113,6 +114,7 @@ export const bragiApi = {
 
   getAudioCacheStats: () => invoke<AudioCacheStats>('get_audio_cache_stats'),
   clearAudioCache: () => invoke<AudioCacheStats>('clear_audio_cache'),
+  listAudioOutputDevices: () => invoke<AudioOutputDevice[]>('list_audio_output_devices'),
 };
 
 export function formatTime(seconds: number): string {

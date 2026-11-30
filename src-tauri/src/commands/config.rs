@@ -20,11 +20,19 @@ pub fn get_builtin_eq_presets() -> Vec<EqPreset> {
     builtin_eq_presets()
 }
 
+#[tauri::command]
+pub async fn list_audio_output_devices() -> Vec<crate::models::AudioOutputDevice> {
+    tokio::task::spawn_blocking(crate::audio::engine::list_output_devices)
+        .await
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ConfigUpdateEffects {
     eq_changed: bool,
     volume_curve_changed: bool,
     loudness_norm_changed: bool,
+    output_device_changed: bool,
     discord_changed: bool,
     cache_enabled_changed: bool,
     cache_budget_changed: bool,
@@ -41,6 +49,8 @@ fn merge_config_update(
     // Runtime playback volume is owned exclusively by `set_volume` / `step_precise_volume` /
     // global volume shortcuts; never let a stale frontend `AppConfig` snapshot clobber it.
     incoming.precise_volume.saved_volume = prev.precise_volume.saved_volume;
+    incoming.general.audio_output_device =
+        crate::config::normalize_audio_output_device(incoming.general.audio_output_device);
 
     let effects = ConfigUpdateEffects {
         eq_changed: prev.equalizer != incoming.equalizer,
@@ -48,6 +58,8 @@ fn merge_config_update(
             != incoming.precise_volume.exponential_curve,
         loudness_norm_changed: prev.general.loudness_normalization
             != incoming.general.loudness_normalization,
+        output_device_changed: prev.general.audio_output_device
+            != incoming.general.audio_output_device,
         discord_changed: prev.discord != incoming.discord,
         cache_enabled_changed: prev.audio_cache.enabled != incoming.audio_cache.enabled,
         cache_budget_changed: prev.audio_cache.max_size_mb != incoming.audio_cache.max_size_mb,
@@ -97,6 +109,13 @@ pub fn update_config(
     if effects.loudness_norm_changed {
         state.audio.send(AudioCommand::SetLoudnessNormalization(
             merged.general.loudness_normalization,
+        ));
+    }
+
+    // Hot-switch WASAPI audio output device when selected device changes
+    if effects.output_device_changed {
+        state.audio.send(AudioCommand::SetOutputDevice(
+            merged.general.audio_output_device.clone(),
         ));
     }
 
@@ -229,6 +248,7 @@ mod tests {
         assert!(!effects.eq_changed);
         assert!(!effects.volume_curve_changed);
         assert!(!effects.loudness_norm_changed);
+        assert!(!effects.output_device_changed);
         assert!(!effects.discord_changed);
         assert!(!effects.cache_enabled_changed);
         assert!(!effects.cache_budget_changed);
@@ -247,7 +267,44 @@ mod tests {
         assert_eq!(merged2.precise_volume.saved_volume, 28.0);
         assert!(effects2.volume_curve_changed);
         assert!(effects2.loudness_norm_changed);
+        assert!(!effects2.output_device_changed);
         assert!(effects2.eq_changed);
         assert!(effects2.discord_changed);
+    }
+
+    #[test]
+    fn merge_config_update_normalizes_output_device_and_gates_changes() {
+        let base = AppConfig::default();
+        assert_eq!(base.general.audio_output_device, None);
+
+        // Empty / whitespace-only strings normalize to None and do NOT emit output_device_changed
+        let mut blank = base.clone();
+        blank.general.audio_output_device = Some("   \t  ".to_string());
+        let (merged_blank, effects_blank) = merge_config_update(&base, blank);
+        assert_eq!(merged_blank.general.audio_output_device, None);
+        assert!(!effects_blank.output_device_changed);
+
+        // Selecting a trimmed/padded device normalizes name and triggers output_device_changed
+        let mut selected = merged_blank.clone();
+        selected.general.audio_output_device = Some("  Headphones (USB DAC)  ".to_string());
+        let (merged_selected, effects_selected) = merge_config_update(&merged_blank, selected);
+        assert_eq!(
+            merged_selected.general.audio_output_device.as_deref(),
+            Some("Headphones (USB DAC)")
+        );
+        assert!(effects_selected.output_device_changed);
+
+        // Unrelated setting change with the same device keeps output_device_changed false
+        let mut same_device = merged_selected.clone();
+        same_device.general.close_to_tray = !same_device.general.close_to_tray;
+        let (merged_same, effects_same) = merge_config_update(&merged_selected, same_device);
+        assert!(!effects_same.output_device_changed);
+
+        // Clearing back to whitespace normalizes to None and triggers output_device_changed
+        let mut cleared = merged_same.clone();
+        cleared.general.audio_output_device = Some("  ".to_string());
+        let (merged_cleared, effects_cleared) = merge_config_update(&merged_same, cleared);
+        assert_eq!(merged_cleared.general.audio_output_device, None);
+        assert!(effects_cleared.output_device_changed);
     }
 }

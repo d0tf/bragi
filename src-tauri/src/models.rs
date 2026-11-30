@@ -108,6 +108,12 @@ pub struct AudioCacheStats {
     pub cache_dir: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub name: String,
+    pub is_default: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SponsorSegment {
     pub uuid: String,
