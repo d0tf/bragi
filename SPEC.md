@@ -16,9 +16,9 @@
 
 ```mermaid
 flowchart LR
-    UI["React 19 + Zustand UI\n(Tauri WebView + Strict CSP)"] -->|Typed Tauri IPC| CMD["commands.rs\n(Validation + Generation Guards)"]
-    CMD --> YTM["ytm/mod.rs\nDirect WEB_REMIX API &\nVISIONOS-First Audio Resolver"]
-    CMD --> AUTH["auth/mod.rs\nEphemeral WebView2 Sign-In + Cookie Fallback\n(Windows Credential Manager)"]
+    UI["React 19 + Zustand UI\n(Tauri WebView + Strict CSP)"] -->|Typed Tauri IPC| CMD["commands/\n(Validation + Generation Guards)"]
+    CMD --> YTM["ytm/\nDirect WEB_REMIX API &\nVISIONOS-First Audio Resolver"]
+    CMD --> AUTH["auth/\nEphemeral WebView2 Sign-In + Cookie Fallback\n(Windows Credential Manager)"]
     CMD --> PLUG["7 Curated Plugins\n(Lyrics, SponsorBlock, Discord,\nPrecise Vol, Quality, EQ, DNT)"]
     YTM --> RANGE["HttpRangeMediaSource\n(Matching UA + 512 KB Cache)"]
     RANGE --> ENG["AudioEngine Thread\nSymphonia 0.6 + Opus →\n64-bit 10-Band Biquad EQ + Limiter →\nCPAL WASAPI"]
@@ -31,25 +31,25 @@ flowchart LR
 ## 3. Core Subsystems
 
 ### 3.1 Pure-Rust Audio & DSP Pipeline
-- **Stream Resolution** (`src-tauri/src/ytm/mod.rs`):
+- **Stream Resolution** (`src-tauri/src/ytm/`):
   1. Direct InnerTube `VISIONOS` (`1.02` + cached `visitorData`) — full-range unencrypted Opus (`251` @ 48 kHz) and AAC-LC (`140` @ 44.1 kHz).
   2. Direct InnerTube `VISIONOS` (`0.1`) fallback.
   3. Direct InnerTube `ANDROID_VR` (`1.65.10`) & `IOS` (`20.10.4`) fallbacks.
   4. `rustypipe` unauthenticated → authenticated fallback.
   5. Optional `yt-dlp` fallback (path-validated).
   Every direct tier runs a **4 KB tail-range pre-flight probe** to bypass GVS PO-token 403 cutoffs automatically, and passes each client's matching `User-Agent` to `HttpRangeMediaSource`.
-- **Buffered Streaming** (`src-tauri/src/audio/stream_source.rs`): Seekable `MediaSource` fetching 512 KB HTTP Range chunks (`MAX_CACHED_CHUNKS = 48`, preserving chunk 0 container headers on eviction, 12s per-chunk timeout, matching client `User-Agent`).
+- **Buffered Streaming & Offline LRU Cache** (`src-tauri/src/audio/stream_source.rs`, `src-tauri/src/audio/cache.rs`): Seekable `MediaSource` fetching 512 KB HTTP Range chunks (`MAX_CACHED_CHUNKS = 16`, ~8 MB per active track, preserving chunk 0 container headers on eviction, 12s per-chunk timeout, matching client `User-Agent`), backed by an optional bounded on-disk LRU audio cache (`audio-cache/`) with single-flight downloads and quality-aware cache lookups.
 - **Playback & Resampling** (`src-tauri/src/audio/engine.rs`): Decodes via `symphonia 0.6` + `symphonia-opus`, normalizes channels & resamples to WASAPI output sample rate, keeps `ActiveDecoder` parked at EOF for zero-latency Repeat-One & replay, and aborts cleanly after bounded consecutive I/O (3) or decode (16) errors.
 - **DSP Chain** (`src-tauri/src/audio/dsp/`): 64-bit Direct Form II Transposed 10-band cascaded Biquad IIR EQ (`32 Hz–16 kHz`) with ~15 ms coefficient smoothing, Preamp, Auto-Headroom, Soft-Knee Anti-Clipping Limiter, and bit-identical A/B Bypass.
 
 ### 3.2 Authentication & Credential Security
-- **Ephemeral YouTube Music Sign-In + Paste Cookie Fallback** (`src-tauri/src/auth/mod.rs`, `src-tauri/src/commands.rs`): Opens an isolated Tauri WebView2 popup (`ytm-login`, dedicated `data_directory`, zero IPC capabilities) that captures `music.youtube.com` session cookies upon login and is **immediately destroyed**. Includes a built-in fallback accepting raw `Cookie` headers, `Copy as cURL`, or Netscape `cookies.txt` from Chrome/Edge/Firefox. Guest Mode works without signing in.
+- **Ephemeral YouTube Music Sign-In + Paste Cookie Fallback** (`src-tauri/src/auth/`, `src-tauri/src/commands/auth.rs`): Opens an isolated Tauri WebView2 popup (`ytm-login`, dedicated `data_directory`, zero IPC capabilities) that captures `music.youtube.com` session cookies upon login and is **immediately destroyed**. Includes a built-in fallback accepting raw `Cookie` headers, `Copy as cURL`, or Netscape `cookies.txt` from Chrome/Edge/Firefox. Guest Mode works without signing in.
 - **Credential Storage**: `YtmCookieStore` and `SecureCacheStorage` store session cookies (`ytm-web-cookie`, `oauth_token`, `auth_cookie`) exclusively in **Windows Credential Manager** (`keyring`), writing only non-sensitive RustyPipe cache metadata to `%APPDATA%\com.bragi.desktop\rustypipe-cache.json`.
 - **Direct `WEB_REMIX` Profile, Home & Library Sync**:
   - Real display name, `@handle`, and avatar resolved via `music.youtube.com/youtubei/v1/account/account_menu` (`SAPISIDHASH`).
   - Personalized Home (`FEmusic_home`), paginated Liked Songs (`VLLM`, 100% music only), Saved Playlists (`FEmusic_liked_playlists`), Private Playlists (`VL...`), and YouTube Music History (`FEmusic_history`) fetched directly via authenticated `music.youtube.com/youtubei/v1/browse`.
 
-- **Session Persistence** (`src-tauri/src/state.rs`, `src-tauri/src/config.rs`): Atomically writes `config.json`, `recently-played.json`, and `last-session.json` (active track, playback timestamp, windowed queue, shuffle/repeat) to `%APPDATA%\com.bragi.desktop\` so **Resume Last Session** restores cleanly on relaunch.
+- **Session Persistence** (`src-tauri/src/state.rs`, `src-tauri/src/config.rs`): Atomically writes `bragi-settings.json`, `recent-tracks.json`, and `last-session.json` (active track, playback timestamp, windowed queue, shuffle/repeat) to `%APPDATA%\com.bragi.desktop\` so **Resume Last Session** restores cleanly on relaunch.
 
 ---
 
@@ -59,7 +59,7 @@ flowchart LR
 |---|---|---|
 | **Equalizer Studio** | `audio/dsp/{biquad,equalizer}.rs` | 10-band 64-bit Biquad EQ, 10 built-in + custom presets, live SVG transfer curve, Preamp, Auto-Headroom, Soft-Knee Limiter, A/B Bypass, Pro Parametric Mode (Hz, Q, LowShelf/Peaking/HighShelf). |
 | **Precise Volume** | `plugins/precise_volume.rs` | Configurable step %, mouse-wheel & Arrow keys, Windows global hotkeys, perceptual exponential curve, floating Volume HUD, persisted level. |
-| **Quality Changer** | `ytm/mod.rs`, `commands.rs` | Live `Auto / Best / High / Medium / Low` and `Auto / Opus / AAC` switching preserving live playback position. |
+| **Quality Changer** | `ytm/`, `commands/playback.rs` | Live `Auto / Best / High / Medium / Low` and `Auto / Opus / AAC` switching preserving live playback position. |
 | **SponsorBlock** | `plugins/sponsorblock.rs` | SHA-256 4-char hash-prefix privacy API, interval merging, seekbar markers, frame-accurate skip, Undo Skip toast. |
 | **Synced Lyrics** | `plugins/lyrics/{mod,lrc,lrclib,romanize,ytmusic}.rs` | Strictly **LRClib** (default) + **YouTube Music** fallback; Apple Music-inspired split karaoke stage with progressive word/line fill, offline CJK romanization (`plugins/lyrics/romanize.rs` — Lindera IPADIC + Pinyin), optional muted ambient MV backdrop (`bragi-media://`), depth-of-field blur, auto-scroll + manual override, and `• • •` interlude dots. |
 | **Discord Rich Presence** | `plugins/discord.rs` | Dedicated OS thread IPC (`ActivityType::Listening`), locked Bragi Application ID, 5s reconnect backoff, status display mode, timestamps, Listen button, pause inactivity auto-clear. |
@@ -79,7 +79,6 @@ flowchart LR
 
 ## 6. Roadmap Ideas (Future Versions)
 
-- Offline track caching / playlist downloads with dedicated HTTP client timeouts.
-- Keyboard shortcut customization for playback controls.
-- Full playlist/queue drag-and-drop reordering and playlist management (like/unlike, add to playlist).
+- Full YouTube Music playlist CRUD (create, rename, delete playlists, and add/remove tracks).
+- Optional ultra-low-RAM ephemeral WebView tray mode (tearing down WebView2 on minimize-to-tray and recreating on restore).
 - Cross-platform Linux/macOS packaging once Windows experience is battle-tested.
