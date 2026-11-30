@@ -2,14 +2,17 @@ import { describe, expect, it } from 'vitest';
 import {
   EQ_BOUNDS,
   MAX_EQ_PRESET_FILE_BYTES,
+  MAX_EQ_PRESET_NAME_LENGTH,
   STANDARD_EQ_FREQS,
   hasParametricOverrides,
   parseAutoEqText,
   parseBragiPresetJson,
   parseEqPresetFile,
   sanitizePresetFileName,
+  sanitizePresetName,
   serializeAutoEqText,
   serializeBragiPresetJson,
+  truncateCodePoints,
 } from './eqPresets';
 import type { EqBandConfig } from '@/types/bragi';
 
@@ -305,6 +308,69 @@ describe('eqPresets', () => {
     it('sanitizes exported filenames safely', () => {
       expect(sanitizePresetFileName('HD 650 / Oratory1990: Best*')).toBe('hd-650-oratory1990-best');
       expect(sanitizePresetFileName('   ')).toBe('bragi-eq');
+    });
+
+    it('truncates preset names by Unicode code points without splitting UTF-16 surrogate pairs', () => {
+      const emojiName = `a${'🎵'.repeat(30)}`;
+      const sanitized = sanitizePresetName(emojiName);
+      expect(Array.from(sanitized)).toHaveLength(31);
+      expect(() => encodeURIComponent(sanitized)).not.toThrow();
+
+      const overLimit = `a${'🎵'.repeat(60)}`;
+      const truncated = sanitizePresetName(overLimit);
+      expect(Array.from(truncated)).toHaveLength(MAX_EQ_PRESET_NAME_LENGTH);
+      expect(() => encodeURIComponent(truncated)).not.toThrow();
+      expect(JSON.stringify(truncated)).not.toMatch(/\\ud[89a-f]/i);
+
+      // Verify suffix-safe truncation (37 code points + " (Imported)" = 48 code points)
+      const withSuffix = sanitizePresetName(
+        `${truncateCodePoints(overLimit, MAX_EQ_PRESET_NAME_LENGTH - 11)} (Imported)`,
+      );
+      expect(Array.from(withSuffix)).toHaveLength(MAX_EQ_PRESET_NAME_LENGTH);
+      expect(withSuffix.endsWith(' (Imported)')).toBe(true);
+      expect(() => encodeURIComponent(withSuffix)).not.toThrow();
+
+      // Strips pre-existing unpaired surrogates while preserving valid emoji pairs
+      expect(sanitizePresetName('Hi\uD83C🎵!')).toBe('Hi🎵!');
+    });
+
+    it('rejects adversarial Preamp whitespace payloads without quadratic regex backtracking', () => {
+      const adversarial = `Preamp: ${' '.repeat(32000)}dB${' '.repeat(32000)}x`;
+      const start = performance.now();
+      const result = parseAutoEqText(`${adversarial}\nFilter 1: ON PK Fc 1000 Hz Gain 1 dB Q 1`);
+      const elapsedMs = performance.now() - start;
+
+      expect(result.ok).toBe(false);
+      expect(elapsedMs).toBeLessThan(50);
+    });
+
+    it('normalizes negative zero (-0) to +0 in parsed preamp and band values', () => {
+      const txtResult = parseAutoEqText('Preamp: -0 dB\nFilter 1: ON PK Fc 1000 Hz Gain -0 dB Q 1');
+      expect(txtResult.ok).toBe(true);
+      if (txtResult.ok) {
+        expect(Object.is(txtResult.preset.preamp_db, 0)).toBe(true);
+        const band1k = txtResult.preset.bands.find((b) => b.freq_hz === 1000);
+        expect(band1k).toBeDefined();
+        if (band1k) {
+          expect(Object.is(band1k.gain_db, 0)).toBe(true);
+        }
+      }
+
+      const jsonResult = parseBragiPresetJson(
+        JSON.stringify({
+          preamp_db: -0,
+          bands: [{ freq_hz: 1000, gain_db: -0, q_factor: 1, filter_type: 'peaking' }],
+        }),
+      );
+      expect(jsonResult.ok).toBe(true);
+      if (jsonResult.ok) {
+        expect(Object.is(jsonResult.preset.preamp_db, 0)).toBe(true);
+        const band1k = jsonResult.preset.bands.find((b) => b.freq_hz === 1000);
+        expect(band1k).toBeDefined();
+        if (band1k) {
+          expect(Object.is(band1k.gain_db, 0)).toBe(true);
+        }
+      }
     });
   });
 });

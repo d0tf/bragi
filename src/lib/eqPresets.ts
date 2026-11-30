@@ -36,8 +36,17 @@ const FILTER_CODE_MAP: Record<string, FilterType> = {
 
 const VALID_FILTER_TYPES = new Set<FilterType>(['lowshelf', 'peaking', 'highshelf']);
 
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
 function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
+  const clamped = Math.min(max, Math.max(min, value));
+  return Object.is(clamped, -0) ? 0 : clamped;
+}
+
+export function truncateCodePoints(value: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0) return '';
+  return Array.from(value).slice(0, maxCodePoints).join('');
 }
 
 function getUtf8ByteLength(text: string): number {
@@ -58,24 +67,20 @@ function parseStrictFiniteNumber(raw: string): number | null {
 }
 
 export function sanitizePresetName(raw: unknown, fallback = 'Imported Preset'): string {
-  const cleanFallback =
-    fallback
+  const cleanText = (input: string): string => {
+    const normalized = input
+      .replace(LONE_SURROGATE_RE, '')
       .replace(/[\u0000-\u001f\u007f]/g, ' ')
       .trim()
-      .replace(/\s+/g, ' ')
-      .slice(0, MAX_EQ_PRESET_NAME_LENGTH)
-      .trim() || 'Imported Preset';
+      .replace(/\s+/g, ' ');
+    return truncateCodePoints(normalized, MAX_EQ_PRESET_NAME_LENGTH).trim();
+  };
+
+  const cleanFallback = cleanText(fallback) || 'Imported Preset';
 
   if (typeof raw !== 'string') return cleanFallback;
 
-  const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .trim()
-    .replace(/\s+/g, ' ')
-    .slice(0, MAX_EQ_PRESET_NAME_LENGTH)
-    .trim();
-
-  return cleaned || cleanFallback;
+  return cleanText(raw) || cleanFallback;
 }
 
 export function sanitizePresetFileName(name: string): string {
@@ -177,7 +182,7 @@ export function parseAutoEqText(
 
     const preampMatch = /^Preamp:\s*(.+)$/i.exec(line);
     if (preampMatch) {
-      const valuePart = preampMatch[1].replace(/\s*dB\s*$/i, '').trim();
+      const valuePart = preampMatch[1].trim().replace(/dB$/i, '').trim();
       const parsedPreamp = parseStrictFiniteNumber(valuePart);
       if (parsedPreamp === null) {
         return { ok: false, error: 'Invalid Preamp value in AutoEQ preset.' };
