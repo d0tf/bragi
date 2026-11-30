@@ -124,8 +124,9 @@ pub fn update_config(
         ));
     }
 
-    // Invalidate pre-resolved next track when quality/codec preferences change
-    if effects.quality_changed {
+    // Invalidate pre-resolved/suppressed next track when quality/codec preferences change
+    // or when offline audio cache is disabled.
+    if effects.quality_changed || (effects.cache_enabled_changed && !merged.audio_cache.enabled) {
         state.next_prefetch.lock().clear();
     }
 

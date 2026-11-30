@@ -169,7 +169,9 @@ pub struct PrefetchedTrack {
 
 #[derive(Default)]
 pub struct NextTrackPrefetchState {
-    pub in_flight_key: Option<(u64, String)>,
+    pub epoch: u64,
+    pub in_flight_key: Option<(u64, u64, String)>,
+    pub suppressed_key: Option<(u64, u64, String)>,
     pub ready: Option<PrefetchedTrack>,
 }
 
@@ -184,7 +186,14 @@ impl NextTrackPrefetchState {
         if self
             .in_flight_key
             .as_ref()
-            .is_some_and(|(g, id)| *g == generation && id == video_id)
+            .is_some_and(|(g, ep, id)| *g == generation && *ep == self.epoch && id == video_id)
+        {
+            return false;
+        }
+        if self
+            .suppressed_key
+            .as_ref()
+            .is_some_and(|(g, ep, id)| *g == generation && *ep == self.epoch && id == video_id)
         {
             return false;
         }
@@ -197,6 +206,58 @@ impl NextTrackPrefetchState {
             return false;
         }
         true
+    }
+
+    pub fn begin_attempt(
+        &mut self,
+        generation: u64,
+        video_id: &str,
+        q_pref: QualityPreference,
+        c_pref: CodecPreference,
+    ) -> Option<u64> {
+        if !self.should_start(generation, video_id, q_pref, c_pref) {
+            return None;
+        }
+        let epoch = self.epoch;
+        self.in_flight_key = Some((generation, epoch, video_id.to_string()));
+        Some(epoch)
+    }
+
+    pub fn finish_suppressed(&mut self, generation: u64, epoch: u64, video_id: &str) {
+        if self.epoch == epoch
+            && self
+                .in_flight_key
+                .as_ref()
+                .is_some_and(|(g, ep, id)| *g == generation && *ep == epoch && id == video_id)
+        {
+            self.in_flight_key = None;
+            self.suppressed_key = Some((generation, epoch, video_id.to_string()));
+        }
+    }
+
+    pub fn finish_ready(&mut self, generation: u64, epoch: u64, track: PrefetchedTrack) -> bool {
+        if self.epoch == epoch
+            && self.in_flight_key.as_ref().is_some_and(|(g, ep, id)| {
+                *g == generation && *ep == epoch && id == &track.video_id
+            })
+        {
+            self.in_flight_key = None;
+            self.ready = Some(track);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_in_flight_if_matches(&mut self, generation: u64, epoch: u64, video_id: &str) {
+        if self.epoch == epoch
+            && self
+                .in_flight_key
+                .as_ref()
+                .is_some_and(|(g, ep, id)| *g == generation && *ep == epoch && id == video_id)
+        {
+            self.in_flight_key = None;
+        }
     }
 
     pub fn take_matching(
@@ -220,7 +281,9 @@ impl NextTrackPrefetchState {
     }
 
     pub fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
         self.in_flight_key = None;
+        self.suppressed_key = None;
         self.ready = None;
     }
 }
@@ -1061,8 +1124,16 @@ mod tests {
             CodecPreference::Opus
         ));
 
-        // Same (generation, video_id) in-flight deduplicates
-        state.in_flight_key = Some((1, "vid_0002".into()));
+        // Same (generation, epoch, video_id) in-flight deduplicates
+        let started_epoch = state
+            .begin_attempt(
+                1,
+                "vid_0002",
+                QualityPreference::High,
+                CodecPreference::Opus,
+            )
+            .expect("initial attempt should start");
+        assert_eq!(started_epoch, state.epoch);
         assert!(!state.should_start(
             1,
             "vid_0002",
@@ -1083,8 +1154,7 @@ mod tests {
             CodecPreference::Opus
         ));
 
-        // Populate ready entry and clear in-flight
-        state.in_flight_key = None;
+        // Populate ready entry via finish_ready and clear in-flight
         let sample_stream = ResolvedAudioStream {
             info: AudioStreamInfo {
                 itag: 251,
@@ -1101,20 +1171,25 @@ mod tests {
             duration_secs: 200.0,
             loudness_db: Some(-4.5),
         };
-        state.ready = Some(PrefetchedTrack {
-            video_id: "vid_0002".into(),
-            quality_pref: QualityPreference::High,
-            codec_pref: CodecPreference::Opus,
-            chosen: sample_stream,
-            available: Vec::new(),
-            segments: vec![SponsorSegment {
-                uuid: "seg-1".into(),
-                category: "sponsor".into(),
-                start: 5.0,
-                end: 15.0,
-            }],
-            fetched_at: Instant::now(),
-        });
+        assert!(state.finish_ready(
+            1,
+            started_epoch,
+            PrefetchedTrack {
+                video_id: "vid_0002".into(),
+                quality_pref: QualityPreference::High,
+                codec_pref: CodecPreference::Opus,
+                chosen: sample_stream,
+                available: Vec::new(),
+                segments: vec![SponsorSegment {
+                    uuid: "seg-1".into(),
+                    category: "sponsor".into(),
+                    start: 5.0,
+                    end: 15.0,
+                }],
+                fetched_at: Instant::now(),
+            }
+        ));
+        assert!(state.in_flight_key.is_none());
 
         // Matching unexpired ready suppresses duplicate prefetch, while mismatched quality does not
         assert!(!state.should_start(
@@ -1175,10 +1250,176 @@ mod tests {
             assert!(state.ready.is_none());
         }
 
-        // clear() resets both in_flight_key and ready
-        state.in_flight_key = Some((3, "vid_0005".into()));
+        // clear() bumps epoch and resets in_flight_key, suppressed_key, and ready
+        let ep_before = state.epoch;
+        state.in_flight_key = Some((3, ep_before, "vid_0005".into()));
+        state.suppressed_key = Some((3, ep_before, "vid_0006".into()));
         state.clear();
+        assert_eq!(state.epoch, ep_before.wrapping_add(1));
         assert!(state.in_flight_key.is_none());
+        assert!(state.suppressed_key.is_none());
         assert!(state.ready.is_none());
+    }
+
+    fn sample_prefetched_track(video_id: &str, url: &str) -> PrefetchedTrack {
+        PrefetchedTrack {
+            video_id: video_id.into(),
+            quality_pref: QualityPreference::High,
+            codec_pref: CodecPreference::Opus,
+            chosen: ResolvedAudioStream {
+                info: AudioStreamInfo {
+                    itag: 251,
+                    codec: "opus".into(),
+                    bitrate_kbps: 160,
+                    sample_rate: 48_000,
+                    quality_label: "High (160 kbps)".into(),
+                    source: "ytm-visionos".into(),
+                },
+                url: url.into(),
+                content_length: 1024,
+                mime_type: "audio/webm".into(),
+                user_agent: None,
+                duration_secs: 200.0,
+                loudness_db: Some(-4.5),
+            },
+            available: Vec::new(),
+            segments: Vec::new(),
+            fetched_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn next_track_prefetch_state_epoch_prevents_stale_writes_and_aba_clear() {
+        let mut state = NextTrackPrefetchState::default();
+        let ep1 = state
+            .begin_attempt(
+                1,
+                "vid_0002",
+                QualityPreference::High,
+                CodecPreference::Opus,
+            )
+            .expect("task 1 should start");
+        assert_eq!(ep1, 0);
+
+        // Simulate clear() (e.g. login/logout or yt_dlp config change) while task 1 is in-flight.
+        state.clear();
+        assert_eq!(state.epoch, 1);
+
+        // Pre-clear task 1 cannot write ready or suppressed state after clear().
+        assert!(!state.finish_ready(
+            1,
+            ep1,
+            sample_prefetched_track("vid_0002", "https://example.com/stale.webm")
+        ));
+        assert!(state.ready.is_none());
+        state.finish_suppressed(1, ep1, "vid_0002");
+        assert!(state.suppressed_key.is_none());
+
+        // Task 2 starts on the new epoch with the exact same (generation, video_id) (ABA scenario).
+        let ep2 = state
+            .begin_attempt(
+                1,
+                "vid_0002",
+                QualityPreference::High,
+                CodecPreference::Opus,
+            )
+            .expect("task 2 should start on new epoch");
+        assert_eq!(ep2, 1);
+
+        // Stale task 1 still cannot write ready, suppress, or clear task 2's in_flight_key on Drop.
+        assert!(!state.finish_ready(
+            1,
+            ep1,
+            sample_prefetched_track("vid_0002", "https://example.com/stale.webm")
+        ));
+        assert!(state.ready.is_none());
+        state.finish_suppressed(1, ep1, "vid_0002");
+        assert!(state.suppressed_key.is_none());
+        state.clear_in_flight_if_matches(1, ep1, "vid_0002");
+        assert_eq!(state.in_flight_key, Some((1, ep2, "vid_0002".into())));
+
+        // Task 2 completes legitimately and writes the fresh ready stream.
+        assert!(state.finish_ready(
+            1,
+            ep2,
+            sample_prefetched_track("vid_0002", "https://example.com/fresh.webm")
+        ));
+        assert!(state.in_flight_key.is_none());
+        assert_eq!(
+            state.ready.as_ref().map(|r| r.chosen.url.as_str()),
+            Some("https://example.com/fresh.webm")
+        );
+
+        // Dropping task 2's guard after finish_ready leaves ready intact.
+        state.clear_in_flight_if_matches(1, ep2, "vid_0002");
+        assert!(state.ready.is_some());
+    }
+
+    #[test]
+    fn next_track_prefetch_state_finish_suppressed_deduplicates_until_clear_or_generation_change() {
+        let mut state = NextTrackPrefetchState::default();
+
+        // finish_suppressed without a matching active in-flight attempt is a no-op.
+        state.finish_suppressed(1, 0, "vid_0002");
+        assert!(state.suppressed_key.is_none());
+
+        let ep1 = state
+            .begin_attempt(
+                1,
+                "vid_0002",
+                QualityPreference::High,
+                CodecPreference::Opus,
+            )
+            .expect("initial attempt should start");
+
+        // Mismatched video_id / generation / epoch cannot suppress the active attempt.
+        state.finish_suppressed(1, ep1, "vid_9999");
+        state.finish_suppressed(2, ep1, "vid_0002");
+        state.finish_suppressed(1, ep1 + 1, "vid_0002");
+        assert!(state.suppressed_key.is_none());
+        assert_eq!(state.in_flight_key, Some((1, ep1, "vid_0002".into())));
+
+        // Matching finish_suppressed clears in_flight_key and suppresses subsequent ticks (ExactHit & Err).
+        state.finish_suppressed(1, ep1, "vid_0002");
+        assert!(state.in_flight_key.is_none());
+        assert_eq!(state.suppressed_key, Some((1, ep1, "vid_0002".into())));
+        assert!(!state.should_start(
+            1,
+            "vid_0002",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+        assert!(
+            state
+                .begin_attempt(1, "vid_0002", QualityPreference::Low, CodecPreference::Aac)
+                .is_none()
+        );
+
+        // Different video_id or newer playback generation is NOT suppressed.
+        assert!(state.should_start(
+            1,
+            "vid_0003",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+        assert!(state.should_start(
+            2,
+            "vid_0002",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+
+        // clear() (e.g. cache disabled, cache cleared, auth/quality change) removes suppression.
+        state.clear();
+        assert!(state.suppressed_key.is_none());
+        let ep2 = state
+            .begin_attempt(
+                1,
+                "vid_0002",
+                QualityPreference::High,
+                CodecPreference::Opus,
+            )
+            .expect("attempt should start again after clear()");
+        assert_eq!(ep2, ep1 + 1);
     }
 }
