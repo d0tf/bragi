@@ -22,11 +22,13 @@ import {
 } from '@/components/ui';
 import {
   MAX_EQ_PRESET_FILE_BYTES,
+  MAX_EQ_PRESET_NAME_LENGTH,
   hasParametricOverrides,
   parseEqPresetFile,
   sanitizePresetFileName,
   sanitizePresetName,
   serializeAutoEqText,
+  truncateCodePoints,
 } from '@/lib/eqPresets';
 import { useAppStore } from '@/stores/appStore';
 import type { EqBandConfig, EqPreset, FilterType } from '@/types/bragi';
@@ -233,28 +235,41 @@ export function EqualizerPage() {
       return;
     }
 
+    let text: string;
     try {
-      const text = await file.text();
-      const result = parseEqPresetFile(text, file.name);
-      if (!result.ok) {
-        setImportError(result.error);
-        return;
-      }
+      text = await file.text();
+    } catch {
+      setImportError('Failed to read the selected preset file.');
+      return;
+    }
 
-      const collidesWithBuiltin = builtinPresets.some(
-        (b) => b.name.toLowerCase() === result.preset.name.toLowerCase(),
-      );
-      const uniqueName = collidesWithBuiltin
-        ? sanitizePresetName(`${result.preset.name.slice(0, 37)} (Imported)`)
-        : result.preset.name;
-      const imported: EqPreset = {
-        ...result.preset,
-        name: uniqueName,
-      };
-      const filtered = eq.custom_presets.filter((p) => p.name !== imported.name);
-      const nextProMode = eq.pro_mode || hasParametricOverrides(imported.bands);
+    const result = parseEqPresetFile(text, file.name);
+    if (!result.ok) {
+      setImportError(result.error);
+      return;
+    }
 
-      setImportError(null);
+    const collidesWithBuiltin = builtinPresets.some(
+      (b) => b.name.toLowerCase() === result.preset.name.toLowerCase(),
+    );
+    const importedSuffix = ' (Imported)';
+    const uniqueName = collidesWithBuiltin
+      ? sanitizePresetName(
+          `${truncateCodePoints(
+            result.preset.name,
+            MAX_EQ_PRESET_NAME_LENGTH - importedSuffix.length,
+          )}${importedSuffix}`,
+        )
+      : result.preset.name;
+    const imported: EqPreset = {
+      ...result.preset,
+      name: uniqueName,
+    };
+    const filtered = eq.custom_presets.filter((p) => p.name !== imported.name);
+    const nextProMode = eq.pro_mode || hasParametricOverrides(imported.bands);
+
+    setImportError(null);
+    try {
       await updateEqualizer({
         ...eq,
         enabled: true,
@@ -266,7 +281,7 @@ export function EqualizerPage() {
         custom_presets: [...filtered, imported],
       });
     } catch {
-      setImportError('Failed to read the selected preset file.');
+      setImportError('Failed to save the imported equalizer preset.');
     }
   };
 
