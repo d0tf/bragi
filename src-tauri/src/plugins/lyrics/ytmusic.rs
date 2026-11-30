@@ -70,16 +70,15 @@ async fn fetch_timed_innertube_lyrics(
         }
     });
 
-    let next_json: Value = http
+    let next_resp = http
         .post(YTM_NEXT_URL)
         .headers(headers.clone())
         .json(&next_body)
         .send()
         .await
-        .ok()?
-        .json()
-        .await
         .ok()?;
+    let next_json: Value =
+        super::read_bounded_json_response(next_resp, super::MAX_LYRICS_RESPONSE_BYTES).await?;
 
     let browse_id = extract_lyrics_browse_id(&next_json)?;
 
@@ -97,16 +96,15 @@ async fn fetch_timed_innertube_lyrics(
         }
     });
 
-    let browse_json: Value = http
+    let browse_resp = http
         .post(YTM_BROWSE_URL)
         .headers(headers)
         .json(&browse_body)
         .send()
         .await
-        .ok()?
-        .json()
-        .await
         .ok()?;
+    let browse_json: Value =
+        super::read_bounded_json_response(browse_resp, super::MAX_LYRICS_RESPONSE_BYTES).await?;
 
     // Check timed lyrics path
     if let Some(res) = parse_timed_lyrics_response(&browse_json, title, artist) {

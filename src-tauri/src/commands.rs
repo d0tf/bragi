@@ -464,13 +464,16 @@ pub async fn get_home_feed(state: State<'_, SharedAppState>) -> Result<Vec<HomeS
 pub async fn search_music(
     state: State<'_, SharedAppState>,
     query: String,
+    force: Option<bool>,
 ) -> Result<(Vec<TrackItem>, Vec<ShelfItem>), String> {
     let q = query.trim();
     if q.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    if let Some(cached) = state.fetch_cache.lock().get_search(q) {
-        return Ok(cached);
+    if !force.unwrap_or(false) {
+        if let Some(cached) = state.fetch_cache.lock().get_search(q) {
+            return Ok(cached);
+        }
     }
     let (tracks_res, colls_res) = tokio::join!(
         ytm::search_tracks(&state.rustypipe, q),
@@ -491,12 +494,15 @@ pub async fn get_collection_detail(
     state: State<'_, SharedAppState>,
     id: String,
     kind: String,
+    force: Option<bool>,
 ) -> Result<CollectionDetail, String> {
     if !ytm::is_valid_youtube_id(&id) {
         return Err("Invalid collection ID".into());
     }
-    if let Some(cached) = state.fetch_cache.lock().get_collection(&kind, &id) {
-        return Ok(cached);
+    if !force.unwrap_or(false) {
+        if let Some(cached) = state.fetch_cache.lock().get_collection(&kind, &id) {
+            return Ok(cached);
+        }
     }
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let ytm_cookie = state.auth.get_ytm_cookie().await;

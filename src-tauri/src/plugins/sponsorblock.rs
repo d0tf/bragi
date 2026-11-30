@@ -3,7 +3,8 @@ use crate::models::SponsorSegment;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use reqwest::Client;
 use serde::Deserialize;
-use std::sync::OnceLock;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const MAX_SPONSORBLOCK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -13,6 +14,7 @@ fn sponsorblock_http_client() -> &'static Client {
     SPONSORBLOCK_HTTP.get_or_init(|| {
         Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PublicIpDnsResolver))
             .connect_timeout(Duration::from_secs(6))
             .timeout(Duration::from_secs(10))
             .build()
@@ -56,6 +58,100 @@ fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || is_reserved
 }
 
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !is_non_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let seg0 = segs[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_documentation = seg0 == 0x2001 && segs[1] == 0x0db8;
+            let is_discard = seg0 == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_mapped_non_public = v6.to_ipv4_mapped().is_some_and(is_non_public_ipv4);
+            let is_compat_non_public = v6.to_ipv4().is_some_and(is_non_public_ipv4);
+            // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            let is_nat64_non_public = if seg0 == 0x0064 && segs[1] == 0xff9b {
+                if segs[2] == 1 {
+                    true
+                } else {
+                    let embedded = Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        segs[6] as u8,
+                        (segs[7] >> 8) as u8,
+                        segs[7] as u8,
+                    );
+                    is_non_public_ipv4(embedded)
+                }
+            } else {
+                false
+            };
+            // 6to4 prefix (2002::/16) embedding an IPv4 address in segments[1..=2]
+            let is_6to4_non_public = if seg0 == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    segs[1] as u8,
+                    (segs[2] >> 8) as u8,
+                    segs[2] as u8,
+                );
+                is_non_public_ipv4(embedded)
+            } else {
+                false
+            };
+
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+                || is_documentation
+                || is_discard
+                || is_mapped_non_public
+                || is_compat_non_public
+                || is_nat64_non_public
+                || is_6to4_non_public)
+        }
+    }
+}
+
+fn filter_public_socket_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, std::io::Error> {
+    let mut public = Vec::new();
+    for addr in addrs {
+        if !is_public_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "blocked DNS resolution to non-public IP address",
+            ));
+        }
+        public.push(addr);
+    }
+    if public.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    Ok(public)
+}
+
+/// Connect-time DNS resolver enforcing that every resolved socket IP is publicly routable
+/// (prevents DNS-rebinding and private-DNS SSRF on outbound HTTP clients).
+pub(crate) struct PublicIpDnsResolver;
+
+impl reqwest::dns::Resolve for PublicIpDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let public = filter_public_socket_addrs(resolved)?;
+            let addrs: reqwest::dns::Addrs = Box::new(public.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 pub(crate) fn is_public_url_host(host: Option<url::Host<&str>>) -> bool {
     match host {
         Some(url::Host::Domain(domain)) => {
@@ -66,21 +162,8 @@ pub(crate) fn is_public_url_host(host: Option<url::Host<&str>>) -> bool {
                 && !lower.ends_with(".local")
                 && !lower.ends_with(".internal")
         }
-        Some(url::Host::Ipv4(ip)) => !is_non_public_ipv4(ip),
-        Some(url::Host::Ipv6(ip)) => {
-            let seg0 = ip.segments()[0];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_mapped_non_public = ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4);
-            let is_compat_non_public = ip.to_ipv4().is_some_and(is_non_public_ipv4);
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || is_unique_local
-                || is_link_local
-                || is_mapped_non_public
-                || is_compat_non_public)
-        }
+        Some(url::Host::Ipv4(ip)) => is_public_ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_public_ip(IpAddr::V6(ip)),
         None => false,
     }
 }
@@ -436,5 +519,40 @@ mod tests {
         target_task.abort();
         let _ = redirect_task.await;
         let _ = oversized_task.await;
+    }
+
+    #[test]
+    fn public_ip_and_dns_filter_reject_private_ipv6_transition_and_mixed_answers() {
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+
+        for blocked in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1.1.1.1",
+            "2002:c0a8:0101::1",
+            "2001:db8::1",
+            "100::1",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("valid IP literal");
+            assert!(
+                !is_public_ip(ip),
+                "expected non-public IP rejection: {blocked}"
+            );
+        }
+
+        let public_only = vec![
+            "1.1.1.1:443".parse::<SocketAddr>().unwrap(),
+            "[2606:4700:4700::1111]:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert_eq!(filter_public_socket_addrs(public_only).unwrap().len(), 2);
+
+        assert!(filter_public_socket_addrs(Vec::<SocketAddr>::new()).is_err());
+
+        let mixed = vec![
+            "1.1.1.1:443".parse::<SocketAddr>().unwrap(),
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+        ];
+        assert!(filter_public_socket_addrs(mixed).is_err());
     }
 }
