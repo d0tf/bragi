@@ -297,6 +297,7 @@ pub fn run() {
                 initial_config.equalizer.clone(),
                 initial_config.precise_volume.saved_volume,
                 initial_config.precise_volume.exponential_curve,
+                initial_config.general.loudness_normalization,
                 playback_generation.shared(),
                 move |evt| {
                     let Some(st) = shared_state_cb.lock().clone() else {

@@ -29,6 +29,8 @@ struct CachedTrackMeta {
     preference: Option<QualityPreference>,
     #[serde(default)]
     codec_preference: Option<CodecPreference>,
+    #[serde(default)]
+    loudness_db: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -205,6 +207,7 @@ fn build_cached_resolved_stream(meta: &CachedTrackMeta, file_len: u64) -> Resolv
         mime_type: meta.mime_type.clone(),
         user_agent: None,
         duration_secs: meta.duration_secs,
+        loudness_db: meta.loudness_db,
     }
 }
 
@@ -514,6 +517,7 @@ impl AudioCache {
                 last_accessed_unix: ts,
                 preference: Some(preference),
                 codec_preference: Some(codec_preference),
+                loudness_db: stream.loudness_db,
             },
         );
 
@@ -791,6 +795,7 @@ mod tests {
             mime_type: mime_type.into(),
             user_agent: Some("BragiTest/1.0".into()),
             duration_secs: 213.5,
+            loudness_db: None,
         }
     }
 
@@ -1263,6 +1268,55 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loudness_db_persists_across_cache_and_legacy_index_defaults_to_none() {
+        let dir = make_temp_dir("loudness-db");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+
+        let mut stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+        stream.loudness_db = Some(-3.75);
+        let payload = vec![0x42u8; 1024];
+        cache
+            .put_bytes("dQw4w9WgXcQ", &stream, &payload)
+            .expect("store stream with loudness_db");
+
+        let (_path, restored) = cache.get("dQw4w9WgXcQ").expect("cache hit");
+        assert_eq!(restored.loudness_db, Some(-3.75));
+
+        // Legacy index.json without `loudness_db` field deserializes cleanly as `None`.
+        let legacy_json = r#"{
+            "entries": {
+                "9bZkp7q19f0": {
+                    "video_id": "9bZkp7q19f0",
+                    "file_name": "9bZkp7q19f0.webm",
+                    "mime_type": "audio/webm",
+                    "info": {
+                        "itag": 251,
+                        "codec": "OPUS",
+                        "bitrate_kbps": 160,
+                        "sample_rate": 48000,
+                        "quality_label": "OPUS • 160 kbps",
+                        "source": "innertube-visionos"
+                    },
+                    "duration_secs": 200.0,
+                    "size_bytes": 512,
+                    "last_accessed_unix": 1700000000
+                }
+            }
+        }"#;
+        std::fs::write(dir.join("9bZkp7q19f0.webm"), vec![0x11u8; 512])
+            .expect("write legacy cached bytes");
+        std::fs::write(dir.join("index.json"), legacy_json).expect("write legacy index.json");
+
+        let reloaded = AudioCache::new(dir.clone(), 1024 * 1024);
+        let (_legacy_path, legacy_stream) = reloaded
+            .get("9bZkp7q19f0")
+            .expect("legacy cache entry must still resolve");
+        assert_eq!(legacy_stream.loudness_db, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,6 +24,7 @@ pub fn get_builtin_eq_presets() -> Vec<EqPreset> {
 struct ConfigUpdateEffects {
     eq_changed: bool,
     volume_curve_changed: bool,
+    loudness_norm_changed: bool,
     discord_changed: bool,
     cache_enabled_changed: bool,
     cache_budget_changed: bool,
@@ -45,6 +46,8 @@ fn merge_config_update(
         eq_changed: prev.equalizer != incoming.equalizer,
         volume_curve_changed: prev.precise_volume.exponential_curve
             != incoming.precise_volume.exponential_curve,
+        loudness_norm_changed: prev.general.loudness_normalization
+            != incoming.general.loudness_normalization,
         discord_changed: prev.discord != incoming.discord,
         cache_enabled_changed: prev.audio_cache.enabled != incoming.audio_cache.enabled,
         cache_budget_changed: prev.audio_cache.max_size_mb != incoming.audio_cache.max_size_mb,
@@ -88,6 +91,13 @@ pub fn update_config(
             (ps.volume_percent, ps.is_muted)
         };
         state.apply_volume(live_vol, muted);
+    }
+
+    // Toggle YouTube loudness normalization live without restarting playback
+    if effects.loudness_norm_changed {
+        state.audio.send(AudioCommand::SetLoudnessNormalization(
+            merged.general.loudness_normalization,
+        ));
     }
 
     // Sync Discord Rich Presence live only when Discord settings actually changed
@@ -218,6 +228,7 @@ mod tests {
         );
         assert!(!effects.eq_changed);
         assert!(!effects.volume_curve_changed);
+        assert!(!effects.loudness_norm_changed);
         assert!(!effects.discord_changed);
         assert!(!effects.cache_enabled_changed);
         assert!(!effects.cache_budget_changed);
@@ -228,12 +239,14 @@ mod tests {
         let mut curve_change = merged.clone();
         curve_change.precise_volume.saved_volume = 99.0;
         curve_change.precise_volume.exponential_curve = !merged.precise_volume.exponential_curve;
+        curve_change.general.loudness_normalization = !merged.general.loudness_normalization;
         curve_change.equalizer.preamp_db = -3.0;
         curve_change.discord.enabled = !merged.discord.enabled;
 
         let (merged2, effects2) = merge_config_update(&merged, curve_change);
         assert_eq!(merged2.precise_volume.saved_volume, 28.0);
         assert!(effects2.volume_curve_changed);
+        assert!(effects2.loudness_norm_changed);
         assert!(effects2.eq_changed);
         assert!(effects2.discord_changed);
     }
