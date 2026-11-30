@@ -10,7 +10,8 @@ const BRAGI_DISCORD_CLIENT_ID: &str = match option_env!("BRAGI_DISCORD_CLIENT_ID
     Some(id) => id,
     None => "",
 };
-const PROGRESS_THROTTLE: Duration = Duration::from_secs(15);
+const TRACK_UPDATE_DEBOUNCE: Duration = Duration::from_millis(600);
+const MIN_SEND_SPACING: Duration = Duration::from_secs(3);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const HANGUL_FILLER: &str = "\u{3164}";
 
@@ -18,6 +19,42 @@ fn can_attempt_connect(last_attempt: Option<Instant>, now: Instant, backoff: Dur
     match last_attempt {
         None => true,
         Some(prev) => now.saturating_duration_since(prev) >= backoff,
+    }
+}
+
+/// Compute when a coalesced track/state update should be flushed to Discord IPC.
+/// Always applies a trailing debounce (`TRACK_UPDATE_DEBOUNCE`) to absorb rapid track skips,
+/// and enforces `MIN_SEND_SPACING` after the last IPC write so Discord's presence rate-limit
+/// bucket never drops updates and gets stuck on an earlier track.
+fn compute_presence_send_deadline(
+    now: Instant,
+    last_sent: Option<Instant>,
+    debounce: Duration,
+    min_spacing: Duration,
+) -> Instant {
+    let debounced = now + debounce;
+    match last_sent {
+        None => debounced,
+        Some(prev) => debounced.max(prev + min_spacing),
+    }
+}
+
+fn effective_position_secs(
+    base_pos: f64,
+    duration_secs: f64,
+    is_playing: bool,
+    recorded_at: Instant,
+    now: Instant,
+) -> f64 {
+    if !is_playing {
+        return base_pos.max(0.0);
+    }
+    let elapsed = now.saturating_duration_since(recorded_at).as_secs_f64();
+    let advanced = (base_pos + elapsed).max(0.0);
+    if duration_secs > 1.0 {
+        advanced.min(duration_secs)
+    } else {
+        advanced
     }
 }
 
@@ -77,49 +114,78 @@ impl DiscordHandle {
     }
 }
 
+struct LastPresenceSnapshot {
+    track: TrackItem,
+    is_playing: bool,
+    position_secs: f64,
+    duration_secs: f64,
+    recorded_at: Instant,
+}
+
 fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>) {
     let mut client: Option<DiscordIpcClient> = None;
     let mut connected = false;
-    let mut last_track: Option<(TrackItem, bool, f64, f64)> = None;
-    let mut last_sent = Instant::now()
-        .checked_sub(PROGRESS_THROTTLE)
-        .unwrap_or_else(Instant::now);
+    let mut last_track: Option<LastPresenceSnapshot> = None;
+    let mut last_sent: Option<Instant> = None;
+    let mut pending_send_at: Option<Instant> = None;
     let mut last_connect_attempt: Option<Instant> = None;
     let mut paused_since: Option<Instant> = None;
 
     loop {
-        match rx.recv_timeout(RECONNECT_BACKOFF) {
-            Ok(cmd) => match cmd {
+        let now = Instant::now();
+        let mut wait = RECONNECT_BACKOFF;
+        if let Some(deadline) = pending_send_at {
+            wait = wait.min(deadline.saturating_duration_since(now));
+        }
+
+        let first_cmd = match rx.recv_timeout(wait) {
+            Ok(cmd) => Some(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                disconnect(&mut client, &mut connected);
+                break;
+            }
+        };
+
+        // Drain any already-queued commands immediately so rapid skip bursts coalesce cleanly.
+        let mut shutdown = false;
+        let mut force_immediate_flush = false;
+        let mut cmd_opt = first_cmd;
+        while let Some(cmd) = cmd_opt {
+            let cmd_now = Instant::now();
+            match cmd {
                 DiscordCommand::Shutdown => {
-                    disconnect(&mut client, &mut connected);
+                    shutdown = true;
                     break;
                 }
                 DiscordCommand::UpdateConfig(new_cfg) => {
                     let was_enabled = cfg.enabled;
                     cfg = new_cfg;
                     if !cfg.enabled {
+                        pending_send_at = None;
                         disconnect(&mut client, &mut connected);
-                    } else if !connected {
-                        let now = Instant::now();
-                        if !was_enabled
-                            || can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF)
+                    } else {
+                        if !connected
+                            && (!was_enabled
+                                || can_attempt_connect(
+                                    last_connect_attempt,
+                                    cmd_now,
+                                    RECONNECT_BACKOFF,
+                                ))
                         {
-                            last_connect_attempt = Some(now);
+                            last_connect_attempt = Some(cmd_now);
                             try_connect(&mut client, &mut connected);
                         }
-                    }
-                    if connected {
-                        if let Some((ref track, playing, pos, dur)) = last_track {
-                            if !send_presence(&mut client, &cfg, track, playing, pos, dur) {
-                                disconnect(&mut client, &mut connected);
-                            }
-                            last_sent = Instant::now();
+                        if last_track.is_some() {
+                            force_immediate_flush = true;
                         }
                     }
                 }
                 DiscordCommand::Clear => {
                     last_track = None;
                     paused_since = None;
+                    pending_send_at = None;
+                    force_immediate_flush = false;
                     if connected {
                         if let Some(c) = client.as_mut() {
                             let _ = c.clear_activity();
@@ -134,82 +200,111 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
                 } => {
                     let changed = match &last_track {
                         None => true,
-                        Some((prev, prev_playing, prev_pos, _)) => {
-                            prev.video_id != track.video_id
-                                || *prev_playing != is_playing
-                                || (position_secs - *prev_pos).abs() > 3.5
+                        Some(prev) => {
+                            let prev_live_pos = effective_position_secs(
+                                prev.position_secs,
+                                prev.duration_secs,
+                                prev.is_playing,
+                                prev.recorded_at,
+                                cmd_now,
+                            );
+                            prev.track.video_id != track.video_id
+                                || prev.is_playing != is_playing
+                                || (position_secs - prev_live_pos).abs() > 2.5
                         }
                     };
 
                     if !is_playing {
                         if paused_since.is_none() {
-                            paused_since = Some(Instant::now());
+                            paused_since = Some(cmd_now);
                         }
                     } else {
                         paused_since = None;
                     }
 
-                    last_track = Some((track.clone(), is_playing, position_secs, duration_secs));
+                    last_track = Some(LastPresenceSnapshot {
+                        track,
+                        is_playing,
+                        position_secs,
+                        duration_secs,
+                        recorded_at: cmd_now,
+                    });
 
-                    if !cfg.enabled {
-                        continue;
-                    }
-                    if !connected {
-                        let now = Instant::now();
-                        if can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF) {
-                            last_connect_attempt = Some(now);
-                            try_connect(&mut client, &mut connected);
-                        }
-                    }
-                    if connected && (changed || last_sent.elapsed() >= PROGRESS_THROTTLE) {
-                        if !send_presence(
-                            &mut client,
-                            &cfg,
-                            &track,
-                            is_playing,
-                            position_secs,
-                            duration_secs,
-                        ) {
-                            disconnect(&mut client, &mut connected);
-                        } else {
-                            last_sent = Instant::now();
-                        }
-                    }
-                }
-            },
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !cfg.enabled {
-                    continue;
-                }
-                if !connected && cfg.auto_reconnect {
-                    let now = Instant::now();
-                    if can_attempt_connect(last_connect_attempt, now, RECONNECT_BACKOFF) {
-                        last_connect_attempt = Some(now);
-                        try_connect(&mut client, &mut connected);
-                    }
-                    if connected {
-                        if let Some((ref track, playing, pos, dur)) = last_track {
-                            let _ = send_presence(&mut client, &cfg, track, playing, pos, dur);
-                            last_sent = Instant::now();
-                        }
-                    }
-                }
-                // Auto-clear presence after pause inactivity timeout
-                if connected && cfg.activity_timeout_enabled && cfg.clear_on_pause_timeout_secs > 0
-                {
-                    if let Some(since) = paused_since {
-                        if since.elapsed() >= Duration::from_secs(cfg.clear_on_pause_timeout_secs) {
-                            if let Some(c) = client.as_mut() {
-                                let _ = c.clear_activity();
-                            }
-                            paused_since = None;
-                        }
+                    if cfg.enabled && (changed || pending_send_at.is_some()) {
+                        pending_send_at = Some(compute_presence_send_deadline(
+                            cmd_now,
+                            last_sent,
+                            TRACK_UPDATE_DEBOUNCE,
+                            MIN_SEND_SPACING,
+                        ));
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                disconnect(&mut client, &mut connected);
-                break;
+            cmd_opt = rx.try_recv().ok();
+        }
+
+        if shutdown {
+            disconnect(&mut client, &mut connected);
+            break;
+        }
+
+        if !cfg.enabled {
+            continue;
+        }
+
+        let flush_now = Instant::now();
+        if !connected && (force_immediate_flush || pending_send_at.is_some() || cfg.auto_reconnect)
+        {
+            if can_attempt_connect(last_connect_attempt, flush_now, RECONNECT_BACKOFF) {
+                last_connect_attempt = Some(flush_now);
+                try_connect(&mut client, &mut connected);
+                if connected && last_track.is_some() && pending_send_at.is_none() {
+                    force_immediate_flush = true;
+                }
+            }
+        }
+
+        let due =
+            force_immediate_flush || pending_send_at.is_some_and(|deadline| flush_now >= deadline);
+        if connected && due {
+            if let Some(ref snap) = last_track {
+                let pos = effective_position_secs(
+                    snap.position_secs,
+                    snap.duration_secs,
+                    snap.is_playing,
+                    snap.recorded_at,
+                    flush_now,
+                );
+                if !send_presence(
+                    &mut client,
+                    &cfg,
+                    &snap.track,
+                    snap.is_playing,
+                    pos,
+                    snap.duration_secs,
+                ) {
+                    disconnect(&mut client, &mut connected);
+                    // Keep pending_send_at set so the latest track flushes upon reconnect
+                    pending_send_at = Some(flush_now + RECONNECT_BACKOFF);
+                } else {
+                    last_sent = Some(flush_now);
+                    pending_send_at = None;
+                }
+            } else {
+                pending_send_at = None;
+            }
+        }
+
+        // Auto-clear presence after pause inactivity timeout
+        if connected && cfg.activity_timeout_enabled && cfg.clear_on_pause_timeout_secs > 0 {
+            if let Some(since) = paused_since {
+                if since.elapsed() >= Duration::from_secs(cfg.clear_on_pause_timeout_secs) {
+                    if let Some(c) = client.as_mut() {
+                        let _ = c.clear_activity();
+                    }
+                    paused_since = None;
+                    pending_send_at = None;
+                }
             }
         }
     }
@@ -425,5 +520,41 @@ mod tests {
             resolve_discord_large_text(None, false).as_deref(),
             Some("Paused")
         );
+    }
+
+    #[test]
+    fn presence_send_deadline_debounces_bursts_and_enforces_min_spacing() {
+        let t0 = Instant::now();
+        let debounce = Duration::from_millis(600);
+        let spacing = Duration::from_secs(3);
+
+        // First send (no prior send) -> trailing debounce only
+        assert_eq!(
+            compute_presence_send_deadline(t0, None, debounce, spacing),
+            t0 + debounce
+        );
+
+        // Update 200ms after a prior send -> deferred to respect 3s min spacing
+        let t_soon = t0 + Duration::from_millis(200);
+        assert_eq!(
+            compute_presence_send_deadline(t_soon, Some(t0), debounce, spacing),
+            t0 + spacing
+        );
+
+        // Update 4s after a prior send -> only 600ms debounce applies
+        let t_later = t0 + Duration::from_secs(4);
+        assert_eq!(
+            compute_presence_send_deadline(t_later, Some(t0), debounce, spacing),
+            t_later + debounce
+        );
+    }
+
+    #[test]
+    fn effective_position_advances_only_while_playing_and_clamps_to_duration() {
+        let t0 = Instant::now();
+        let t2 = t0 + Duration::from_secs(2);
+        assert!((effective_position_secs(10.0, 120.0, true, t0, t2) - 12.0).abs() < 1e-6);
+        assert!((effective_position_secs(10.0, 120.0, false, t0, t2) - 10.0).abs() < 1e-6);
+        assert!((effective_position_secs(119.5, 120.0, true, t0, t2) - 120.0).abs() < 1e-6);
     }
 }

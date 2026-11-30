@@ -3,7 +3,7 @@ use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
 use crate::config::AppConfig;
 use crate::models::{
-    CollectionDetail, LastSessionSnapshot, PlayerStateSnapshot, ResolvedAudioStream,
+    CollectionDetail, LastSessionSnapshot, LibraryData, PlayerStateSnapshot, ResolvedAudioStream,
     ResolvedVideoStream, ShelfItem, TrackItem,
 };
 use crate::plugins::discord::DiscordHandle;
@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const FETCH_CACHE_TTL: Duration = Duration::from_secs(600);
+const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHED_COLLECTIONS: usize = 64;
 const MAX_CACHED_SEARCHES: usize = 48;
 const MAX_AMBIENT_VIDEOS: usize = 8;
@@ -29,6 +30,7 @@ type CachedSearchResult = (Vec<TrackItem>, Vec<ShelfItem>);
 pub struct FetchCache {
     collections: HashMap<(String, String), (Instant, CollectionDetail)>,
     searches: HashMap<String, (Instant, CachedSearchResult)>,
+    library: Option<(Instant, LibraryData)>,
 }
 
 impl FetchCache {
@@ -78,18 +80,38 @@ impl FetchCache {
         self.searches.insert(key, (Instant::now(), res));
     }
 
+    pub fn get_library(&self) -> Option<LibraryData> {
+        self.library
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < LIBRARY_CACHE_TTL)
+            .map(|(_, data)| data.clone())
+    }
+
+    pub fn put_library(&mut self, data: LibraryData) {
+        self.library = Some((Instant::now(), data));
+    }
+
+    pub fn invalidate_library(&mut self) {
+        self.library = None;
+    }
+
     pub fn clear(&mut self) {
         self.collections.clear();
         self.searches.clear();
+        self.library = None;
     }
 }
 
 #[derive(Debug, Default)]
-pub struct PlaybackGeneration(AtomicU64);
+pub struct PlaybackGeneration(Arc<AtomicU64>);
 
 impl PlaybackGeneration {
     pub fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn shared(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.0)
     }
 
     pub fn next(&self) -> u64 {
@@ -126,6 +148,7 @@ pub struct AppState {
     pub local_recent: Mutex<Vec<TrackItem>>,
     pub smtc: Mutex<Option<souvlaki::MediaControls>>,
     pub playback_generation: PlaybackGeneration,
+    pub radio_expand_lock: tokio::sync::Mutex<()>,
     pub config_save_seq: AtomicU64,
     pub window_visible: AtomicBool,
 }

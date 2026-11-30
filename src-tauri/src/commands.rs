@@ -13,6 +13,7 @@ use crate::plugins::precise_volume::step_volume;
 use crate::plugins::sponsorblock;
 use crate::state::SharedAppState;
 use crate::ytm;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -313,6 +314,7 @@ pub async fn start_ytm_webview_login(
                 .await
             {
                 Ok(auth_state) => {
+                    st.fetch_cache.lock().invalidate_library();
                     let _ = win.destroy();
                     let _ = app_h.emit("auth:state-changed", auth_state);
                     st.auth.purge_webview_profile_dir().await;
@@ -380,6 +382,7 @@ pub async fn login_with_cookie(
             Some(generation),
         )
         .await?;
+    state.fetch_cache.lock().invalidate_library();
     let _ = app.emit("auth:state-changed", auth_state.clone());
     Ok(auth_state)
 }
@@ -414,6 +417,7 @@ pub async fn poll_browser_login(
         .poll_login_once(&state.http, &state.rustypipe)
         .await?;
     if let Some(ref auth_state) = res {
+        state.fetch_cache.lock().invalidate_library();
         let _ = app.emit("auth:state-changed", auth_state.clone());
     }
     Ok(res)
@@ -556,17 +560,23 @@ pub async fn resolve_ambient_video(
 
 #[tauri::command]
 pub async fn get_library_data(state: State<'_, SharedAppState>) -> Result<LibraryData, String> {
+    let local_recent = state.local_recent.lock().clone();
+    if let Some(mut cached) = state.fetch_cache.lock().get_library() {
+        cached.local_recent = local_recent;
+        return Ok(cached);
+    }
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let ytm_cookie = state.auth.get_ytm_cookie().await;
-    let local_recent = state.local_recent.lock().clone();
-    Ok(ytm::fetch_library(
+    let data = ytm::fetch_library(
         &state.http,
         &state.rustypipe,
         is_logged_in,
         ytm_cookie.as_deref(),
         local_recent,
     )
-    .await)
+    .await;
+    state.fetch_cache.lock().put_library(data.clone());
+    Ok(data)
 }
 
 // --- Playback, Queue, Quality Changer, Precise Volume & SponsorBlock ---
@@ -596,6 +606,8 @@ fn apply_play_track_state(
     } else if ps.queue.is_empty() {
         ps.queue = vec![track.clone()];
         ps.queue_index = 0;
+    } else if let Some(idx) = queue_index {
+        ps.queue_index = idx.min(ps.queue.len() - 1);
     }
 }
 
@@ -790,28 +802,25 @@ pub fn get_player_state(state: State<'_, SharedAppState>) -> PlayerStateSnapshot
     state.player_state.lock().clone()
 }
 
-#[tauri::command]
-pub async fn play_track(
+async fn resolve_and_load_prepared_track(
     app: AppHandle,
-    state: State<'_, SharedAppState>,
+    state: SharedAppState,
     track: TrackItem,
-    queue: Option<Vec<TrackItem>>,
-    queue_index: Option<usize>,
+    generation: u64,
 ) -> Result<PlayerStateSnapshot, String> {
     if !ytm::is_valid_youtube_id(&track.video_id) {
+        let snap = {
+            let mut ps = state.player_state.lock();
+            if state.is_playback_generation_current(generation) {
+                ps.is_buffering = false;
+                ps.is_playing = false;
+                ps.error_message = Some("Invalid YouTube video ID".into());
+            }
+            ps.clone()
+        };
+        let _ = app.emit("player:state", snap);
         return Err("Invalid YouTube video ID".into());
     }
-
-    // Advance generation and update queue immediately
-    let generation = {
-        let mut ps = state.player_state.lock();
-        let generation = state.next_playback_generation();
-        apply_play_track_state(&mut ps, &track, queue, queue_index);
-        generation
-    };
-    state.push_recent(track.clone());
-    state.update_smtc_metadata(&track);
-    let _ = app.emit("player:state", state.player_state.lock().clone());
 
     let (quality_cfg, sb_cfg, dnt_cfg, cache_enabled) = {
         let cfg = state.config.lock();
@@ -939,6 +948,10 @@ pub async fn play_track(
                 }
             }
 
+            if !state.is_playback_generation_current(generation) {
+                return Ok(state.player_state.lock().clone());
+            }
+
             if enriched_track.duration_secs > 0 && track.duration_secs == 0 {
                 state.update_smtc_metadata(&enriched_track);
             }
@@ -951,6 +964,7 @@ pub async fn play_track(
             let had_segments = !segments.is_empty();
             state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
+                generation,
                 stream: chosen.clone(),
                 local_path,
                 start_secs: 0.0,
@@ -961,7 +975,7 @@ pub async fn play_track(
                 if !had_segments {
                     spawn_opportunistic_sponsorblock(
                         app.clone(),
-                        state.inner().clone(),
+                        state.clone(),
                         track.video_id.clone(),
                         generation,
                         sb_cfg,
@@ -970,7 +984,7 @@ pub async fn play_track(
                 }
             } else if cache_enabled {
                 spawn_background_cache_download(
-                    state.inner(),
+                    &state,
                     track.video_id.clone(),
                     chosen,
                     quality_cfg,
@@ -1003,9 +1017,15 @@ pub async fn play_track(
                 None
             };
             if let Some(seed_vid) = radio_seed {
-                let st = state.inner().clone();
+                let st = state.clone();
                 let app_h = app.clone();
                 tokio::spawn(async move {
+                    let Ok(_radio_guard) = st.radio_expand_lock.try_lock() else {
+                        return;
+                    };
+                    if !st.is_playback_generation_current(generation) {
+                        return;
+                    }
                     let ytm_cookie = st.auth.get_ytm_cookie().await;
                     let related = ytm::fetch_radio_up_next(
                         &st.http,
@@ -1058,12 +1078,49 @@ pub async fn play_track(
     }
 }
 
-/// Manually or automatically discover & append fresh YouTube Music Radio tracks to Up Next.
+pub(crate) async fn play_track_internal(
+    app: AppHandle,
+    state: SharedAppState,
+    track: TrackItem,
+    queue: Option<Vec<TrackItem>>,
+    queue_index: Option<usize>,
+) -> Result<PlayerStateSnapshot, String> {
+    if !ytm::is_valid_youtube_id(&track.video_id) {
+        return Err("Invalid YouTube video ID".into());
+    }
+
+    // Atomically advance generation and update queue/track state inside ONE critical section
+    let (generation, snap) = {
+        let mut ps = state.player_state.lock();
+        let generation = state.next_playback_generation();
+        apply_play_track_state(&mut ps, &track, queue, queue_index);
+        (generation, ps.clone())
+    };
+    state.current_streams.lock().clear();
+    state.audio.send(AudioCommand::Stop);
+    state.push_recent(track.clone());
+    state.update_smtc_metadata(&track);
+    let _ = app.emit("player:state", snap);
+
+    resolve_and_load_prepared_track(app, state, track, generation).await
+}
+
 #[tauri::command]
-pub async fn load_more_radio(
+pub async fn play_track(
     app: AppHandle,
     state: State<'_, SharedAppState>,
+    track: TrackItem,
+    queue: Option<Vec<TrackItem>>,
+    queue_index: Option<usize>,
 ) -> Result<PlayerStateSnapshot, String> {
+    play_track_internal(app, state.inner().clone(), track, queue, queue_index).await
+}
+
+pub(crate) async fn load_more_radio_internal(
+    app: AppHandle,
+    state: SharedAppState,
+) -> Result<PlayerStateSnapshot, String> {
+    let _radio_guard = state.radio_expand_lock.lock().await;
     let (generation, seed_vid) = {
         let ps = state.player_state.lock();
         let seed = ps
@@ -1095,6 +1152,430 @@ pub async fn load_more_radio(
     };
     let _ = app.emit("player:state", snap.clone());
     Ok(snap)
+}
+
+/// Manually or automatically discover & append fresh YouTube Music Radio tracks to Up Next.
+#[tauri::command]
+pub async fn load_more_radio(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<PlayerStateSnapshot, String> {
+    load_more_radio_internal(app, state.inner().clone()).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextQueueAction {
+    PlayIndex(usize),
+    ExpandRadio,
+    Stop,
+}
+
+static SHUFFLE_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_shuffle_seed() -> u64 {
+    let seq = SHUFFLE_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut z = nanos.wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+pub(crate) fn select_next_queue_index(
+    queue_len: usize,
+    queue_index: usize,
+    shuffle: bool,
+    repeat_mode: &str,
+    auto_discover_radio: bool,
+    rng_seed: u64,
+) -> NextQueueAction {
+    if queue_len == 0 {
+        return NextQueueAction::Stop;
+    }
+    if shuffle && queue_len > 1 {
+        let cur = queue_index.min(queue_len - 1);
+        let mut candidate = (rng_seed as usize) % queue_len;
+        if candidate == cur {
+            candidate = (candidate + 1) % queue_len;
+        }
+        return NextQueueAction::PlayIndex(candidate);
+    }
+    let next_idx = queue_index.saturating_add(1);
+    if next_idx < queue_len {
+        return NextQueueAction::PlayIndex(next_idx);
+    }
+    if repeat_mode == "all" {
+        return NextQueueAction::PlayIndex(0);
+    }
+    if auto_discover_radio {
+        return NextQueueAction::ExpandRadio;
+    }
+    NextQueueAction::Stop
+}
+
+pub(crate) fn select_prev_queue_index(
+    queue_len: usize,
+    queue_index: usize,
+    repeat_mode: &str,
+) -> Option<usize> {
+    if queue_len == 0 {
+        return None;
+    }
+    let cur = queue_index.min(queue_len - 1);
+    if cur > 0 {
+        Some(cur - 1)
+    } else if repeat_mode == "all" {
+        Some(queue_len - 1)
+    } else {
+        Some(0)
+    }
+}
+
+pub(crate) fn should_rewind_instead_of_previous(is_buffering: bool, position_secs: f64) -> bool {
+    !is_buffering && position_secs > 3.5
+}
+
+enum PreparedNextAction {
+    RepeatOneWarm {
+        track: TrackItem,
+        snap: PlayerStateSnapshot,
+        duration_secs: f64,
+    },
+    PlayPrepared {
+        track: TrackItem,
+        generation: u64,
+        snap: PlayerStateSnapshot,
+    },
+    ExpandRadio {
+        generation: u64,
+        snap: PlayerStateSnapshot,
+    },
+    Stop(PlayerStateSnapshot),
+}
+
+fn prepare_advance_next_state(
+    ps: &mut PlayerStateSnapshot,
+    playback_generation: &crate::state::PlaybackGeneration,
+    from_ended: bool,
+    has_loaded_stream: bool,
+    auto_discover: bool,
+    rng_seed: u64,
+) -> PreparedNextAction {
+    if from_ended && ps.repeat_mode == "one" {
+        if let Some(track) = ps.current_track.clone() {
+            if has_loaded_stream {
+                ps.is_playing = true;
+                ps.is_buffering = false;
+                ps.position_secs = 0.0;
+                return PreparedNextAction::RepeatOneWarm {
+                    track,
+                    snap: ps.clone(),
+                    duration_secs: ps.duration_secs,
+                };
+            }
+            let generation = playback_generation.next();
+            let idx = ps.queue_index;
+            apply_play_track_state(ps, &track, None, Some(idx));
+            return PreparedNextAction::PlayPrepared {
+                track,
+                generation,
+                snap: ps.clone(),
+            };
+        }
+    }
+
+    match select_next_queue_index(
+        ps.queue.len(),
+        ps.queue_index,
+        ps.shuffle,
+        &ps.repeat_mode,
+        auto_discover,
+        rng_seed,
+    ) {
+        NextQueueAction::PlayIndex(target_idx) => {
+            if let Some(target) = ps.queue.get(target_idx).cloned() {
+                let generation = playback_generation.next();
+                apply_play_track_state(ps, &target, None, Some(target_idx));
+                PreparedNextAction::PlayPrepared {
+                    track: target,
+                    generation,
+                    snap: ps.clone(),
+                }
+            } else {
+                PreparedNextAction::Stop(ps.clone())
+            }
+        }
+        NextQueueAction::ExpandRadio => {
+            let generation = playback_generation.next();
+            ps.is_buffering = true;
+            ps.is_playing = true;
+            ps.position_secs = 0.0;
+            ps.error_message = None;
+            PreparedNextAction::ExpandRadio {
+                generation,
+                snap: ps.clone(),
+            }
+        }
+        NextQueueAction::Stop => PreparedNextAction::Stop(ps.clone()),
+    }
+}
+
+enum PreparedPreviousAction {
+    RewindToStart {
+        clamped: f64,
+        playing: bool,
+        track_opt: Option<TrackItem>,
+        duration_secs: f64,
+        snap: PlayerStateSnapshot,
+    },
+    PlayPrepared {
+        track: TrackItem,
+        generation: u64,
+        snap: PlayerStateSnapshot,
+    },
+    Noop(PlayerStateSnapshot),
+}
+
+fn prepare_advance_previous_state(
+    ps: &mut PlayerStateSnapshot,
+    playback_generation: &crate::state::PlaybackGeneration,
+) -> PreparedPreviousAction {
+    if should_rewind_instead_of_previous(ps.is_buffering, ps.position_secs) {
+        let (clamped, playing, track_opt, duration_secs) = apply_seek_state(ps, 0.0);
+        return PreparedPreviousAction::RewindToStart {
+            clamped,
+            playing,
+            track_opt,
+            duration_secs,
+            snap: ps.clone(),
+        };
+    }
+
+    let Some(prev_idx) = select_prev_queue_index(ps.queue.len(), ps.queue_index, &ps.repeat_mode)
+    else {
+        return PreparedPreviousAction::Noop(ps.clone());
+    };
+    let Some(target) = ps.queue.get(prev_idx).cloned() else {
+        return PreparedPreviousAction::Noop(ps.clone());
+    };
+    let generation = playback_generation.next();
+    apply_play_track_state(ps, &target, None, Some(prev_idx));
+    PreparedPreviousAction::PlayPrepared {
+        track: target,
+        generation,
+        snap: ps.clone(),
+    }
+}
+
+const MANUAL_SKIP_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(140);
+
+/// Pure-Rust next-track advancement shared by UI commands, AudioEvent::TrackEnded, SMTC, and System Tray.
+pub async fn advance_playback_next(
+    app: AppHandle,
+    state: SharedAppState,
+    from_ended: bool,
+) -> Result<PlayerStateSnapshot, String> {
+    let has_loaded_stream = !state.current_streams.lock().is_empty();
+    let auto_discover = state.config.lock().general.auto_discover_radio;
+    let rng_seed = next_shuffle_seed();
+
+    let prepared = {
+        let mut ps = state.player_state.lock();
+        prepare_advance_next_state(
+            &mut ps,
+            &state.playback_generation,
+            from_ended,
+            has_loaded_stream,
+            auto_discover,
+            rng_seed,
+        )
+    };
+
+    match prepared {
+        PreparedNextAction::RepeatOneWarm {
+            track,
+            snap,
+            duration_secs,
+        } => {
+            state.audio.send(AudioCommand::Seek(0.0));
+            state.audio.send(AudioCommand::Play);
+            state.update_smtc_playback(true, 0.0);
+            state.discord.update_track(track, true, 0.0, duration_secs);
+            let _ = app.emit("player:state", snap.clone());
+            Ok(snap)
+        }
+        PreparedNextAction::PlayPrepared {
+            track,
+            generation,
+            snap,
+        } => {
+            state.current_streams.lock().clear();
+            state.audio.send(AudioCommand::Stop);
+            state.update_smtc_metadata(&track);
+            let _ = app.emit("player:state", snap);
+            if !from_ended {
+                tokio::time::sleep(MANUAL_SKIP_SETTLE_DELAY).await;
+                if !state.is_playback_generation_current(generation) {
+                    return Ok(state.player_state.lock().clone());
+                }
+            }
+            state.push_recent(track.clone());
+            resolve_and_load_prepared_track(app, state, track, generation).await
+        }
+        PreparedNextAction::ExpandRadio { generation, snap } => {
+            state.current_streams.lock().clear();
+            state.audio.send(AudioCommand::Stop);
+            let _ = app.emit("player:state", snap);
+
+            let radio_guard = state.radio_expand_lock.lock().await;
+            if !state.is_playback_generation_current(generation) {
+                return Ok(state.player_state.lock().clone());
+            }
+
+            let seed_if_needed = {
+                let ps = state.player_state.lock();
+                if !state.is_playback_generation_current(generation) {
+                    return Ok(ps.clone());
+                }
+                let next_idx = ps.queue_index.saturating_add(1);
+                if next_idx < ps.queue.len() {
+                    None
+                } else {
+                    ps.queue
+                        .last()
+                        .or(ps.current_track.as_ref())
+                        .map(|t| t.video_id.clone())
+                }
+            };
+
+            if let Some(seed) = seed_if_needed {
+                let ytm_cookie = state.auth.get_ytm_cookie().await;
+                let related = ytm::fetch_radio_up_next(
+                    &state.http,
+                    &state.rustypipe,
+                    ytm_cookie.as_deref(),
+                    &seed,
+                )
+                .await;
+                if !state.is_playback_generation_current(generation) {
+                    return Ok(state.player_state.lock().clone());
+                }
+                if !related.is_empty() {
+                    let mut ps = state.player_state.lock();
+                    if !state.is_playback_generation_current(generation) {
+                        return Ok(ps.clone());
+                    }
+                    for cand in related {
+                        if !ytm::is_duplicate_track(&ps.queue, &cand) {
+                            ps.queue.push(cand);
+                        }
+                    }
+                }
+            }
+
+            let next_target = {
+                let mut ps = state.player_state.lock();
+                if !state.is_playback_generation_current(generation) {
+                    return Ok(ps.clone());
+                }
+                let next_idx = ps.queue_index.saturating_add(1);
+                if let Some(target) = ps.queue.get(next_idx).cloned() {
+                    apply_play_track_state(&mut ps, &target, None, Some(next_idx));
+                    Some((target, ps.clone()))
+                } else {
+                    ps.is_buffering = false;
+                    ps.is_playing = false;
+                    let snap = ps.clone();
+                    drop(ps);
+                    drop(radio_guard);
+                    let _ = app.emit("player:state", snap.clone());
+                    return Ok(snap);
+                }
+            };
+            drop(radio_guard);
+
+            if let Some((target, next_snap)) = next_target {
+                state.push_recent(target.clone());
+                state.update_smtc_metadata(&target);
+                let _ = app.emit("player:state", next_snap);
+                resolve_and_load_prepared_track(app, state, target, generation).await
+            } else {
+                Ok(state.player_state.lock().clone())
+            }
+        }
+        PreparedNextAction::Stop(snap) => Ok(snap),
+    }
+}
+
+/// Pure-Rust previous-track advancement (rewinds to 0 if not buffering and > 3.5s, otherwise steps back in queue).
+pub async fn advance_playback_previous(
+    app: AppHandle,
+    state: SharedAppState,
+) -> Result<PlayerStateSnapshot, String> {
+    let has_loaded_stream = !state.current_streams.lock().is_empty();
+    let prepared = {
+        let mut ps = state.player_state.lock();
+        prepare_advance_previous_state(&mut ps, &state.playback_generation)
+    };
+
+    match prepared {
+        PreparedPreviousAction::RewindToStart {
+            clamped,
+            playing,
+            track_opt,
+            duration_secs,
+            snap,
+        } => {
+            if has_loaded_stream {
+                state.audio.send(AudioCommand::Seek(clamped));
+            }
+            state.update_smtc_playback(playing, clamped);
+            if let Some(track) = track_opt {
+                state
+                    .discord
+                    .update_track(track, playing, clamped, duration_secs);
+            }
+            state.persist_session();
+            let _ = app.emit("player:state", snap.clone());
+            Ok(snap)
+        }
+        PreparedPreviousAction::PlayPrepared {
+            track,
+            generation,
+            snap,
+        } => {
+            state.current_streams.lock().clear();
+            state.audio.send(AudioCommand::Stop);
+            state.update_smtc_metadata(&track);
+            let _ = app.emit("player:state", snap);
+            tokio::time::sleep(MANUAL_SKIP_SETTLE_DELAY).await;
+            if !state.is_playback_generation_current(generation) {
+                return Ok(state.player_state.lock().clone());
+            }
+            state.push_recent(track.clone());
+            resolve_and_load_prepared_track(app, state, track, generation).await
+        }
+        PreparedPreviousAction::Noop(snap) => Ok(snap),
+    }
+}
+
+#[tauri::command]
+pub async fn play_next_track(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<PlayerStateSnapshot, String> {
+    advance_playback_next(app, state.inner().clone(), false).await
+}
+
+#[tauri::command]
+pub async fn play_previous_track(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+) -> Result<PlayerStateSnapshot, String> {
+    advance_playback_previous(app, state.inner().clone()).await
 }
 
 #[tauri::command]
@@ -1183,6 +1664,7 @@ pub async fn set_track_like(
     };
     let dnt_cfg = state.config.lock().do_not_track.clone();
     ytm::set_track_like(&state.http, &cookie, &video_id, liked, &dnt_cfg, &state.dnt).await?;
+    state.fetch_cache.lock().invalidate_library();
     Ok(liked)
 }
 
@@ -1323,9 +1805,13 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
 
             let is_cache_hit = local_path.is_some();
             let had_segments = !segments.is_empty();
+            if !state.is_playback_generation_current(generation) {
+                return;
+            }
             *state.current_streams.lock() = vec![chosen.clone()];
             state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
+                generation,
                 stream: chosen.clone(),
                 local_path,
                 start_secs: clamped_start,
@@ -1526,8 +2012,12 @@ pub async fn switch_audio_quality(
                     (ps.position_secs, ps.is_playing)
                 };
                 let cache_enabled = state.config.lock().audio_cache.enabled;
+                if !state.is_playback_generation_current(generation) {
+                    return Ok(state.player_state.lock().clone());
+                }
                 *state.current_streams.lock() = vec![chosen.clone()];
                 state.audio.send(AudioCommand::Load {
+                    generation,
                     stream: chosen.clone(),
                     local_path: None,
                     start_secs: live_pos,
@@ -1637,12 +2127,16 @@ pub fn clear_audio_cache(state: State<'_, SharedAppState>) -> AudioCacheStats {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_clear_upcoming_queue, apply_enqueue_track, apply_pause_state, apply_play_track_state,
-        apply_remove_from_queue, apply_reorder_queue, apply_repeat_shuffle_state, apply_seek_state,
-        apply_stop_state, apply_toggle_play_pause_state, merge_config_update,
+        NextQueueAction, PreparedNextAction, PreparedPreviousAction, apply_clear_upcoming_queue,
+        apply_enqueue_track, apply_pause_state, apply_play_track_state, apply_remove_from_queue,
+        apply_reorder_queue, apply_repeat_shuffle_state, apply_seek_state, apply_stop_state,
+        apply_toggle_play_pause_state, merge_config_update, prepare_advance_next_state,
+        prepare_advance_previous_state, select_next_queue_index, select_prev_queue_index,
+        should_rewind_instead_of_previous,
     };
     use crate::config::AppConfig;
     use crate::models::{PlayerStateSnapshot, SponsorSegment, TrackItem};
+    use crate::state::PlaybackGeneration;
 
     fn make_track(id: &str, duration_secs: u32) -> TrackItem {
         TrackItem {
@@ -2075,5 +2569,248 @@ mod tests {
         assert!(effects2.volume_curve_changed);
         assert!(effects2.eq_changed);
         assert!(effects2.discord_changed);
+    }
+
+    #[test]
+    fn select_next_queue_index_handles_sequential_repeat_shuffle_and_radio_expansion() {
+        // Empty queue always stops
+        assert_eq!(
+            select_next_queue_index(0, 0, false, "all", true, 42),
+            NextQueueAction::Stop
+        );
+
+        // Sequential progression
+        assert_eq!(
+            select_next_queue_index(3, 0, false, "off", false, 0),
+            NextQueueAction::PlayIndex(1)
+        );
+        assert_eq!(
+            select_next_queue_index(3, 1, false, "off", false, 0),
+            NextQueueAction::PlayIndex(2)
+        );
+
+        // End of queue: repeat off + radio off -> Stop
+        assert_eq!(
+            select_next_queue_index(3, 2, false, "off", false, 0),
+            NextQueueAction::Stop
+        );
+
+        // End of queue: repeat off + radio on -> ExpandRadio
+        assert_eq!(
+            select_next_queue_index(3, 2, false, "off", true, 0),
+            NextQueueAction::ExpandRadio
+        );
+
+        // End of queue: repeat all wraps to 0 (even if radio is enabled)
+        assert_eq!(
+            select_next_queue_index(3, 2, false, "all", true, 0),
+            NextQueueAction::PlayIndex(0)
+        );
+
+        // Manual next while repeat_mode == "one" still advances sequentially and stops/expands at end
+        assert_eq!(
+            select_next_queue_index(3, 0, false, "one", false, 0),
+            NextQueueAction::PlayIndex(1)
+        );
+        assert_eq!(
+            select_next_queue_index(3, 2, false, "one", false, 0),
+            NextQueueAction::Stop
+        );
+
+        // Shuffle with 2 tracks never picks current index even when rng_seed % len == current
+        assert_eq!(
+            select_next_queue_index(2, 0, true, "off", false, 0),
+            NextQueueAction::PlayIndex(1)
+        );
+        assert_eq!(
+            select_next_queue_index(2, 0, true, "off", false, 1),
+            NextQueueAction::PlayIndex(1)
+        );
+        assert_eq!(
+            select_next_queue_index(2, 1, true, "off", false, 1),
+            NextQueueAction::PlayIndex(0)
+        );
+        assert_eq!(
+            select_next_queue_index(2, 1, true, "off", false, 2),
+            NextQueueAction::PlayIndex(0)
+        );
+
+        // Shuffle with 5 tracks always picks a valid index != current
+        for cur in 0..5 {
+            for seed in 0..15u64 {
+                match select_next_queue_index(5, cur, true, "off", false, seed) {
+                    NextQueueAction::PlayIndex(idx) => {
+                        assert!(idx < 5);
+                        assert_ne!(idx, cur);
+                    }
+                    other => panic!("expected PlayIndex for shuffle, got {other:?}"),
+                }
+            }
+        }
+
+        // Shuffle with single-item queue falls back to repeat/radio/stop
+        assert_eq!(
+            select_next_queue_index(1, 0, true, "all", false, 0),
+            NextQueueAction::PlayIndex(0)
+        );
+        assert_eq!(
+            select_next_queue_index(1, 0, true, "off", true, 0),
+            NextQueueAction::ExpandRadio
+        );
+        assert_eq!(
+            select_next_queue_index(1, 0, true, "off", false, 0),
+            NextQueueAction::Stop
+        );
+    }
+
+    #[test]
+    fn select_prev_queue_index_steps_back_wraps_on_repeat_all_and_clamps_at_zero() {
+        assert_eq!(select_prev_queue_index(0, 0, "off"), None);
+        assert_eq!(select_prev_queue_index(0, 0, "all"), None);
+
+        assert_eq!(select_prev_queue_index(3, 2, "off"), Some(1));
+        assert_eq!(select_prev_queue_index(3, 1, "off"), Some(0));
+        assert_eq!(select_prev_queue_index(3, 0, "off"), Some(0));
+        assert_eq!(select_prev_queue_index(3, 0, "one"), Some(0));
+        assert_eq!(select_prev_queue_index(3, 0, "all"), Some(2));
+
+        // Out-of-bounds queue_index clamps safely before stepping back
+        assert_eq!(select_prev_queue_index(3, 99, "off"), Some(1));
+        assert_eq!(select_prev_queue_index(1, 0, "all"), Some(0));
+    }
+
+    #[test]
+    fn rapid_next_preparation_advances_monotonically_without_duplicate_indices() {
+        let queue = vec![
+            make_track("00000000000", 180),
+            make_track("11111111111", 190),
+            make_track("22222222222", 200),
+            make_track("33333333333", 210),
+        ];
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(queue[0].clone()),
+            queue,
+            queue_index: 0,
+            is_playing: true,
+            is_buffering: false,
+            position_secs: 45.0,
+            repeat_mode: "off".into(),
+            ..Default::default()
+        };
+        let playback_generation = PlaybackGeneration::new();
+
+        let mut seen_indices = Vec::new();
+        let mut prev_gen = playback_generation.current();
+
+        // Rapidly press Next 3 times -> 0 -> 1 -> 2 -> 3 with strictly increasing generation
+        for expected_idx in 1..=3usize {
+            match prepare_advance_next_state(&mut ps, &playback_generation, false, true, true, 0) {
+                PreparedNextAction::PlayPrepared {
+                    track,
+                    generation,
+                    snap,
+                } => {
+                    assert!(generation > prev_gen);
+                    prev_gen = generation;
+                    assert_eq!(snap.queue_index, expected_idx);
+                    assert_eq!(ps.queue_index, expected_idx);
+                    assert_eq!(track.video_id, format!("{expected_idx}").repeat(11));
+                    assert!(snap.is_buffering);
+                    assert!(snap.is_playing);
+                    assert_eq!(snap.position_secs, 0.0);
+                    assert_eq!(snap.queue.len(), 4);
+                    seen_indices.push(snap.queue_index);
+                }
+                _ => panic!("expected PlayPrepared for index {expected_idx}"),
+            }
+        }
+        assert_eq!(seen_indices, vec![1, 2, 3]);
+
+        // Next at end of queue with auto_discover=true bumps generation and enters ExpandRadio
+        match prepare_advance_next_state(&mut ps, &playback_generation, false, true, true, 0) {
+            PreparedNextAction::ExpandRadio { generation, snap } => {
+                assert!(generation > prev_gen);
+                assert!(snap.is_buffering);
+                assert!(snap.is_playing);
+                assert_eq!(snap.position_secs, 0.0);
+                assert_eq!(snap.queue_index, 3);
+            }
+            _ => panic!("expected ExpandRadio at end of queue"),
+        }
+    }
+
+    #[test]
+    fn previous_track_only_rewinds_when_not_buffering_and_past_threshold() {
+        // Never rewind while buffering, even if position_secs > 3.5
+        assert!(!should_rewind_instead_of_previous(true, 10.0));
+        assert!(!should_rewind_instead_of_previous(true, 3.6));
+        assert!(!should_rewind_instead_of_previous(true, 0.0));
+
+        // When not buffering, rewind strictly past 3.5s
+        assert!(!should_rewind_instead_of_previous(false, 0.0));
+        assert!(!should_rewind_instead_of_previous(false, 3.5));
+        assert!(should_rewind_instead_of_previous(false, 3.51));
+        assert!(should_rewind_instead_of_previous(false, 42.0));
+
+        let queue = vec![
+            make_track("00000000000", 180),
+            make_track("11111111111", 190),
+            make_track("22222222222", 200),
+        ];
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(queue[2].clone()),
+            queue,
+            queue_index: 2,
+            is_playing: true,
+            is_buffering: true,
+            position_secs: 18.0, // stale high position while buffering
+            repeat_mode: "off".into(),
+            ..Default::default()
+        };
+        let playback_generation = PlaybackGeneration::new();
+
+        // While buffering with position_secs > 3.5 -> steps back to index 1 instead of rewinding
+        let gen1 = match prepare_advance_previous_state(&mut ps, &playback_generation) {
+            PreparedPreviousAction::PlayPrepared {
+                track,
+                generation,
+                snap,
+            } => {
+                assert_eq!(track.video_id, "11111111111");
+                assert_eq!(snap.queue_index, 1);
+                assert_eq!(ps.queue_index, 1);
+                assert_eq!(snap.position_secs, 0.0);
+                assert!(snap.is_buffering);
+                generation
+            }
+            _ => panic!("expected PlayPrepared when buffering"),
+        };
+
+        // Once settled (!is_buffering) and past 3.5s -> rewinds to 0.0 without bumping generation
+        ps.is_buffering = false;
+        ps.position_secs = 12.0;
+        match prepare_advance_previous_state(&mut ps, &playback_generation) {
+            PreparedPreviousAction::RewindToStart { clamped, snap, .. } => {
+                assert_eq!(clamped, 0.0);
+                assert_eq!(snap.position_secs, 0.0);
+                assert_eq!(snap.queue_index, 1);
+                assert_eq!(playback_generation.current(), gen1);
+            }
+            _ => panic!("expected RewindToStart when settled past 3.5s"),
+        }
+
+        // Pressing Previous again at 0.0s -> steps back to index 0 and bumps generation
+        match prepare_advance_previous_state(&mut ps, &playback_generation) {
+            PreparedPreviousAction::PlayPrepared {
+                track,
+                generation,
+                snap,
+            } => {
+                assert!(generation > gen1);
+                assert_eq!(track.video_id, "00000000000");
+                assert_eq!(snap.queue_index, 0);
+            }
+            _ => panic!("expected PlayPrepared at 0.0s"),
+        }
     }
 }

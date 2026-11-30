@@ -49,6 +49,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 chrono = { version = "0.4", features = ["serde"] }
 
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+
 [profile.release]
 panic = "abort"
 codegen-units = 1

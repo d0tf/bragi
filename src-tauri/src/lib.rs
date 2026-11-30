@@ -24,7 +24,7 @@ use rustypipe::client::RustyPipe;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
 
 fn parse_byte_range(header: Option<&str>, total_len: u64) -> (u64, u64) {
@@ -295,6 +295,7 @@ pub fn run() {
             let app_handle_audio = app.handle().clone();
             let shared_state_cell: Arc<Mutex<Option<SharedAppState>>> = Arc::new(Mutex::new(None));
             let shared_state_cb = Arc::clone(&shared_state_cell);
+            let playback_generation = PlaybackGeneration::new();
 
             let audio = AudioEngineHandle::spawn(
                 http.clone(),
@@ -302,26 +303,37 @@ pub fn run() {
                 initial_config.equalizer.clone(),
                 initial_config.precise_volume.saved_volume,
                 initial_config.precise_volume.exponential_curve,
+                playback_generation.shared(),
                 move |evt| {
                     let Some(st) = shared_state_cb.lock().clone() else {
                         return;
                     };
                     match evt {
                         AudioEvent::Position {
+                            generation,
                             position_secs,
                             duration_secs,
                             is_playing,
                             is_buffering,
                         } => {
-                            let dur_final = {
+                            if !st.is_playback_generation_current(generation) {
+                                return;
+                            }
+                            let Some(dur_final) = ({
                                 let mut ps = st.player_state.lock();
-                                ps.position_secs = position_secs;
-                                if duration_secs > 1.0 {
-                                    ps.duration_secs = duration_secs;
+                                if !st.is_playback_generation_current(generation) {
+                                    None
+                                } else {
+                                    ps.position_secs = position_secs;
+                                    if duration_secs > 1.0 {
+                                        ps.duration_secs = duration_secs;
+                                    }
+                                    ps.is_playing = is_playing;
+                                    ps.is_buffering = is_buffering;
+                                    Some(ps.duration_secs)
                                 }
-                                ps.is_playing = is_playing;
-                                ps.is_buffering = is_buffering;
-                                ps.duration_secs
+                            }) else {
+                                return;
                             };
                             // Skip 12 Hz WebView IPC ticks while hidden in System Tray to save CPU & RAM
                             if st.window_visible.load(Ordering::Relaxed) {
@@ -336,36 +348,67 @@ pub fn run() {
                                 );
                             }
                         }
-                        AudioEvent::TrackEnded => {
-                            let (snap, pos) = {
+                        AudioEvent::TrackEnded { generation } => {
+                            if !st.is_playback_generation_current(generation) {
+                                return;
+                            }
+                            let Some((snap, pos)) = ({
                                 let mut ps = st.player_state.lock();
-                                ps.is_playing = false;
-                                ps.is_buffering = false;
-                                (ps.clone(), ps.position_secs)
+                                if !st.is_playback_generation_current(generation) {
+                                    None
+                                } else {
+                                    ps.is_playing = false;
+                                    ps.is_buffering = false;
+                                    Some((ps.clone(), ps.position_secs))
+                                }
+                            }) else {
+                                return;
                             };
                             st.update_smtc_playback(false, pos);
                             let _ = app_handle_audio.emit("player:state", snap);
-                            let _ = app_handle_audio.emit("player:ended", ());
+                            let app_h = app_handle_audio.clone();
+                            let st_next = st.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if !st_next.is_playback_generation_current(generation) {
+                                    return;
+                                }
+                                let _ =
+                                    crate::commands::advance_playback_next(app_h, st_next, true)
+                                        .await;
+                            });
                         }
                         AudioEvent::SponsorSkipped(skip_evt) => {
                             let _ = app_handle_audio.emit("sponsorblock:skipped", skip_evt);
                         }
-                        AudioEvent::Error(msg) => {
-                            let (snap, pos, corrupt_vid) = {
+                        AudioEvent::Error {
+                            generation,
+                            message,
+                        } => {
+                            if generation != 0 && !st.is_playback_generation_current(generation) {
+                                return;
+                            }
+                            let Some((snap, pos, corrupt_vid)) = ({
                                 let mut ps = st.player_state.lock();
-                                ps.is_buffering = false;
-                                ps.is_playing = false;
-                                ps.error_message = Some(msg);
-                                let corrupt_vid = if ps
-                                    .active_stream
-                                    .as_ref()
-                                    .is_some_and(|s| s.source == "cache")
+                                if generation != 0 && !st.is_playback_generation_current(generation)
                                 {
-                                    ps.current_track.as_ref().map(|t| t.video_id.clone())
-                                } else {
                                     None
-                                };
-                                (ps.clone(), ps.position_secs, corrupt_vid)
+                                } else {
+                                    ps.is_buffering = false;
+                                    ps.is_playing = false;
+                                    ps.error_message = Some(message);
+                                    let corrupt_vid = if ps
+                                        .active_stream
+                                        .as_ref()
+                                        .is_some_and(|s| s.source == "cache")
+                                    {
+                                        ps.current_track.as_ref().map(|t| t.video_id.clone())
+                                    } else {
+                                        None
+                                    };
+                                    Some((ps.clone(), ps.position_secs, corrupt_vid))
+                                }
+                            }) else {
+                                return;
                             };
                             if let Some(vid) = corrupt_vid {
                                 st.audio_cache.remove(&vid);
@@ -417,7 +460,8 @@ pub fn run() {
                 fetch_cache: Mutex::new(FetchCache::default()),
                 local_recent: Mutex::new(local_recent),
                 smtc: Mutex::new(None),
-                playback_generation: PlaybackGeneration::new(),
+                playback_generation,
+                radio_expand_lock: tokio::sync::Mutex::new(()),
                 config_save_seq: AtomicU64::new(0),
                 window_visible: AtomicBool::new(true),
             });
@@ -437,35 +481,13 @@ pub fn run() {
             // Register configured global precise-volume shortcuts
             commands::sync_global_volume_shortcuts(app.handle(), &state, &initial_config);
 
-            // Wire Windows close-to-tray & minimize-to-tray behavior
+            // Wire Windows close-to-tray, minimize-to-tray, and WebView2 ProcessFailed self-healing
             if let Some(win) = app.get_webview_window("main") {
-                let state_win = state.clone();
-                let win_clone = win.clone();
-                win.on_window_event(move |event| match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        state_win.persist_config();
-                        state_win.persist_session();
-                        let close_to_tray = state_win.config.lock().general.close_to_tray;
-                        if close_to_tray {
-                            api.prevent_close();
-                            let _ = win_clone.hide();
-                            state_win.window_visible.store(false, Ordering::Relaxed);
-                        } else {
-                            state_win.discord.clear();
-                        }
-                    }
-                    WindowEvent::Resized(_) => {
-                        let min_to_tray = state_win.config.lock().general.minimize_to_tray;
-                        if min_to_tray && win_clone.is_minimized().unwrap_or(false) {
-                            let _ = win_clone.hide();
-                            state_win.window_visible.store(false, Ordering::Relaxed);
-                        }
-                    }
-                    WindowEvent::Focused(true) => {
-                        state_win.window_visible.store(true, Ordering::Relaxed);
-                    }
-                    _ => {}
-                });
+                platform::windows::attach_main_window_lifecycle(
+                    app.handle().clone(),
+                    win,
+                    state.clone(),
+                );
             }
 
             // Silently check cached Google OAuth session on startup & resolve real profile
@@ -502,6 +524,8 @@ pub fn run() {
             commands::get_library_data,
             commands::get_player_state,
             commands::play_track,
+            commands::play_next_track,
+            commands::play_previous_track,
             commands::load_more_radio,
             commands::enqueue_track,
             commands::remove_from_queue,
@@ -521,8 +545,17 @@ pub fn run() {
             commands::get_audio_cache_stats,
             commands::clear_audio_cache,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Bragi");
+        .build(tauri::generate_context!())
+        .expect("error while building Bragi")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                if code.is_none()
+                    && platform::windows::RECOVERING_MAIN_WINDOW.load(Ordering::Acquire)
+                {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

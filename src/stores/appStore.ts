@@ -160,6 +160,44 @@ function getSafeStorage(): Storage | null {
   }
 }
 
+const VALID_NAV_TABS: readonly NavTab[] = ['home', 'search', 'library', 'equalizer', 'settings'];
+
+function readStoredActiveTab(): NavTab {
+  try {
+    const raw = getSafeStorage()?.getItem('bragi-active-tab');
+    if (raw && (VALID_NAV_TABS as readonly string[]).includes(raw)) {
+      return raw as NavTab;
+    }
+    return 'home';
+  } catch {
+    return 'home';
+  }
+}
+
+function writeStoredActiveTab(tab: NavTab) {
+  try {
+    getSafeStorage()?.setItem('bragi-active-tab', tab);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readStoredQueueOpen(): boolean {
+  try {
+    return getSafeStorage()?.getItem('bragi-queue-open') === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredQueueOpen(open: boolean) {
+  try {
+    getSafeStorage()?.setItem('bragi-queue-open', open ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function readStoredSidebarCollapsed(): boolean {
   try {
     return getSafeStorage()?.getItem('bragi-sidebar-collapsed') === '1';
@@ -232,14 +270,16 @@ function pushNavEntry(
   return { navHistory: truncated, navIndex: truncated.length - 1 };
 }
 
+const INITIAL_ACTIVE_TAB: NavTab = readStoredActiveTab();
+
 export const useAppStore = create<AppStore>((set, get) => ({
   initialized: false,
-  activeTab: 'home',
-  navHistory: [{ activeTab: 'home', activeCollection: null }],
+  activeTab: INITIAL_ACTIVE_TAB,
+  navHistory: [{ activeTab: INITIAL_ACTIVE_TAB, activeCollection: null }],
   navIndex: 0,
   lyricsOpen: false,
   stageMode: 'lyrics',
-  queueOpen: false,
+  queueOpen: readStoredQueueOpen(),
   authModalOpen: false,
   sidebarCollapsed: readStoredSidebarCollapsed(),
   uiZoom: readStoredUiZoom(),
@@ -347,9 +387,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
         seekGraceUntilMs = 0;
         set({
           player: ev.payload,
+          lyrics: null,
           lyricsLoading: false,
           ...(nextConfig ? { config: nextConfig } : {}),
         });
+        if (nextId && state.lyricsOpen) {
+          void get().loadLyrics();
+        }
       } else {
         set({
           player: ev.payload,
@@ -377,28 +421,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       sponsorTimer = setTimeout(() => set({ sponsorToast: null }), 5500);
     });
 
-    await listen<void>('player:ended', () => {
-      const { player } = get();
-      if (player.repeat_mode === 'one' && player.current_track) {
-        const { current_track, queue, queue_index } = player;
-        void get()
-          .seekTo(0)
-          .then(async () => {
-            if (!get().player.is_playing) {
-              await get().togglePlayPause();
-            }
-          })
-          .catch(() => get().playTrack(current_track, queue, queue_index));
-      } else {
-        void get().playNext();
-      }
-    });
-
-    await listen<string>('player:media-key', (ev) => {
-      if (ev.payload === 'next') void get().playNext();
-      else if (ev.payload === 'previous') void get().playPrev();
-    });
-
     void get().loadHome();
     void get().loadLibrary();
   },
@@ -407,6 +429,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     collectionRequestSeq += 1;
     const { navHistory, navIndex } = get();
     const next = pushNavEntry(navHistory, navIndex, { activeTab: tab, activeCollection: null });
+    writeStoredActiveTab(tab);
     set({ activeTab: tab, activeCollection: null, collectionLoading: false, ...next });
   },
   navigateBack: () => {
@@ -436,6 +459,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       collectionRequestSeq += 1;
       const targetIndex = navIndex - 1;
       const target = navHistory[targetIndex];
+      writeStoredActiveTab(target.activeTab);
       set({
         activeTab: target.activeTab,
         activeCollection: target.activeCollection,
@@ -451,6 +475,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
     if (activeTab !== 'home') {
       collectionRequestSeq += 1;
+      writeStoredActiveTab('home');
       set({ activeTab: 'home', activeCollection: null, collectionLoading: false });
     }
   },
@@ -460,6 +485,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       collectionRequestSeq += 1;
       const targetIndex = navIndex + 1;
       const target = navHistory[targetIndex];
+      writeStoredActiveTab(target.activeTab);
       set({
         authModalOpen: false,
         lyricsOpen: false,
@@ -482,7 +508,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       void get().loadLyrics();
     }
   },
-  setQueueOpen: (open) => set({ queueOpen: open }),
+  setQueueOpen: (open) => {
+    writeStoredQueueOpen(open);
+    set({ queueOpen: open });
+  },
   setAuthModalOpen: (open) => set({ authModalOpen: open }),
   toggleSidebar: () => {
     const next = !get().sidebarCollapsed;
@@ -782,53 +811,48 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   playNext: async () => {
-    let { player } = get();
-    if (player.queue.length === 0) return;
-    let nextIdx = player.queue_index + 1;
-    if (player.shuffle && player.queue.length > 1) {
-      nextIdx = Math.floor(Math.random() * player.queue.length);
-      if (nextIdx === player.queue_index) {
-        nextIdx = (nextIdx + 1) % player.queue.length;
+    const prevId = get().player.current_track?.video_id;
+    try {
+      const snap = await bragiApi.playNextTrack();
+      const nextId = snap.current_track?.video_id;
+      const trackChanged = prevId !== nextId;
+      if (trackChanged) {
+        lyricsRequestSeq += 1;
+        seekGraceUntilMs = 0;
       }
-    } else if (nextIdx >= player.queue.length) {
-      if (player.repeat_mode === 'all') {
-        nextIdx = 0;
-      } else if (get().config?.general.auto_discover_radio ?? true) {
-        // Infinite YouTube Music Auto-Discover Radio when reaching the end of Up Next
-        try {
-          const expanded = await bragiApi.loadMoreRadio();
-          set({ player: expanded });
-          player = expanded;
-          if (nextIdx >= player.queue.length) return;
-        } catch {
-          return;
-        }
-      } else {
-        return;
+      set({
+        player: snap,
+        ...(trackChanged ? { lyrics: null, lyricsLoading: false, seekPreviewSecs: null } : {}),
+      });
+      if (trackChanged && nextId) {
+        void get().loadLyrics();
+        void get().refreshPrivacyStats();
       }
-    }
-    const target = player.queue[nextIdx];
-    if (target) {
-      await get().playTrack(target, player.queue, nextIdx);
+    } catch (err) {
+      console.error('Failed to advance to next track:', err);
     }
   },
 
   playPrev: async () => {
-    const { player } = get();
-    if (player.position_secs > 3.5) {
-      await get().seekTo(0);
-      return;
-    }
-    if (player.queue.length === 0) return;
-    const prevIdx =
-      player.queue_index > 0
-        ? player.queue_index - 1
-        : player.repeat_mode === 'all'
-          ? player.queue.length - 1
-          : 0;
-    const target = player.queue[prevIdx];
-    if (target) {
-      await get().playTrack(target, player.queue, prevIdx);
+    const prevId = get().player.current_track?.video_id;
+    try {
+      const snap = await bragiApi.playPreviousTrack();
+      const nextId = snap.current_track?.video_id;
+      const trackChanged = prevId !== nextId;
+      if (trackChanged) {
+        lyricsRequestSeq += 1;
+        seekGraceUntilMs = 0;
+      }
+      set({
+        player: snap,
+        ...(trackChanged ? { lyrics: null, lyricsLoading: false, seekPreviewSecs: null } : {}),
+      });
+      if (trackChanged && nextId) {
+        void get().loadLyrics();
+        void get().refreshPrivacyStats();
+      }
+    } catch (err) {
+      console.error('Failed to go to previous track:', err);
     }
   },
 
