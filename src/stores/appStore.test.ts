@@ -25,6 +25,7 @@ const mockBragiApi = {
   updateEqualizer: vi.fn(),
   getAuthState: vi.fn(),
   getHomeFeed: vi.fn(),
+  getLibraryData: vi.fn(),
   searchMusic: vi.fn(),
   getCollectionDetail: vi.fn(),
   getPlayerState: vi.fn(),
@@ -232,6 +233,9 @@ describe('useAppStore', () => {
       collectionLoading: false,
       libraryData: null,
       libraryLoading: false,
+      libraryFilter: 'all',
+      librarySearchQuery: '',
+      libraryVisibleCounts: { liked: 60, history: 60, recent: 60 },
       searchQuery: '',
       recentSearches: [],
       searchCache: {},
@@ -248,6 +252,13 @@ describe('useAppStore', () => {
     mockBragiApi.getPlayerState.mockResolvedValue(makePlayer());
     mockBragiApi.getPrivacyStats.mockResolvedValue(DEFAULT_PRIVACY);
     mockBragiApi.getHomeFeed.mockResolvedValue([]);
+    mockBragiApi.getLibraryData.mockResolvedValue({
+      liked_tracks: [],
+      playlists: [],
+      history: [],
+      local_recent: [],
+      sync_notice: null,
+    });
     mockBragiApi.getSyncedLyrics.mockResolvedValue(null);
     mockBragiApi.playTrack.mockImplementation(
       async (track: TrackItem, queue?: TrackItem[], queueIndex?: number) =>
@@ -906,5 +917,109 @@ describe('useAppStore', () => {
       payload: makePlayer({ volume_percent: 42 }),
     });
     expect(useAppStore.getState().config?.precise_volume.saved_volume).toBe(42);
+  });
+
+  it('preserves library filter, search query, and pagination counts across tab switches and supports forced reload', async () => {
+    useAppStore.getState().setLibraryFilter('liked');
+    useAppStore.getState().setLibrarySearchQuery('yeat');
+    useAppStore.getState().expandLibrarySection('liked', 100);
+    expect(useAppStore.getState().libraryVisibleCounts.liked).toBe(160);
+
+    useAppStore.getState().setActiveTab('home');
+    useAppStore.getState().setActiveTab('library');
+    expect(useAppStore.getState().libraryFilter).toBe('liked');
+    expect(useAppStore.getState().librarySearchQuery).toBe('yeat');
+    expect(useAppStore.getState().libraryVisibleCounts.liked).toBe(160);
+
+    await useAppStore.getState().loadLibrary();
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(1);
+    expect(mockBragiApi.getLibraryData).toHaveBeenLastCalledWith(false);
+
+    // Second non-forced loadLibrary is a no-op once libraryData is cached
+    await useAppStore.getState().loadLibrary();
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(1);
+
+    // Forced loadLibrary bypasses cache
+    await useAppStore.getState().loadLibrary(true);
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(2);
+    expect(mockBragiApi.getLibraryData).toHaveBeenLastCalledWith(true);
+  });
+
+  it('refreshCurrentView dispatches force refresh for lyrics, collection, home, library, and search', async () => {
+    // 1. Lyrics open -> refreshes lyrics only
+    useAppStore.setState({
+      lyricsOpen: true,
+      player: makePlayer({ current_track: TRACK_A }),
+    });
+    await useAppStore.getState().refreshCurrentView();
+    expect(mockBragiApi.getSyncedLyrics).toHaveBeenCalledTimes(1);
+    expect(mockBragiApi.getHomeFeed).not.toHaveBeenCalled();
+
+    // 2. Active collection -> force refreshes detail and updates navHistory in place without growing history
+    const oldDetail = {
+      id: 'PL123',
+      kind: 'playlist' as const,
+      title: 'Old Playlist',
+      subtitle: '1 track',
+      thumbnail_url: '',
+      tracks: [TRACK_A],
+    };
+    const freshDetail = {
+      ...oldDetail,
+      title: 'Fresh Playlist',
+      tracks: [TRACK_A, TRACK_B],
+    };
+    mockBragiApi.getCollectionDetail.mockResolvedValueOnce(freshDetail);
+    useAppStore.setState({
+      lyricsOpen: false,
+      activeTab: 'library',
+      activeCollection: oldDetail,
+      navHistory: [
+        { activeTab: 'library', activeCollection: null },
+        { activeTab: 'library', activeCollection: oldDetail },
+      ],
+      navIndex: 1,
+    });
+    await useAppStore.getState().refreshCurrentView();
+    expect(mockBragiApi.getCollectionDetail).toHaveBeenCalledWith('PL123', 'playlist', true);
+    expect(useAppStore.getState().activeCollection?.title).toBe('Fresh Playlist');
+    expect(useAppStore.getState().navHistory).toHaveLength(2);
+    expect(useAppStore.getState().navHistory[1].activeCollection?.title).toBe('Fresh Playlist');
+
+    // 3. Home tab
+    useAppStore.setState({ activeTab: 'home', activeCollection: null });
+    await useAppStore.getState().refreshCurrentView();
+    expect(mockBragiApi.getHomeFeed).toHaveBeenCalledTimes(1);
+
+    // 4. Library tab
+    useAppStore.setState({ activeTab: 'library', activeCollection: null });
+    await useAppStore.getState().refreshCurrentView();
+    expect(mockBragiApi.getLibraryData).toHaveBeenLastCalledWith(true);
+
+    // 5. Search tab
+    mockBragiApi.searchMusic.mockResolvedValueOnce([[TRACK_C], []]);
+    useAppStore.setState({
+      activeTab: 'search',
+      activeCollection: null,
+      searchQuery: '  Yeat  ',
+    });
+    await useAppStore.getState().refreshCurrentView();
+    expect(mockBragiApi.searchMusic).toHaveBeenCalledWith('Yeat', true);
+    expect(useAppStore.getState().searchCache['yeat']?.tracks).toEqual([TRACK_C]);
+  });
+
+  it('refreshCurrentView handles search refresh failures cleanly without throwing', async () => {
+    mockBragiApi.searchMusic.mockRejectedValueOnce(new Error('offline'));
+    useAppStore.setState({
+      activeTab: 'search',
+      activeCollection: null,
+      searchQuery: 'Yeat',
+      searchCache: { yeat: { tracks: [TRACK_A], collections: [] } },
+      homeSyncError: null,
+    });
+
+    await expect(useAppStore.getState().refreshCurrentView()).resolves.toBeUndefined();
+    expect(useAppStore.getState().homeSyncError).toBeTruthy();
+    expect(useAppStore.getState().searchCache['yeat']?.tracks).toEqual([TRACK_A]);
   });
 });
