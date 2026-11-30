@@ -1,23 +1,94 @@
 use crate::models::LyricsResult;
+#[cfg(feature = "embed-jp-dict")]
 use lindera::dictionary::load_dictionary;
+use lindera::dictionary::load_fs_dictionary;
 use lindera::mode::Mode;
 use lindera::segmenter::Segmenter;
 use pinyin::ToPinyin;
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+const REQUIRED_IPADIC_FILES: [&str; 9] = [
+    "metadata.json",
+    "char_def.bin",
+    "matrix.mtx",
+    "dict.trie",
+    "dict.valsidx",
+    "dict.vals",
+    "dict.wordsidx",
+    "dict.words",
+    "unk.bin",
+];
+
+static EXTERNAL_DICT_DIR: OnceLock<PathBuf> = OnceLock::new();
 static JP_SEGMENTER: OnceLock<Option<Segmenter>> = OnceLock::new();
 
-fn jp_segmenter() -> Option<&'static Segmenter> {
-    JP_SEGMENTER
-        .get_or_init(|| match load_dictionary("embedded://ipadic") {
-            Ok(dict) => Some(Segmenter::new(Mode::Normal, dict, None)),
-            Err(e) => {
-                tracing::warn!("Failed to load embedded IPADIC dictionary: {e}");
-                None
+/// Configure an external filesystem directory containing a prebuilt `lindera` IPADIC
+/// dictionary (for example `%APPDATA%\com.bragi.desktop\dictionaries\ipadic-7.1.0`).
+///
+/// Must be called before `JP_SEGMENTER` is initialized; subsequent calls are ignored.
+pub fn set_external_jp_dict_dir(dir: PathBuf) {
+    let _ = EXTERNAL_DICT_DIR.set(dir);
+}
+
+/// Returns `true` when a Japanese morphological dictionary (external `mmap` or embedded IPADIC)
+/// is available and loaded cleanly.
+pub fn has_jp_morphological_dictionary() -> bool {
+    jp_segmenter().is_some()
+}
+
+fn is_valid_external_dict_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && REQUIRED_IPADIC_FILES
+            .iter()
+            .all(|name| dir.join(name).is_file())
+}
+
+fn try_load_external_segmenter(dir: &Path) -> Result<Segmenter, String> {
+    if !is_valid_external_dict_dir(dir) {
+        return Err(format!(
+            "External IPADIC dictionary directory is missing or incomplete: {}",
+            dir.display()
+        ));
+    }
+    let dict = load_fs_dictionary(dir).map_err(|e| {
+        format!(
+            "Failed to load external IPADIC dictionary at {}: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(Segmenter::new(Mode::Normal, dict, None))
+}
+
+fn resolve_jp_segmenter() -> Option<Segmenter> {
+    if let Some(dir) = EXTERNAL_DICT_DIR.get() {
+        match try_load_external_segmenter(dir) {
+            Ok(segmenter) => return Some(segmenter),
+            Err(err) => {
+                tracing::warn!("{err}");
             }
-        })
-        .as_ref()
+        }
+    }
+
+    #[cfg(feature = "embed-jp-dict")]
+    match load_dictionary("embedded://ipadic") {
+        Ok(dict) => return Some(Segmenter::new(Mode::Normal, dict, None)),
+        Err(e) => {
+            tracing::warn!("Failed to load embedded IPADIC dictionary: {e}");
+        }
+    }
+
+    #[cfg(not(feature = "embed-jp-dict"))]
+    tracing::info!(
+        "No external Japanese IPADIC dictionary configured; using kana-only romanization fallback"
+    );
+
+    None
+}
+
+fn jp_segmenter() -> Option<&'static Segmenter> {
+    JP_SEGMENTER.get_or_init(resolve_jp_segmenter).as_ref()
 }
 
 /// Returns true if `text` contains non-Latin script characters that benefit from romanization
@@ -722,8 +793,10 @@ mod tests {
         assert!(needs_romanization("Привет мир"));
     }
 
+    #[cfg(feature = "embed-jp-dict")]
     #[test]
     fn japanese_morphological_romaji_reads_kanji_particles_and_spaces_cleanly() {
+        assert!(has_jp_morphological_dictionary());
         let l1 = romanize_line("しょうもない音で掠れた生命", true);
         assert!(!needs_romanization(&l1), "leftover non-latin in: {l1}");
         assert!(l1.to_lowercase().contains("oto"), "expected 'oto' in: {l1}");
@@ -767,5 +840,79 @@ mod tests {
 
         let ru = romanize_line("Привет мир", false);
         assert_eq!(ru, "Privet mir");
+    }
+
+    #[test]
+    fn kana_romanization_works_without_morphological_dictionary() {
+        // Pure kana lines must romanize cleanly via the built-in Hepburn converter
+        // in both embedded and `--no-default-features` slim builds.
+        let fallback_kana = polish_romanized_line(&romanize_non_cjk(
+            &normalize_fullwidth_punctuation("ひらがな と カタカナ"),
+        ));
+        assert_eq!(fallback_kana, "Hiragana to katakana");
+
+        let common_kana = romanize_line("ありがとう カタカナ", true);
+        assert_eq!(common_kana, "Arigatou katakana");
+
+        let prolonged_and_sokuon = romanize_line("インターネット・カフェ きっと", true);
+        assert_eq!(prolonged_and_sokuon, "Intaanetto kafe kitto");
+
+        // Graceful fallback on mixed Kanji + Kana directly via `romanize_non_cjk`
+        // (and `romanize_line` when compiled without `embed-jp-dict`): never panics.
+        let mixed_fallback = polish_romanized_line(&romanize_non_cjk("東京のさくら"));
+        assert!(
+            mixed_fallback.to_lowercase().contains("sakura"),
+            "expected kana conversion in mixed fallback: {mixed_fallback}"
+        );
+
+        #[cfg(not(feature = "embed-jp-dict"))]
+        {
+            assert!(!has_jp_morphological_dictionary());
+            assert_eq!(
+                romanize_line("ひらがな と カタカナ", true),
+                "Hiragana to katakana"
+            );
+            let slim_mixed = romanize_line("東京のさくら", true);
+            assert!(
+                slim_mixed.to_lowercase().contains("sakura"),
+                "expected graceful kana fallback in slim build: {slim_mixed}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_dict_validation_rejects_missing_or_incomplete_dir_gracefully() {
+        let missing = std::env::temp_dir().join(format!(
+            "bragi-romanize-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        assert!(!is_valid_external_dict_dir(&missing));
+        assert!(try_load_external_segmenter(&missing).is_err());
+
+        let partial = std::env::temp_dir().join(format!(
+            "bragi-romanize-partial-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&partial).expect("create temp partial dict dir");
+        std::fs::write(partial.join("metadata.json"), b"{}").expect("write partial metadata");
+        assert!(!is_valid_external_dict_dir(&partial));
+        assert!(try_load_external_segmenter(&partial).is_err());
+
+        // Even if all 9 filenames exist with corrupt bytes, loading fails cleanly without panicking.
+        for name in REQUIRED_IPADIC_FILES {
+            std::fs::write(partial.join(name), b"corrupt").expect("write dummy dict file");
+        }
+        assert!(is_valid_external_dict_dir(&partial));
+        assert!(try_load_external_segmenter(&partial).is_err());
+
+        let _ = std::fs::remove_dir_all(&partial);
     }
 }
