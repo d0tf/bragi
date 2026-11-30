@@ -5,7 +5,7 @@ Thank you for helping improve **Bragi**!
 ## Prerequisites (Windows)
 
 - **Rust** (stable toolchain, edition 2024) via [rustup.rs](https://rustup.rs/)
-- **Node.js** 22+ and **pnpm** 10+
+- **Node.js** 22+ and **pnpm** 12.x (pinned via `packageManager` in `package.json`)
 - **WebView2 Runtime** (pre-installed on Windows 10/11) and **Visual Studio C++ Build Tools**
 
 ## Local Setup

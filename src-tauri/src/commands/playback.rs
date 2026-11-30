@@ -1,594 +1,18 @@
 use crate::audio::cache::CacheLookup;
 use crate::audio::engine::AudioCommand;
 use crate::config::{
-    AppConfig, DoNotTrackConfig, EqPreset, EqualizerConfig, LyricsProviderId, QualityChangerConfig,
-    QualityPreference, SponsorBlockConfig, builtin_eq_presets,
+    DoNotTrackConfig, QualityChangerConfig, QualityPreference, SponsorBlockConfig,
 };
 use crate::models::{
-    AmbientVideoInfo, AudioCacheStats, AuthState, CollectionDetail, DeviceLoginPrompt, HomeShelf,
-    LibraryData, LyricsResult, PlayerStateSnapshot, PrivacyStats, ResolvedAudioStream, ShelfItem,
-    TrackItem,
+    AudioStreamInfo, PlayerStateSnapshot, ResolvedAudioStream, SponsorSegment, TrackItem,
 };
 use crate::plugins::precise_volume::step_volume;
 use crate::plugins::sponsorblock;
 use crate::state::SharedAppState;
 use crate::ytm;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_autostart::ManagerExt;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
-use tauri_plugin_opener::OpenerExt;
-
-const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
-const YTM_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
-
-// --- Config & Settings ---
-
-#[tauri::command]
-pub fn get_config(state: State<'_, SharedAppState>) -> AppConfig {
-    state.config.lock().clone()
-}
-
-#[tauri::command]
-pub fn get_builtin_eq_presets() -> Vec<EqPreset> {
-    builtin_eq_presets()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ConfigUpdateEffects {
-    eq_changed: bool,
-    volume_curve_changed: bool,
-    discord_changed: bool,
-    cache_enabled_changed: bool,
-    cache_budget_changed: bool,
-    autostart_changed: bool,
-    global_shortcuts_changed: bool,
-}
-
-fn merge_config_update(
-    prev: &AppConfig,
-    mut incoming: AppConfig,
-) -> (AppConfig, ConfigUpdateEffects) {
-    // Do Not Track privacy protection is always enabled by default and cannot be disabled.
-    incoming.do_not_track = crate::config::DoNotTrackConfig::default();
-    // Runtime playback volume is owned exclusively by `set_volume` / `step_precise_volume` /
-    // global volume shortcuts; never let a stale frontend `AppConfig` snapshot clobber it.
-    incoming.precise_volume.saved_volume = prev.precise_volume.saved_volume;
-
-    let effects = ConfigUpdateEffects {
-        eq_changed: prev.equalizer != incoming.equalizer,
-        volume_curve_changed: prev.precise_volume.exponential_curve
-            != incoming.precise_volume.exponential_curve,
-        discord_changed: prev.discord != incoming.discord,
-        cache_enabled_changed: prev.audio_cache.enabled != incoming.audio_cache.enabled,
-        cache_budget_changed: prev.audio_cache.max_size_mb != incoming.audio_cache.max_size_mb,
-        autostart_changed: prev.general.start_at_login != incoming.general.start_at_login,
-        global_shortcuts_changed: prev.precise_volume.enabled != incoming.precise_volume.enabled
-            || prev.precise_volume.global_volume_up != incoming.precise_volume.global_volume_up
-            || prev.precise_volume.global_volume_down != incoming.precise_volume.global_volume_down,
-    };
-
-    (incoming, effects)
-}
-
-#[tauri::command]
-pub fn update_config(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-    new_config: AppConfig,
-) -> Result<AppConfig, String> {
-    ytm::validate_yt_dlp_path(&new_config.quality_changer.yt_dlp_path)?;
-    sponsorblock::validate_sponsorblock_url(&new_config.sponsorblock.api_url)?;
-
-    let (merged, effects) = {
-        let mut cfg = state.config.lock();
-        let (merged, effects) = merge_config_update(&cfg, new_config);
-        *cfg = merged.clone();
-        (merged, effects)
-    };
-    state.persist_config();
-
-    // Sync Equalizer DSP live only when EQ settings actually changed
-    if effects.eq_changed {
-        state
-            .audio
-            .send(AudioCommand::UpdateEq(merged.equalizer.clone()));
-    }
-
-    // Re-apply live volume only when the exponential volume curve setting changed
-    if effects.volume_curve_changed {
-        let (live_vol, muted) = {
-            let ps = state.player_state.lock();
-            (ps.volume_percent, ps.is_muted)
-        };
-        state.apply_volume(live_vol, muted);
-    }
-
-    // Sync Discord Rich Presence live only when Discord settings actually changed
-    if effects.discord_changed {
-        state.discord.update_config(merged.discord.clone());
-    }
-
-    // Sync offline audio cache enabled state & budget if changed
-    if effects.cache_enabled_changed {
-        state.audio_cache.set_enabled(merged.audio_cache.enabled);
-    }
-    if effects.cache_budget_changed {
-        state
-            .audio_cache
-            .set_max_bytes(merged.audio_cache.max_bytes());
-    }
-
-    // Sync Windows Start-at-Login if changed
-    if effects.autostart_changed {
-        let autostart = app.autolaunch();
-        if merged.general.start_at_login {
-            let _ = autostart.enable();
-        } else {
-            let _ = autostart.disable();
-        }
-    }
-
-    // Re-register global volume hotkeys if changed
-    if effects.global_shortcuts_changed {
-        sync_global_volume_shortcuts(&app, &state, &merged);
-    }
-
-    let _ = app.emit("config:updated", merged.clone());
-    Ok(merged)
-}
-
-#[tauri::command]
-pub fn update_equalizer(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-    eq: EqualizerConfig,
-) -> EqualizerConfig {
-    state.config.lock().equalizer = eq.clone();
-    state.audio.send(AudioCommand::UpdateEq(eq.clone()));
-    state.inner().schedule_persist_config();
-    let _ = app.emit("config:updated", state.config.lock().clone());
-    eq
-}
-
-pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg: &AppConfig) {
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-
-    if !cfg.precise_volume.enabled {
-        return;
-    }
-
-    let up_key = cfg.precise_volume.global_volume_up.trim().to_string();
-    if !up_key.is_empty() {
-        let st = state.clone();
-        let app_h = app.clone();
-        let _ = gs.on_shortcut(up_key.as_str(), move |_app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                let (cur, step, muted) = {
-                    let ps = st.player_state.lock();
-                    let cfg = st.config.lock();
-                    (
-                        ps.volume_percent,
-                        cfg.precise_volume.step_percent,
-                        ps.is_muted,
-                    )
-                };
-                let next = step_volume(cur, step, true);
-                st.apply_volume(next, muted && next <= 0.0);
-                st.schedule_persist_config();
-                let _ = app_h.emit("volume:hud", next);
-                let _ = app_h.emit("player:state", st.player_state.lock().clone());
-            }
-        });
-    }
-
-    let down_key = cfg.precise_volume.global_volume_down.trim().to_string();
-    if !down_key.is_empty() {
-        let st = state.clone();
-        let app_h = app.clone();
-        let _ = gs.on_shortcut(down_key.as_str(), move |_app, _shortcut, event| {
-            if event.state == ShortcutState::Pressed {
-                let (cur, step, muted) = {
-                    let ps = st.player_state.lock();
-                    let cfg = st.config.lock();
-                    (
-                        ps.volume_percent,
-                        cfg.precise_volume.step_percent,
-                        ps.is_muted,
-                    )
-                };
-                let next = step_volume(cur, step, false);
-                st.apply_volume(next, muted && next <= 0.0);
-                st.schedule_persist_config();
-                let _ = app_h.emit("volume:hud", next);
-                let _ = app_h.emit("player:state", st.player_state.lock().clone());
-            }
-        });
-    }
-}
-
-// --- YouTube Music Authentication (Ephemeral WebView2 Popup + Paste Cookie Fallback) ---
-
-#[tauri::command]
-pub async fn get_auth_state(state: State<'_, SharedAppState>) -> Result<AuthState, String> {
-    Ok(state.auth.get_state().await)
-}
-
-/// Open an isolated, ephemeral Tauri WebView2 window directly to YouTube Music sign-in.
-/// Zero IPC permissions are granted to this window; the instant `music.youtube.com` loads
-/// with valid session cookies (`SAPISID`/`__Secure-3PAPISID`), cookies are persisted exclusively
-/// in Windows Credential Manager and the popup window is destroyed immediately.
-#[tauri::command]
-pub async fn start_ytm_webview_login(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-) -> Result<(), String> {
-    let generation = state.auth.next_login_generation();
-
-    if let Some(existing) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
-        let _ = existing.destroy();
-    }
-
-    let login_url = tauri::Url::parse(YTM_SIGNIN_URL)
-        .map_err(|e| format!("Invalid YouTube Music login URL: {e}"))?;
-    let profile_dir = state.app_data_dir.join("ytm-auth-webview");
-
-    WebviewWindowBuilder::new(
-        &app,
-        YTM_LOGIN_WINDOW_LABEL,
-        WebviewUrl::External(login_url),
-    )
-    .title("Sign in to YouTube Music — Bragi")
-    .inner_size(520.0, 700.0)
-    .center()
-    .data_directory(profile_dir)
-    .on_navigation(|url| {
-        let allowed = crate::auth::is_allowed_login_navigation_url(url);
-        if !allowed {
-            tracing::warn!(
-                "Blocked unexpected navigation in ytm-login popup: {}://{:?}",
-                url.scheme(),
-                url.host_str()
-            );
-        }
-        allowed
-    })
-    .build()
-    .map_err(|e| format!("Failed to open YouTube Music sign-in window: {e}"))?;
-
-    let app_h = app.clone();
-    let st = state.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        let ytm_origin = match tauri::Url::parse("https://music.youtube.com/") {
-            Ok(u) => u,
-            Err(_) => return,
-        };
-
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
-            if !st.auth.is_login_generation_current(generation) {
-                return;
-            }
-            let Some(win) = app_h.get_webview_window(YTM_LOGIN_WINDOW_LABEL) else {
-                let _ = app_h.emit("auth:webview-closed", ());
-                st.auth.purge_webview_profile_dir().await;
-                return;
-            };
-
-            let on_ytm = win
-                .url()
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .map(|h| h.eq_ignore_ascii_case("music.youtube.com"))
-                })
-                .unwrap_or(false);
-            if !on_ytm {
-                continue;
-            }
-
-            let Ok(cookies) = win.cookies_for_url(ytm_origin.clone()) else {
-                continue;
-            };
-            let has_sapisid = cookies.iter().any(|c| {
-                matches!(c.name(), "SAPISID" | "__Secure-3PAPISID") && !c.value().is_empty()
-            });
-            let has_sid = cookies.iter().any(|c| {
-                matches!(c.name(), "SID" | "__Secure-3PSID" | "__Secure-1PSID")
-                    && !c.value().is_empty()
-            });
-            if !has_sapisid || !has_sid {
-                continue;
-            }
-
-            let cookie_header = cookies
-                .iter()
-                .map(|c| format!("{}={}", c.name(), c.value()))
-                .collect::<Vec<_>>()
-                .join("; ");
-
-            match st
-                .auth
-                .complete_cookie_login(&st.http, &st.rustypipe, &cookie_header, Some(generation))
-                .await
-            {
-                Ok(auth_state) => {
-                    st.fetch_cache.lock().invalidate_library();
-                    let _ = win.destroy();
-                    let _ = app_h.emit("auth:state-changed", auth_state);
-                    st.auth.purge_webview_profile_dir().await;
-                    return;
-                }
-                Err(e) if e.starts_with("Failed to store session") => {
-                    tracing::error!("YouTube Music popup sign-in storage failed: {e}");
-                    let _ = win.destroy();
-                    let _ = app_h.emit("auth:webview-error", e);
-                    st.auth.purge_webview_profile_dir().await;
-                    return;
-                }
-                Err(e) => {
-                    tracing::debug!("Waiting for full YouTube Music session cookies: {e}");
-                }
-            }
-        }
-    });
-
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn cancel_ytm_login(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-) -> Result<(), String> {
-    state.auth.cancel_pending_login().await;
-    if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
-        let _ = win.destroy();
-    }
-    let st = state.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        st.auth.purge_webview_profile_dir().await;
-    });
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn login_with_cookie(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-    cookie_input: String,
-) -> Result<AuthState, String> {
-    if cookie_input.len() > crate::auth::MAX_COOKIE_INPUT_BYTES {
-        return Err(
-            "Cookie input is too large (max 512 KB). Export only music.youtube.com cookies and try again."
-                .into(),
-        );
-    }
-    let generation = state.auth.next_login_generation();
-    if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
-        let _ = win.destroy();
-        let st = state.inner().clone();
-        tauri::async_runtime::spawn(async move {
-            st.auth.purge_webview_profile_dir().await;
-        });
-    }
-    let auth_state = state
-        .auth
-        .complete_cookie_login(
-            &state.http,
-            &state.rustypipe,
-            &cookie_input,
-            Some(generation),
-        )
-        .await?;
-    state.fetch_cache.lock().invalidate_library();
-    let _ = app.emit("auth:state-changed", auth_state.clone());
-    Ok(auth_state)
-}
-
-#[tauri::command]
-pub async fn start_browser_login(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-) -> Result<DeviceLoginPrompt, String> {
-    let prompt = state
-        .auth
-        .begin_default_browser_login(&state.rustypipe)
-        .await?;
-
-    // Open Google's official account picker / device authorization in Windows Default Browser
-    if !crate::auth::is_valid_device_verification_url(&prompt.verification_url) {
-        return Err("Refusing to open unexpected verification URL".into());
-    }
-    let _ = app
-        .opener()
-        .open_url(&prompt.verification_url, None::<&str>);
-    Ok(prompt)
-}
-
-#[tauri::command]
-pub async fn poll_browser_login(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-) -> Result<Option<AuthState>, String> {
-    let res = state
-        .auth
-        .poll_login_once(&state.http, &state.rustypipe)
-        .await?;
-    if let Some(ref auth_state) = res {
-        state.fetch_cache.lock().invalidate_library();
-        let _ = app.emit("auth:state-changed", auth_state.clone());
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-pub async fn cancel_browser_login(state: State<'_, SharedAppState>) -> Result<(), String> {
-    state.auth.cancel_pending_login().await;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<AuthState, String> {
-    if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
-        let _ = win.destroy();
-    }
-    state.fetch_cache.lock().clear();
-    let cleared = state.auth.logout(&state.rustypipe).await;
-    let _ = app.emit("auth:state-changed", cleared.clone());
-    Ok(cleared)
-}
-
-// --- YouTube Music Browsing & Search ---
-
-#[tauri::command]
-pub async fn get_home_feed(state: State<'_, SharedAppState>) -> Result<Vec<HomeShelf>, String> {
-    let is_logged_in = state.auth.get_state().await.is_logged_in;
-    let ytm_cookie = state.auth.get_ytm_cookie().await;
-    let dnt_cfg = state.config.lock().do_not_track.clone();
-    let local_recent = state.local_recent.lock().clone();
-    Ok(ytm::fetch_home_shelves(
-        &state.http,
-        &state.rustypipe,
-        is_logged_in,
-        ytm_cookie.as_deref(),
-        &local_recent,
-        &dnt_cfg,
-        &state.dnt,
-    )
-    .await)
-}
-
-#[tauri::command]
-pub async fn search_music(
-    state: State<'_, SharedAppState>,
-    query: String,
-    force: Option<bool>,
-) -> Result<(Vec<TrackItem>, Vec<ShelfItem>), String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    if !force.unwrap_or(false) {
-        if let Some(cached) = state.fetch_cache.lock().get_search(q) {
-            return Ok(cached);
-        }
-    }
-    let (tracks_res, colls_res) = tokio::join!(
-        ytm::search_tracks(&state.rustypipe, q),
-        ytm::search_collections(&state.rustypipe, q)
-    );
-    let result = (
-        tracks_res.unwrap_or_default(),
-        colls_res.unwrap_or_default(),
-    );
-    if !result.0.is_empty() || !result.1.is_empty() {
-        state.fetch_cache.lock().put_search(q, result.clone());
-    }
-    Ok(result)
-}
-
-#[tauri::command]
-pub async fn get_collection_detail(
-    state: State<'_, SharedAppState>,
-    id: String,
-    kind: String,
-    force: Option<bool>,
-) -> Result<CollectionDetail, String> {
-    if !ytm::is_valid_youtube_id(&id) {
-        return Err("Invalid collection ID".into());
-    }
-    if !force.unwrap_or(false) {
-        if let Some(cached) = state.fetch_cache.lock().get_collection(&kind, &id) {
-            return Ok(cached);
-        }
-    }
-    let is_logged_in = state.auth.get_state().await.is_logged_in;
-    let ytm_cookie = state.auth.get_ytm_cookie().await;
-    let detail = ytm::get_collection(
-        &state.http,
-        &state.rustypipe,
-        is_logged_in,
-        ytm_cookie.as_deref(),
-        &id,
-        &kind,
-    )
-    .await?;
-    state
-        .fetch_cache
-        .lock()
-        .put_collection(&kind, &id, detail.clone());
-    Ok(detail)
-}
-
-#[tauri::command]
-pub async fn resolve_ambient_video(
-    state: State<'_, SharedAppState>,
-    video_id: String,
-    title: String,
-    artist: String,
-) -> Result<Option<AmbientVideoInfo>, String> {
-    if !ytm::is_valid_youtube_id(&video_id) {
-        return Err("Invalid video ID".into());
-    }
-
-    if let Some(existing) = state.get_ambient_video(&video_id) {
-        return Ok(Some(AmbientVideoInfo {
-            key: video_id,
-            mime_type: existing.mime_type,
-            duration_secs: existing.duration_secs,
-            is_music_video: existing.is_music_video,
-        }));
-    }
-
-    let Some(resolved) = ytm::resolve_ambient_video_stream(
-        &state.http,
-        &state.rustypipe,
-        &video_id,
-        &title,
-        &artist,
-    )
-    .await
-    else {
-        return Ok(None);
-    };
-
-    let info = AmbientVideoInfo {
-        key: video_id.clone(),
-        mime_type: resolved.mime_type.clone(),
-        duration_secs: resolved.duration_secs,
-        is_music_video: resolved.is_music_video,
-    };
-    state.put_ambient_video(video_id, resolved);
-    Ok(Some(info))
-}
-
-#[tauri::command]
-pub async fn get_library_data(
-    state: State<'_, SharedAppState>,
-    force: Option<bool>,
-) -> Result<LibraryData, String> {
-    let local_recent = state.local_recent.lock().clone();
-    if !force.unwrap_or(false) {
-        if let Some(mut cached) = state.fetch_cache.lock().get_library() {
-            cached.local_recent = local_recent;
-            return Ok(cached);
-        }
-    }
-    let is_logged_in = state.auth.get_state().await.is_logged_in;
-    let ytm_cookie = state.auth.get_ytm_cookie().await;
-    let data = ytm::fetch_library(
-        &state.http,
-        &state.rustypipe,
-        is_logged_in,
-        ytm_cookie.as_deref(),
-        local_recent,
-    )
-    .await;
-    state.fetch_cache.lock().put_library(data.clone());
-    Ok(data)
-}
+use tauri::{AppHandle, Emitter, State};
 
 // --- Playback, Queue, Quality Changer, Precise Volume & SponsorBlock ---
 
@@ -762,6 +186,83 @@ fn apply_clear_upcoming_queue(ps: &mut PlayerStateSnapshot) -> bool {
     true
 }
 
+struct ResolvedTrackLoad {
+    stream_res: Result<(ResolvedAudioStream, Vec<AudioStreamInfo>), String>,
+    local_path: Option<PathBuf>,
+    segments: Vec<SponsorSegment>,
+}
+
+async fn resolve_track_stream_and_segments(
+    state: &SharedAppState,
+    video_id: &str,
+    quality_cfg: &QualityChangerConfig,
+    sb_cfg: &SponsorBlockConfig,
+    dnt_cfg: &DoNotTrackConfig,
+    cache_enabled: bool,
+) -> ResolvedTrackLoad {
+    let cache_lookup = if cache_enabled {
+        state.audio_cache.get_for_quality(video_id, quality_cfg)
+    } else {
+        CacheLookup::Miss
+    };
+
+    let (stream_res, local_path, segments) = match cache_lookup {
+        CacheLookup::ExactHit(cached_path, cached_stream) => {
+            let available = vec![cached_stream.info.clone()];
+            (
+                Ok((cached_stream, available)),
+                Some(cached_path),
+                Vec::new(),
+            )
+        }
+        CacheLookup::StaleQualityHit(fallback_path, fallback_stream) => {
+            let is_logged_in = state.auth.get_state().await.is_logged_in;
+            // Attempt live resolution for updated quality/codec; fall back to cached copy if offline.
+            let (res, segs) = tokio::join!(
+                ytm::resolve_audio_streams(
+                    &state.http,
+                    &state.rustypipe,
+                    video_id,
+                    quality_cfg,
+                    is_logged_in
+                ),
+                sponsorblock::fetch_segments(&state.http, video_id, sb_cfg, dnt_cfg, &state.dnt)
+            );
+            match res {
+                Ok(ok) => (Ok(ok), None, segs),
+                Err(err) => {
+                    tracing::debug!(
+                        "Live stream resolution failed for {video_id} ({err}); falling back to cached audio"
+                    );
+                    let available = vec![fallback_stream.info.clone()];
+                    (Ok((fallback_stream, available)), Some(fallback_path), segs)
+                }
+            }
+        }
+        CacheLookup::Miss => {
+            let is_logged_in = state.auth.get_state().await.is_logged_in;
+            // Resolve adaptive audio streams + SponsorBlock segments in parallel
+            let (res, segs) = tokio::join!(
+                ytm::resolve_audio_streams(
+                    &state.http,
+                    &state.rustypipe,
+                    video_id,
+                    quality_cfg,
+                    is_logged_in
+                ),
+                sponsorblock::fetch_segments(&state.http, video_id, sb_cfg, dnt_cfg, &state.dnt)
+            );
+            (res, None, segs)
+        }
+    };
+
+    ResolvedTrackLoad {
+        stream_res,
+        local_path,
+        segments,
+    }
+}
+
 fn spawn_background_cache_download(
     state: &SharedAppState,
     video_id: String,
@@ -854,76 +355,19 @@ async fn resolve_and_load_prepared_track(
         )
     };
 
-    let cache_lookup = if cache_enabled {
-        state
-            .audio_cache
-            .get_for_quality(&track.video_id, &quality_cfg)
-    } else {
-        CacheLookup::Miss
-    };
-
-    let (stream_res, local_path, segments) = match cache_lookup {
-        CacheLookup::ExactHit(cached_path, cached_stream) => {
-            let available = vec![cached_stream.info.clone()];
-            (
-                Ok((cached_stream, available)),
-                Some(cached_path),
-                Vec::new(),
-            )
-        }
-        CacheLookup::StaleQualityHit(fallback_path, fallback_stream) => {
-            let is_logged_in = state.auth.get_state().await.is_logged_in;
-            // Attempt live resolution for updated quality/codec; fall back to cached copy if offline.
-            let (res, segs) = tokio::join!(
-                ytm::resolve_audio_streams(
-                    &state.http,
-                    &state.rustypipe,
-                    &track.video_id,
-                    &quality_cfg,
-                    is_logged_in
-                ),
-                sponsorblock::fetch_segments(
-                    &state.http,
-                    &track.video_id,
-                    &sb_cfg,
-                    &dnt_cfg,
-                    &state.dnt
-                )
-            );
-            match res {
-                Ok(ok) => (Ok(ok), None, segs),
-                Err(err) => {
-                    tracing::debug!(
-                        "Live stream resolution failed for {} ({err}); falling back to cached audio",
-                        track.video_id
-                    );
-                    let available = vec![fallback_stream.info.clone()];
-                    (Ok((fallback_stream, available)), Some(fallback_path), segs)
-                }
-            }
-        }
-        CacheLookup::Miss => {
-            let is_logged_in = state.auth.get_state().await.is_logged_in;
-            // Resolve adaptive audio streams + SponsorBlock segments in parallel
-            let (res, segs) = tokio::join!(
-                ytm::resolve_audio_streams(
-                    &state.http,
-                    &state.rustypipe,
-                    &track.video_id,
-                    &quality_cfg,
-                    is_logged_in
-                ),
-                sponsorblock::fetch_segments(
-                    &state.http,
-                    &track.video_id,
-                    &sb_cfg,
-                    &dnt_cfg,
-                    &state.dnt
-                )
-            );
-            (res, None, segs)
-        }
-    };
+    let ResolvedTrackLoad {
+        stream_res,
+        local_path,
+        segments,
+    } = resolve_track_stream_and_segments(
+        &state,
+        &track.video_id,
+        &quality_cfg,
+        &sb_cfg,
+        &dnt_cfg,
+        cache_enabled,
+    )
+    .await;
 
     if !state.is_playback_generation_current(generation) {
         return Ok(state.player_state.lock().clone());
@@ -1723,72 +1167,19 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
         )
     };
 
-    let cache_lookup = if cache_enabled {
-        state.audio_cache.get_for_quality(&track.video_id, &q_cfg)
-    } else {
-        CacheLookup::Miss
-    };
-
-    let (stream_res, local_path, segments) = match cache_lookup {
-        CacheLookup::ExactHit(cached_path, cached_stream) => {
-            let available = vec![cached_stream.info.clone()];
-            (
-                Ok((cached_stream, available)),
-                Some(cached_path),
-                Vec::new(),
-            )
-        }
-        CacheLookup::StaleQualityHit(fallback_path, fallback_stream) => {
-            let is_logged_in = state.auth.get_state().await.is_logged_in;
-            let (res, segs) = tokio::join!(
-                ytm::resolve_audio_streams(
-                    &state.http,
-                    &state.rustypipe,
-                    &track.video_id,
-                    &q_cfg,
-                    is_logged_in
-                ),
-                sponsorblock::fetch_segments(
-                    &state.http,
-                    &track.video_id,
-                    &sb_cfg,
-                    &dnt_cfg,
-                    &state.dnt
-                )
-            );
-            match res {
-                Ok(ok) => (Ok(ok), None, segs),
-                Err(err) => {
-                    tracing::debug!(
-                        "Live stream resolution failed for {} ({err}); falling back to cached audio",
-                        track.video_id
-                    );
-                    let available = vec![fallback_stream.info.clone()];
-                    (Ok((fallback_stream, available)), Some(fallback_path), segs)
-                }
-            }
-        }
-        CacheLookup::Miss => {
-            let is_logged_in = state.auth.get_state().await.is_logged_in;
-            let (res, segs) = tokio::join!(
-                ytm::resolve_audio_streams(
-                    &state.http,
-                    &state.rustypipe,
-                    &track.video_id,
-                    &q_cfg,
-                    is_logged_in
-                ),
-                sponsorblock::fetch_segments(
-                    &state.http,
-                    &track.video_id,
-                    &sb_cfg,
-                    &dnt_cfg,
-                    &state.dnt
-                )
-            );
-            (res, None, segs)
-        }
-    };
+    let ResolvedTrackLoad {
+        stream_res,
+        local_path,
+        segments,
+    } = resolve_track_stream_and_segments(
+        &state,
+        &track.video_id,
+        &q_cfg,
+        &sb_cfg,
+        &dnt_cfg,
+        cache_enabled,
+    )
+    .await;
 
     if !state.is_playback_generation_current(generation) {
         return;
@@ -2095,79 +1486,16 @@ pub fn set_repeat_shuffle(
     snap
 }
 
-// --- Synced Lyrics (Strictly LRClib + YouTube Music Only) ---
-
-#[tauri::command]
-pub async fn get_synced_lyrics(
-    state: State<'_, SharedAppState>,
-    video_id: String,
-    title: String,
-    artist: String,
-    album: Option<String>,
-    duration_secs: u32,
-    forced_provider: Option<LyricsProviderId>,
-) -> Result<Option<LyricsResult>, String> {
-    if !ytm::is_valid_youtube_id(&video_id) {
-        return Err("Invalid YouTube video ID".into());
-    }
-    let (lyrics_cfg, dnt_cfg) = {
-        let cfg = state.config.lock();
-        (cfg.synced_lyrics.clone(), cfg.do_not_track.clone())
-    };
-    Ok(state
-        .lyrics
-        .get_lyrics(
-            &state.http,
-            &state.rustypipe,
-            &video_id,
-            &title,
-            &artist,
-            album.as_deref(),
-            duration_secs,
-            forced_provider,
-            &lyrics_cfg,
-            &dnt_cfg,
-            &state.dnt,
-        )
-        .await)
-}
-
-// --- Do Not Track / Privacy ---
-
-#[tauri::command]
-pub fn get_privacy_stats(state: State<'_, SharedAppState>) -> PrivacyStats {
-    state.dnt.stats()
-}
-
-#[tauri::command]
-pub fn sanitize_share_url(state: State<'_, SharedAppState>, url: String) -> String {
-    let cfg = state.config.lock().do_not_track.clone();
-    state.dnt.sanitize_url(&url, &cfg)
-}
-
-// --- Offline Audio Cache ---
-
-#[tauri::command]
-pub fn get_audio_cache_stats(state: State<'_, SharedAppState>) -> AudioCacheStats {
-    state.audio_cache.stats()
-}
-
-#[tauri::command]
-pub fn clear_audio_cache(state: State<'_, SharedAppState>) -> AudioCacheStats {
-    state.audio_cache.clear()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         NextQueueAction, PreparedNextAction, PreparedPreviousAction, apply_clear_upcoming_queue,
         apply_enqueue_track, apply_pause_state, apply_play_track_state, apply_remove_from_queue,
         apply_reorder_queue, apply_repeat_shuffle_state, apply_seek_state, apply_stop_state,
-        apply_toggle_play_pause_state, merge_config_update, prepare_advance_next_state,
-        prepare_advance_previous_state, select_next_queue_index, select_prev_queue_index,
+        apply_toggle_play_pause_state, prepare_advance_next_state, prepare_advance_previous_state,
+        sanitize_undo_sponsor_skip, select_next_queue_index, select_prev_queue_index,
         should_rewind_instead_of_previous,
     };
-    use crate::config::AppConfig;
     use crate::models::{PlayerStateSnapshot, SponsorSegment, TrackItem};
     use crate::state::PlaybackGeneration;
 
@@ -2566,45 +1894,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_config_update_preserves_live_volume_and_gates_unrelated_side_effects() {
-        let mut prev = AppConfig::default();
-        prev.precise_volume.saved_volume = 28.0;
-
-        // Toggling ambient video backdrop with a stale frontend saved_volume must NOT jump volume
-        // or trigger EQ / Discord updates.
-        let mut incoming = prev.clone();
-        incoming.precise_volume.saved_volume = 65.0; // stale frontend snapshot
-        incoming.synced_lyrics.ambient_backdrop = !prev.synced_lyrics.ambient_backdrop;
-
-        let (merged, effects) = merge_config_update(&prev, incoming);
-        assert_eq!(merged.precise_volume.saved_volume, 28.0);
-        assert_eq!(
-            merged.synced_lyrics.ambient_backdrop,
-            !prev.synced_lyrics.ambient_backdrop
-        );
-        assert!(!effects.eq_changed);
-        assert!(!effects.volume_curve_changed);
-        assert!(!effects.discord_changed);
-        assert!(!effects.cache_enabled_changed);
-        assert!(!effects.cache_budget_changed);
-        assert!(!effects.autostart_changed);
-        assert!(!effects.global_shortcuts_changed);
-
-        // Changing exponential_curve sets volume_curve_changed while still preserving live volume.
-        let mut curve_change = merged.clone();
-        curve_change.precise_volume.saved_volume = 99.0;
-        curve_change.precise_volume.exponential_curve = !merged.precise_volume.exponential_curve;
-        curve_change.equalizer.preamp_db = -3.0;
-        curve_change.discord.enabled = !merged.discord.enabled;
-
-        let (merged2, effects2) = merge_config_update(&merged, curve_change);
-        assert_eq!(merged2.precise_volume.saved_volume, 28.0);
-        assert!(effects2.volume_curve_changed);
-        assert!(effects2.eq_changed);
-        assert!(effects2.discord_changed);
-    }
-
-    #[test]
     fn select_next_queue_index_handles_sequential_repeat_shuffle_and_radio_expansion() {
         // Empty queue always stops
         assert_eq!(
@@ -2863,13 +2152,13 @@ mod tests {
         assert_eq!(ps.repeat_mode, "one");
 
         assert_eq!(
-            super::sanitize_undo_sponsor_skip("  seg-123 ".into(), 12.5),
+            sanitize_undo_sponsor_skip("  seg-123 ".into(), 12.5),
             Some(("seg-123".into(), 12.5))
         );
-        assert!(super::sanitize_undo_sponsor_skip(String::new(), 12.5).is_none());
-        assert!(super::sanitize_undo_sponsor_skip("x".repeat(129), 12.5).is_none());
-        assert!(super::sanitize_undo_sponsor_skip("seg-1".into(), -0.1).is_none());
-        assert!(super::sanitize_undo_sponsor_skip("seg-1".into(), f64::NAN).is_none());
-        assert!(super::sanitize_undo_sponsor_skip("seg-1".into(), f64::INFINITY).is_none());
+        assert!(sanitize_undo_sponsor_skip(String::new(), 12.5).is_none());
+        assert!(sanitize_undo_sponsor_skip("x".repeat(129), 12.5).is_none());
+        assert!(sanitize_undo_sponsor_skip("seg-1".into(), -0.1).is_none());
+        assert!(sanitize_undo_sponsor_skip("seg-1".into(), f64::NAN).is_none());
+        assert!(sanitize_undo_sponsor_skip("seg-1".into(), f64::INFINITY).is_none());
     }
 }
