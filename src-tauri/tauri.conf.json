@@ -26,7 +26,7 @@
         "zoomHotkeysEnabled": false,
         "browserExtensionsEnabled": false,
         "backgroundColor": "#0a0a0c",
-        "additionalBrowserArgs": "--js-flags=--max-old-space-size=96 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate --disable-background-networking"
+        "additionalBrowserArgs": "--js-flags=--max-old-space-size=48 --renderer-process-limit=1 --disable-features=AudioServiceOutOfProcess,SpareRendererForSitePerProcess,BackForwardCache,msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,msEdgeSidebarV2 --disable-background-networking"
       }
     ],
     "security": {

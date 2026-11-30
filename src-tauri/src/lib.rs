@@ -491,13 +491,16 @@ pub fn run() {
             // Register configured global precise-volume shortcuts
             commands::sync_global_volume_shortcuts(app.handle(), &state, &initial_config);
 
-            // Wire Windows close-to-tray, minimize-to-tray, and WebView2 ProcessFailed self-healing
+            // Wire Windows close-to-tray, minimize-to-tray, WebView2 low-memory hint, and crash self-healing
             if let Some(win) = app.get_webview_window("main") {
                 platform::windows::attach_main_window_lifecycle(
                     app.handle().clone(),
                     win,
                     state.clone(),
                 );
+            }
+            if std::env::args().any(|a| a == "--minimized") {
+                platform::windows::send_main_window_to_tray(app.handle(), &state);
             }
 
             // Silently check cached Google OAuth session on startup & resolve real profile
