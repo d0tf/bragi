@@ -1022,4 +1022,57 @@ describe('useAppStore', () => {
     expect(useAppStore.getState().homeSyncError).toBeTruthy();
     expect(useAppStore.getState().searchCache['yeat']?.tracks).toEqual([TRACK_A]);
   });
+
+  it('updateConfig rolls back optimistic config and theme on backend rejection and switchQuality surfaces errors', async () => {
+    const initial = makeConfig('skald-dark');
+    useAppStore.setState({ config: initial, homeSyncError: null });
+    documentStub.documentElement.dataset.theme = 'skald-dark';
+
+    mockBragiApi.updateConfig.mockRejectedValueOnce('Invalid SponsorBlock URL');
+    await expect(
+      useAppStore.getState().updateConfig(makeConfig('vellum-light')),
+    ).resolves.toBeUndefined();
+
+    expect(useAppStore.getState().config?.appearance.theme).toBe('skald-dark');
+    expect(documentStub.documentElement.dataset.theme).toBe('skald-dark');
+    expect(useAppStore.getState().homeSyncError).toBe('Invalid SponsorBlock URL');
+
+    mockBragiApi.switchAudioQuality.mockRejectedValueOnce('Stream reload failed');
+    await expect(useAppStore.getState().switchQuality('high')).resolves.toBeUndefined();
+    expect(useAppStore.getState().homeSyncError).toBe('Stream reload failed');
+  });
+
+  it('deduplicates loadLyrics when player:state and playNext both observe the same track change with lyricsOpen', async () => {
+    await useAppStore.getState().init();
+    const queue = [TRACK_A, TRACK_B];
+    useAppStore.setState({
+      lyricsOpen: true,
+      player: makePlayer({
+        current_track: TRACK_A,
+        queue,
+        queue_index: 0,
+        is_playing: true,
+      }),
+    });
+    mockBragiApi.getSyncedLyrics.mockClear();
+
+    const nextSnap = makePlayer({
+      current_track: TRACK_B,
+      queue,
+      queue_index: 1,
+      is_playing: true,
+    });
+    mockBragiApi.playNextTrack.mockImplementationOnce(async () => {
+      // Simulate Rust emitting player:state immediately while IPC is still resolving
+      eventHandlers.get('player:state')?.({ payload: nextSnap });
+      return nextSnap;
+    });
+
+    await useAppStore.getState().playNext();
+    expect(mockBragiApi.getSyncedLyrics).toHaveBeenCalledTimes(1);
+
+    // Explicit forced provider refresh must still re-fetch
+    await useAppStore.getState().loadLyrics('ytmusic');
+    expect(mockBragiApi.getSyncedLyrics).toHaveBeenCalledTimes(2);
+  });
 });

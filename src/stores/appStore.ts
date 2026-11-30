@@ -254,6 +254,7 @@ let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
 let collectionRequestSeq = 0;
 let lyricsRequestSeq = 0;
+let lastAutoLyricsVideoId: string | null = null;
 let seekFlightCount = 0;
 let seekGraceUntilMs = 0;
 
@@ -351,6 +352,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   init: async () => {
     if (get().initialized) return;
     if (seekFlightCount === 0) seekGraceUntilMs = 0;
+    lastAutoLyricsVideoId = null;
     set({ initialized: true });
 
     try {
@@ -402,6 +404,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
           : undefined;
       if (prevId !== nextId) {
         lyricsRequestSeq += 1;
+        lastAutoLyricsVideoId = null;
         seekGraceUntilMs = 0;
         set({
           player: ev.payload,
@@ -763,13 +766,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
   playTrack: async (track, queue, queueIndex) => {
     if (get().player.current_track?.video_id !== track.video_id) {
       lyricsRequestSeq += 1;
+      lastAutoLyricsVideoId = null;
     }
+    const lyricsSeqBefore = lyricsRequestSeq;
     seekGraceUntilMs = 0;
     set({ lyrics: null, lyricsLoading: false, seekPreviewSecs: null });
     try {
       const snap = await bragiApi.playTrack(track, queue, queueIndex);
       set({ player: snap });
-      void get().loadLyrics();
+      const loadedId = snap.current_track?.video_id;
+      const alreadyAutoLoaded =
+        Boolean(loadedId) &&
+        lastAutoLyricsVideoId === loadedId &&
+        lyricsRequestSeq > lyricsSeqBefore;
+      if (loadedId && !alreadyAutoLoaded) {
+        void get().loadLyrics();
+      }
       void get().refreshPrivacyStats();
     } catch (err) {
       console.error('Playback error:', err);
@@ -885,20 +897,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   playNext: async () => {
     const prevId = get().player.current_track?.video_id;
+    const lyricsSeqBefore = lyricsRequestSeq;
     try {
       const snap = await bragiApi.playNextTrack();
       const nextId = snap.current_track?.video_id;
       const trackChanged = prevId !== nextId;
-      if (trackChanged) {
+      const alreadyAutoLoaded =
+        Boolean(nextId) &&
+        lastAutoLyricsVideoId === nextId &&
+        lyricsRequestSeq > lyricsSeqBefore;
+      if (trackChanged && !alreadyAutoLoaded) {
         lyricsRequestSeq += 1;
+        lastAutoLyricsVideoId = null;
         seekGraceUntilMs = 0;
       }
       set({
         player: snap,
-        ...(trackChanged ? { lyrics: null, lyricsLoading: false, seekPreviewSecs: null } : {}),
+        ...(trackChanged && !alreadyAutoLoaded
+          ? { lyrics: null, lyricsLoading: false, seekPreviewSecs: null }
+          : trackChanged
+            ? { seekPreviewSecs: null }
+            : {}),
       });
-      if (trackChanged && nextId) {
+      if (trackChanged && nextId && !alreadyAutoLoaded) {
         void get().loadLyrics();
+      }
+      if (trackChanged && nextId) {
         void get().refreshPrivacyStats();
       }
     } catch (err) {
@@ -908,20 +932,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   playPrev: async () => {
     const prevId = get().player.current_track?.video_id;
+    const lyricsSeqBefore = lyricsRequestSeq;
     try {
       const snap = await bragiApi.playPreviousTrack();
       const nextId = snap.current_track?.video_id;
       const trackChanged = prevId !== nextId;
-      if (trackChanged) {
+      const alreadyAutoLoaded =
+        Boolean(nextId) &&
+        lastAutoLyricsVideoId === nextId &&
+        lyricsRequestSeq > lyricsSeqBefore;
+      if (trackChanged && !alreadyAutoLoaded) {
         lyricsRequestSeq += 1;
+        lastAutoLyricsVideoId = null;
         seekGraceUntilMs = 0;
       }
       set({
         player: snap,
-        ...(trackChanged ? { lyrics: null, lyricsLoading: false, seekPreviewSecs: null } : {}),
+        ...(trackChanged && !alreadyAutoLoaded
+          ? { lyrics: null, lyricsLoading: false, seekPreviewSecs: null }
+          : trackChanged
+            ? { seekPreviewSecs: null }
+            : {}),
       });
-      if (trackChanged && nextId) {
+      if (trackChanged && nextId && !alreadyAutoLoaded) {
         void get().loadLyrics();
+      }
+      if (trackChanged && nextId) {
         void get().refreshPrivacyStats();
       }
     } catch (err) {
@@ -987,8 +1023,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   switchQuality: async (pref) => {
-    const snap = await bragiApi.switchAudioQuality(pref);
-    set({ player: snap });
+    try {
+      const snap = await bragiApi.switchAudioQuality(pref);
+      set({ player: snap });
+    } catch (err) {
+      set({
+        homeSyncError:
+          err instanceof Error
+            ? err.message
+            : typeof err === 'string'
+              ? err
+              : 'Could not switch audio quality.',
+      });
+    }
   },
 
   toggleShuffle: async () => {
@@ -1004,10 +1051,27 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   updateConfig: async (next) => {
+    const prev = get().config;
     document.documentElement.dataset.theme = next.appearance.theme;
     set({ config: next });
-    const saved = await bragiApi.updateConfig(next);
-    set({ config: saved });
+    try {
+      const saved = await bragiApi.updateConfig(next);
+      document.documentElement.dataset.theme = saved.appearance.theme;
+      set({ config: saved });
+    } catch (err) {
+      if (prev) {
+        document.documentElement.dataset.theme = prev.appearance.theme;
+      }
+      set({
+        config: prev,
+        homeSyncError:
+          err instanceof Error
+            ? err.message
+            : typeof err === 'string'
+              ? err
+              : 'Could not save settings.',
+      });
+    }
   },
 
   updateEqualizer: async (eq) => {
@@ -1022,6 +1086,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const { player } = get();
     const track = player.current_track;
     if (!track) return;
+    if (forcedProvider === null) {
+      lastAutoLyricsVideoId = track.video_id;
+    }
     const durationSecs = Math.round(
       Math.max(player.duration_secs || 0, track.duration_secs || 0),
     );
