@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_SINGLE_TRACK_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INITIAL_DOWNLOAD_PREALLOC_BYTES: u64 = 256 * 1024;
 const CACHE_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const INDEX_FILE_NAME: &str = "index.json";
@@ -697,7 +698,8 @@ impl AudioCache {
 
         let initial_cap = resp_content_len
             .unwrap_or(stream.content_length)
-            .min(max_allowed) as usize;
+            .min(max_allowed)
+            .min(MAX_INITIAL_DOWNLOAD_PREALLOC_BYTES) as usize;
         let mut buf = Vec::with_capacity(initial_cap);
 
         loop {

@@ -693,11 +693,22 @@ fn apply_repeat_shuffle_state(
     shuffle: Option<bool>,
 ) {
     if let Some(r) = repeat_mode {
-        ps.repeat_mode = r;
+        let normalized = r.trim().to_ascii_lowercase();
+        if matches!(normalized.as_str(), "off" | "all" | "one") {
+            ps.repeat_mode = normalized;
+        }
     }
     if let Some(s) = shuffle {
         ps.shuffle = s;
     }
+}
+
+fn sanitize_undo_sponsor_skip(uuid: String, from_secs: f64) -> Option<(String, f64)> {
+    let trimmed = uuid.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || !from_secs.is_finite() || from_secs < 0.0 {
+        return None;
+    }
+    Some((trimmed.to_string(), from_secs))
 }
 
 fn apply_enqueue_track(ps: &mut PlayerStateSnapshot, track: TrackItem, play_next: bool) {
@@ -1970,10 +1981,12 @@ pub fn step_precise_volume(
 
 #[tauri::command]
 pub fn undo_sponsor_skip(state: State<'_, SharedAppState>, uuid: String, from_secs: f64) {
-    state.audio.send(AudioCommand::UndoSponsorSkip {
-        uuid,
-        seek_to_secs: from_secs,
-    });
+    if let Some((clean_uuid, clean_secs)) = sanitize_undo_sponsor_skip(uuid, from_secs) {
+        state.audio.send(AudioCommand::UndoSponsorSkip {
+            uuid: clean_uuid,
+            seek_to_secs: clean_secs,
+        });
+    }
 }
 
 #[tauri::command]
@@ -2832,5 +2845,31 @@ mod tests {
             }
             _ => panic!("expected PlayPrepared at 0.0s"),
         }
+    }
+
+    #[test]
+    fn repeat_mode_and_undo_sponsor_skip_reject_invalid_inputs() {
+        let mut ps = PlayerStateSnapshot {
+            repeat_mode: "all".into(),
+            ..Default::default()
+        };
+        apply_repeat_shuffle_state(&mut ps, Some("  ONE ".into()), None);
+        assert_eq!(ps.repeat_mode, "one");
+
+        // Invalid repeat_mode strings are ignored without clobbering existing mode
+        apply_repeat_shuffle_state(&mut ps, Some("infinite".into()), None);
+        assert_eq!(ps.repeat_mode, "one");
+        apply_repeat_shuffle_state(&mut ps, Some(String::new()), None);
+        assert_eq!(ps.repeat_mode, "one");
+
+        assert_eq!(
+            super::sanitize_undo_sponsor_skip("  seg-123 ".into(), 12.5),
+            Some(("seg-123".into(), 12.5))
+        );
+        assert!(super::sanitize_undo_sponsor_skip(String::new(), 12.5).is_none());
+        assert!(super::sanitize_undo_sponsor_skip("x".repeat(129), 12.5).is_none());
+        assert!(super::sanitize_undo_sponsor_skip("seg-1".into(), -0.1).is_none());
+        assert!(super::sanitize_undo_sponsor_skip("seg-1".into(), f64::NAN).is_none());
+        assert!(super::sanitize_undo_sponsor_skip("seg-1".into(), f64::INFINITY).is_none());
     }
 }
