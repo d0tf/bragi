@@ -495,7 +495,7 @@ fn capture_window_geometry(win: &tauri::WebviewWindow, state: &SharedAppState) {
     }
 }
 
-fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
+pub fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
     state.window_visible.store(false, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("main") {
         capture_window_geometry(&win, state);
@@ -657,11 +657,50 @@ async fn park_dead_main_window_in_tray(app: AppHandle, state: SharedAppState) {
     }
 }
 
+/// Hint WebView2 to run with its low-memory target level (`ICoreWebView2_19`).
+pub fn apply_low_memory_webview_settings(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_19,
+        };
+        use windows::core::Interface;
+
+        let res = win.with_webview(|wv| unsafe {
+            let Ok(core) = wv.controller().CoreWebView2() else {
+                return;
+            };
+            match core.cast::<ICoreWebView2_19>() {
+                Ok(wv19) => {
+                    if let Err(err) =
+                        wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW)
+                    {
+                        tracing::warn!("SetMemoryUsageTargetLevel(LOW) failed: {err}");
+                    } else {
+                        tracing::info!("Applied WebView2 MemoryUsageTargetLevel::Low");
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "WebView2 runtime lacks ICoreWebView2_19 low-memory API ({err}); continuing normally"
+                    );
+                }
+            }
+        });
+        if let Err(err) = res {
+            tracing::warn!("Failed to schedule WebView2 low-memory configuration: {err}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = win;
+}
+
 pub fn attach_main_window_lifecycle(
     app: AppHandle,
     win: tauri::WebviewWindow,
     state: SharedAppState,
 ) {
+    apply_low_memory_webview_settings(&win);
     attach_webview_process_failed_recovery(app.clone(), &win, state.clone());
     let win_clone = win.clone();
     win.on_window_event(move |event| match event {

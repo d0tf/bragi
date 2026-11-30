@@ -389,7 +389,7 @@ impl Default for GeneralConfig {
             start_at_login: false,
             resume_last_session: true,
             auto_discover_radio: true,
-            unload_webview_in_tray: false,
+            unload_webview_in_tray: true,
             loudness_normalization: false,
             audio_output_device: None,
         }
@@ -686,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn general_config_unload_webview_in_tray_defaults_false_and_roundtrips() {
+    fn general_config_unload_webview_in_tray_defaults_true_and_roundtrips() {
         let dir = make_temp_dir("unload-webview-tray");
         let cfg_path = dir.join("config.json");
 
@@ -694,16 +694,16 @@ mod tests {
         atomic_write_file(&cfg_path, legacy_json.as_bytes()).expect("write legacy config");
 
         let loaded_legacy = AppConfig::load_from_file(&cfg_path);
-        assert!(!loaded_legacy.general.unload_webview_in_tray);
+        assert!(loaded_legacy.general.unload_webview_in_tray);
 
-        let mut enabled_cfg = loaded_legacy;
-        enabled_cfg.general.unload_webview_in_tray = true;
-        enabled_cfg
+        let mut disabled_cfg = loaded_legacy;
+        disabled_cfg.general.unload_webview_in_tray = false;
+        disabled_cfg
             .save_to_file(&cfg_path)
-            .expect("save enabled config");
+            .expect("save disabled config");
 
         let reloaded = AppConfig::load_from_file(&cfg_path);
-        assert!(reloaded.general.unload_webview_in_tray);
+        assert!(!reloaded.general.unload_webview_in_tray);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
