@@ -344,6 +344,40 @@ describe('eqPresets', () => {
       expect(elapsedMs).toBeLessThan(50);
     });
 
+    it('rejects 65k-digit ReDoS payloads in Preamp and Filter parameters in under 50 ms while accepting valid numeric formats', () => {
+      const preampDigitsPayload = `Preamp: ${'1'.repeat(65000)}x\nFilter 1: ON PK Fc 1000 Hz Gain 0 dB Q 1`;
+      const preampStart = performance.now();
+      const preampResult = parseAutoEqText(preampDigitsPayload);
+      const preampElapsedMs = performance.now() - preampStart;
+
+      expect(preampResult.ok).toBe(false);
+      expect(preampElapsedMs).toBeLessThan(50);
+
+      const filterDigitsPayload = `Filter 1: ON PK Fc ${'1'.repeat(65000)}x Hz Gain 0 dB Q 1`;
+      const filterStart = performance.now();
+      const filterResult = parseAutoEqText(filterDigitsPayload);
+      const filterElapsedMs = performance.now() - filterStart;
+
+      expect(filterResult.ok).toBe(false);
+      expect(filterElapsedMs).toBeLessThan(50);
+
+      const validFormats = parseAutoEqText(
+        [
+          'Preamp: -.5 dB',
+          'Filter 1: ON PK Fc 1000 Hz Gain .5 dB Q 1',
+          'Filter 2: ON PK Fc 500. Hz Gain +2.5e-1 dB Q 1',
+          'Filter 3: ON PK Fc 1.25e3 Hz Gain 0 dB Q 1',
+        ].join('\n'),
+      );
+      expect(validFormats.ok).toBe(true);
+      if (validFormats.ok) {
+        expect(validFormats.preset.preamp_db).toBe(-0.5);
+        expect(validFormats.preset.bands.find((b) => b.freq_hz === 1000)?.gain_db).toBe(0.5);
+        expect(validFormats.preset.bands.find((b) => b.freq_hz === 500)?.gain_db).toBe(0.25);
+        expect(validFormats.preset.bands.find((b) => b.freq_hz === 1250)?.gain_db).toBe(0);
+      }
+    });
+
     it('normalizes negative zero (-0) to +0 in parsed preamp and band values', () => {
       const txtResult = parseAutoEqText('Preamp: -0 dB\nFilter 1: ON PK Fc 1000 Hz Gain -0 dB Q 1');
       expect(txtResult.ok).toBe(true);
