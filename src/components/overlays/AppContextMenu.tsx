@@ -92,6 +92,7 @@ export function AppContextMenu() {
   const removeFromQueue = useAppStore((s) => s.removeFromQueue);
   const copyShareLink = useAppStore((s) => s.copyShareLink);
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
+  const refreshCurrentView = useAppStore((s) => s.refreshCurrentView);
 
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
@@ -373,7 +374,7 @@ export function AppContextMenu() {
         label: 'Refresh',
         shortcut: 'Ctrl+R',
         icon: <RefreshCw size={14} strokeWidth={1.75} />,
-        onSelect: () => window.location.reload(),
+        onSelect: () => void refreshCurrentView(),
       },
     ]);
 

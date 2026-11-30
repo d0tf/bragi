@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Play, Share2, Shuffle } from 'lucide-react';
 import {
   Button,
@@ -8,11 +8,13 @@ import {
   MediaCard,
   MediaCover,
   Mono,
+  SearchField,
   Text,
   TrackListHeader,
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
+import { filterTracksWithIndex } from '@/lib/filter';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { buildCleanCollectionShareUrl, type ShareCollectionKind } from '@/lib/share';
 import { cleanArtistName, formatCompactCount, upgradeArtworkUrl } from '@/lib/tauri';
@@ -36,12 +38,21 @@ export function CollectionPage() {
 
   const [showAllSongs, setShowAllSongs] = useState(false);
   const [bioExpanded, setBioExpanded] = useState(false);
+  const [trackQuery, setTrackQuery] = useState('');
   const pageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setShowAllSongs(false);
     setBioExpanded(false);
+    setTrackQuery('');
   }, [activeCollection?.id, activeCollection?.kind]);
+
+  const trimmedTrackQuery = trackQuery.trim();
+  const hasTrackQuery = trimmedTrackQuery.length > 0;
+  const filteredTracks = useMemo(
+    () => filterTracksWithIndex(activeCollection?.tracks ?? [], trimmedTrackQuery),
+    [activeCollection?.tracks, trimmedTrackQuery],
+  );
 
   useGSAP(
     () => {
@@ -103,10 +114,11 @@ export function CollectionPage() {
   const hasAlbumsColumn = activeCollection.tracks.some((t) => Boolean(t.album?.trim()));
 
   const visibleTracks =
-    isArtist && !showAllSongs
-      ? activeCollection.tracks.slice(0, ARTIST_INITIAL_TRACKS)
-      : activeCollection.tracks;
-  const canExpandSongs = isArtist && activeCollection.tracks.length > ARTIST_INITIAL_TRACKS;
+    isArtist && !showAllSongs && !hasTrackQuery
+      ? filteredTracks.slice(0, ARTIST_INITIAL_TRACKS)
+      : filteredTracks;
+  const canExpandSongs =
+    isArtist && !hasTrackQuery && activeCollection.tracks.length > ARTIST_INITIAL_TRACKS;
 
   const subscriberLabel = formatCompactCount(activeCollection.subscriber_count);
   const metaParts: string[] = [];
@@ -248,9 +260,25 @@ export function CollectionPage() {
       {/* Top Songs / Tracklist */}
       {activeCollection.tracks.length > 0 && (
         <section data-animate-section className="space-y-3">
-          {isArtist && (
-            <div className="flex items-end justify-between gap-4">
-              <Heading level={2}>Top songs</Heading>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Heading level={2}>{isArtist ? 'Top songs' : 'Tracks'}</Heading>
+              {hasTrackQuery && (
+                <Mono tone="muted">
+                  {filteredTracks.length} / {activeCollection.tracks.length}
+                </Mono>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+              <SearchField
+                compact
+                value={trackQuery}
+                onChange={(e) => setTrackQuery(e.target.value)}
+                onClear={() => setTrackQuery('')}
+                placeholder="Filter tracks..."
+                aria-label="Filter tracks"
+                containerClassName="w-full sm:w-64"
+              />
               {canExpandSongs && (
                 <Button
                   variant="ghost"
@@ -263,31 +291,46 @@ export function CollectionPage() {
                 </Button>
               )}
             </div>
-          )}
+          </div>
 
           <Card padding="sm" className="@container space-y-0.5">
-            <TrackListHeader showAlbum={hasAlbumsColumn} showDuration={hasDurations} />
-            {visibleTracks.map((track, idx) => {
-              const isCurrent = currentVideoId === track.video_id;
-              return (
-                <TrackRow
-                  key={`${track.video_id}-${idx}`}
-                  index={idx}
-                  title={track.title}
-                  artist={cleanArtistName(track.artist) || track.artist}
-                  album={track.album}
-                  durationSecs={track.duration_secs}
-                  thumbnailUrl={track.thumbnail_url}
-                  playing={isCurrent}
-                  paused={!isPlaying}
-                  showAlbum={hasAlbumsColumn}
-                  showDuration={hasDurations}
-                  onClick={() => void playTrack(track, activeCollection.tracks, idx)}
-                  onArtistClick={() => void openArtist(track.artist, track.artist_id)}
-                  onContextMenu={() => setContextMenuTarget({ track })}
-                />
-              );
-            })}
+            {visibleTracks.length === 0 ? (
+              <div className="py-10 flex flex-col items-center gap-2.5 text-center">
+                <Text size="sm" tone="secondary">
+                  No matching tracks for &ldquo;{trimmedTrackQuery}&rdquo;
+                </Text>
+                <Button variant="ghost" size="sm" onClick={() => setTrackQuery('')}>
+                  Clear filter
+                </Button>
+              </div>
+            ) : (
+              <>
+                <TrackListHeader showAlbum={hasAlbumsColumn} showDuration={hasDurations} />
+                {visibleTracks.map(({ track, originalIndex }) => {
+                  const isCurrent = currentVideoId === track.video_id;
+                  return (
+                    <TrackRow
+                      key={`${track.video_id}-${originalIndex}`}
+                      index={originalIndex}
+                      title={track.title}
+                      artist={cleanArtistName(track.artist) || track.artist}
+                      album={track.album}
+                      durationSecs={track.duration_secs}
+                      thumbnailUrl={track.thumbnail_url}
+                      playing={isCurrent}
+                      paused={!isPlaying}
+                      showAlbum={hasAlbumsColumn}
+                      showDuration={hasDurations}
+                      onClick={() =>
+                        void playTrack(track, activeCollection.tracks, originalIndex)
+                      }
+                      onArtistClick={() => void openArtist(track.artist, track.artist_id)}
+                      onContextMenu={() => setContextMenuTarget({ track })}
+                    />
+                  );
+                })}
+              </>
+            )}
           </Card>
         </section>
       )}

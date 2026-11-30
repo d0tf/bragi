@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import {
   LogIn,
   RefreshCw,
@@ -12,16 +12,21 @@ import {
   Chip,
   Heading,
   MediaCard,
+  Mono,
+  SearchField,
   Text,
   TrackListHeader,
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
+import { filterShelfItems, filterTracksWithIndex, type IndexedTrack } from '@/lib/filter';
 import { cleanArtistName } from '@/lib/tauri';
-import { useAppStore } from '@/stores/appStore';
+import {
+  useAppStore,
+  type LibraryFilter,
+  type LibrarySection,
+} from '@/stores/appStore';
 import type { TrackItem } from '@/types/bragi';
-
-type LibraryFilter = 'all' | 'playlists' | 'liked' | 'history';
 
 export function LibraryPage() {
   const auth = useAppStore((s) => s.auth);
@@ -29,13 +34,17 @@ export function LibraryPage() {
   const isPlaying = useAppStore((s) => s.player.is_playing);
   const data = useAppStore((s) => s.libraryData);
   const loading = useAppStore((s) => s.libraryLoading);
+  const filter = useAppStore((s) => s.libraryFilter);
+  const searchQuery = useAppStore((s) => s.librarySearchQuery);
+  const visibleCounts = useAppStore((s) => s.libraryVisibleCounts);
+  const setFilter = useAppStore((s) => s.setLibraryFilter);
+  const setSearchQuery = useAppStore((s) => s.setLibrarySearchQuery);
+  const expandLibrarySection = useAppStore((s) => s.expandLibrarySection);
   const loadLibrary = useAppStore((s) => s.loadLibrary);
   const setAuthModalOpen = useAppStore((s) => s.setAuthModalOpen);
   const playTrack = useAppStore((s) => s.playTrack);
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
-
-  const [filter, setFilter] = useState<LibraryFilter>('all');
 
   useEffect(() => {
     void loadLibrary(false);
@@ -51,6 +60,26 @@ export function LibraryPage() {
     void playTrack(copy[0], copy, 0);
   };
 
+  const trimmedQuery = searchQuery.trim();
+  const hasQuery = trimmedQuery.length > 0;
+
+  const filteredPlaylists = useMemo(
+    () => filterShelfItems(data?.playlists ?? [], trimmedQuery),
+    [data?.playlists, trimmedQuery],
+  );
+  const filteredLiked = useMemo(
+    () => filterTracksWithIndex(data?.liked_tracks ?? [], trimmedQuery),
+    [data?.liked_tracks, trimmedQuery],
+  );
+  const filteredHistory = useMemo(
+    () => filterTracksWithIndex(data?.history ?? [], trimmedQuery),
+    [data?.history, trimmedQuery],
+  );
+  const filteredRecent = useMemo(
+    () => filterTracksWithIndex(data?.local_recent ?? [], trimmedQuery),
+    [data?.local_recent, trimmedQuery],
+  );
+
   const historyTotal = (data?.history.length ?? 0) + (data?.local_recent.length ?? 0);
   const tabs: { id: LibraryFilter; label: string; count?: number }[] = [
     { id: 'all', label: 'All' },
@@ -58,6 +87,27 @@ export function LibraryPage() {
     { id: 'liked', label: 'Liked songs', count: data?.liked_tracks.length ?? 0 },
     { id: 'history', label: 'History', count: historyTotal },
   ];
+
+  const searchPlaceholder =
+    filter === 'playlists'
+      ? 'Filter playlists...'
+      : filter === 'liked'
+        ? 'Filter liked songs...'
+        : filter === 'history'
+          ? 'Filter history...'
+          : 'Filter library...';
+
+  const showPlaylists =
+    (filter === 'all' || filter === 'playlists') && filteredPlaylists.length > 0;
+  const showLiked =
+    (filter === 'all' || filter === 'liked') && filteredLiked.length > 0;
+  const showHistory =
+    (filter === 'all' || filter === 'history') && filteredHistory.length > 0;
+  const showRecent =
+    (filter === 'all' || filter === 'history') &&
+    (filteredRecent.length > 0 || (!hasQuery && (!data || data.local_recent.length === 0)));
+  const noSearchMatches =
+    hasQuery && !showPlaylists && !showLiked && !showHistory && filteredRecent.length === 0;
 
   return (
     <div className="p-8 max-w-[1280px] mx-auto space-y-6 pb-12">
@@ -87,18 +137,29 @@ export function LibraryPage() {
           </Button>
         </div>
 
-        {/* Neutral filter chips — selected inverts to ink-primary, never crimson */}
-        <div className="relative z-10 flex flex-wrap items-center gap-2">
-          {tabs.map((t) => (
-            <Chip
-              key={t.id}
-              selected={filter === t.id}
-              count={t.count && t.count > 0 ? t.count : undefined}
-              onClick={() => setFilter(t.id)}
-            >
-              {t.label}
-            </Chip>
-          ))}
+        {/* Neutral filter chips + inline search filter */}
+        <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {tabs.map((t) => (
+              <Chip
+                key={t.id}
+                selected={filter === t.id}
+                count={t.count && t.count > 0 ? t.count : undefined}
+                onClick={() => setFilter(t.id)}
+              >
+                {t.label}
+              </Chip>
+            ))}
+          </div>
+          <SearchField
+            compact
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onClear={() => setSearchQuery('')}
+            placeholder={searchPlaceholder}
+            aria-label={searchPlaceholder}
+            containerClassName="w-full sm:w-64"
+          />
         </div>
       </div>
 
@@ -138,13 +199,32 @@ export function LibraryPage() {
             Loading library...
           </Text>
         </div>
+      ) : noSearchMatches ? (
+        <Card padding="lg" className="py-12 flex flex-col items-center gap-3 text-center">
+          <Text size="md" tone="primary" weight="medium">
+            No matching items for &ldquo;{trimmedQuery}&rdquo;
+          </Text>
+          <Text size="sm" tone="secondary">
+            Try a different title, artist, album, or playlist name.
+          </Text>
+          <Button variant="secondary" size="sm" onClick={() => setSearchQuery('')}>
+            Clear filter
+          </Button>
+        </Card>
       ) : (
         <div className="space-y-8">
-          {(filter === 'all' || filter === 'playlists') && data && data.playlists.length > 0 && (
+          {showPlaylists && (
             <section className="space-y-4">
-              <Heading level={2}>Saved playlists</Heading>
+              <div className="flex items-center gap-2.5">
+                <Heading level={2}>Saved playlists</Heading>
+                {hasQuery && data && (
+                  <Mono tone="muted">
+                    {filteredPlaylists.length} / {data.playlists.length}
+                  </Mono>
+                )}
+              </div>
               <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-4">
-                {data.playlists.map((pl) => (
+                {filteredPlaylists.map((pl) => (
                   <MediaCard
                     key={pl.id}
                     title={pl.title}
@@ -162,15 +242,27 @@ export function LibraryPage() {
             </section>
           )}
 
-          {(filter === 'all' || filter === 'liked') && data && data.liked_tracks.length > 0 && (
+          {showLiked && data && (
             <section className="space-y-3">
               <div className="flex items-center justify-between gap-3">
-                <Heading level={2}>Liked songs</Heading>
+                <div className="flex items-center gap-2.5">
+                  <Heading level={2}>Liked songs</Heading>
+                  {hasQuery && (
+                    <Mono tone="muted">
+                      {filteredLiked.length} / {data.liked_tracks.length}
+                    </Mono>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
                   <Button
                     variant="primary"
                     size="sm"
-                    onClick={() => void playTrack(data.liked_tracks[0], data.liked_tracks, 0)}
+                    onClick={() => {
+                      const list = hasQuery
+                        ? filteredLiked.map((item) => item.track)
+                        : data.liked_tracks;
+                      if (list.length > 0) void playTrack(list[0], list, 0);
+                    }}
                   >
                     <Play size={13} fill="currentColor" strokeWidth={0} />
                     Play all
@@ -178,7 +270,11 @@ export function LibraryPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => playShuffled(data.liked_tracks)}
+                    onClick={() =>
+                      playShuffled(
+                        hasQuery ? filteredLiked.map((item) => item.track) : data.liked_tracks,
+                      )
+                    }
                   >
                     <Shuffle size={14} strokeWidth={1.75} />
                     Shuffle
@@ -186,24 +282,40 @@ export function LibraryPage() {
                 </div>
               </div>
               <TrackTableCard
-                tracks={filter === 'all' ? data.liked_tracks.slice(0, 12) : data.liked_tracks}
+                items={
+                  filter === 'all' && !hasQuery ? filteredLiked.slice(0, 12) : filteredLiked
+                }
+                visibleCount={visibleCounts.liked}
+                onShowMore={() => expandLibrarySection('liked', 100)}
                 currentVideoId={currentVideoId}
                 isPlaying={isPlaying}
-                onSelect={(t, idx) => void playTrack(t, data.liked_tracks, idx)}
+                onSelect={(t, originalIdx) => void playTrack(t, data.liked_tracks, originalIdx)}
                 onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
               />
             </section>
           )}
 
-          {(filter === 'all' || filter === 'history') && data && data.history.length > 0 && (
+          {showHistory && data && (
             <section className="space-y-3">
               <div className="flex items-center justify-between gap-3">
-                <Heading level={2}>Account history</Heading>
+                <div className="flex items-center gap-2.5">
+                  <Heading level={2}>Account history</Heading>
+                  {hasQuery && (
+                    <Mono tone="muted">
+                      {filteredHistory.length} / {data.history.length}
+                    </Mono>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={() => void playTrack(data.history[0], data.history, 0)}
+                    onClick={() => {
+                      const list = hasQuery
+                        ? filteredHistory.map((item) => item.track)
+                        : data.history;
+                      if (list.length > 0) void playTrack(list[0], list, 0);
+                    }}
                   >
                     <Play size={13} fill="currentColor" strokeWidth={0} />
                     Play all
@@ -211,7 +323,11 @@ export function LibraryPage() {
                   <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => playShuffled(data.history)}
+                    onClick={() =>
+                      playShuffled(
+                        hasQuery ? filteredHistory.map((item) => item.track) : data.history,
+                      )
+                    }
                   >
                     <Shuffle size={14} strokeWidth={1.75} />
                     Shuffle
@@ -219,19 +335,30 @@ export function LibraryPage() {
                 </div>
               </div>
               <TrackTableCard
-                tracks={filter === 'all' ? data.history.slice(0, 12) : data.history}
+                items={
+                  filter === 'all' && !hasQuery ? filteredHistory.slice(0, 12) : filteredHistory
+                }
+                visibleCount={visibleCounts.history}
+                onShowMore={() => expandLibrarySection('history', 100)}
                 currentVideoId={currentVideoId}
                 isPlaying={isPlaying}
-                onSelect={(t, idx) => void playTrack(t, data.history, idx)}
+                onSelect={(t, originalIdx) => void playTrack(t, data.history, originalIdx)}
                 onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
               />
             </section>
           )}
 
-          {(filter === 'all' || filter === 'history') && (
+          {showRecent && (
             <section className="space-y-3">
-              <Heading level={2}>Recently played on this device</Heading>
-              {!data || data.local_recent.length === 0 ? (
+              <div className="flex items-center gap-2.5">
+                <Heading level={2}>Recently played on this device</Heading>
+                {hasQuery && data && (
+                  <Mono tone="muted">
+                    {filteredRecent.length} / {data.local_recent.length}
+                  </Mono>
+                )}
+              </div>
+              {!data || filteredRecent.length === 0 ? (
                 <Card padding="lg" className="py-10 text-center">
                   <Text size="sm" tone="secondary">
                     Tracks you play in Bragi appear here automatically.
@@ -239,10 +366,12 @@ export function LibraryPage() {
                 </Card>
               ) : (
                 <TrackTableCard
-                  tracks={data.local_recent}
+                  items={filteredRecent}
+                  visibleCount={visibleCounts.recent}
+                  onShowMore={() => expandLibrarySection('recent', 100)}
                   currentVideoId={currentVideoId}
                   isPlaying={isPlaying}
-                  onSelect={(t, idx) => void playTrack(t, data.local_recent, idx)}
+                  onSelect={(t, originalIdx) => void playTrack(t, data.local_recent, originalIdx)}
                   onArtistClick={(t) => void openArtist(t.artist, t.artist_id)}
                 />
               )}
@@ -255,37 +384,35 @@ export function LibraryPage() {
 }
 
 function TrackTableCard({
-  tracks,
+  items,
+  visibleCount,
+  onShowMore,
   currentVideoId,
   isPlaying,
   onSelect,
   onArtistClick,
 }: {
-  tracks: TrackItem[];
+  items: IndexedTrack[];
+  visibleCount: number;
+  onShowMore: () => void;
   currentVideoId: string | null;
   isPlaying: boolean;
-  onSelect: (track: TrackItem, index: number) => void;
+  onSelect: (track: TrackItem, originalIndex: number) => void;
   onArtistClick: (track: TrackItem) => void;
 }) {
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
-  const [visibleCount, setVisibleCount] = useState(60);
-
-  useEffect(() => {
-    setVisibleCount(60);
-  }, [tracks]);
-
-  const visible = tracks.slice(0, visibleCount);
-  const remaining = tracks.length - visible.length;
+  const visible = items.slice(0, visibleCount);
+  const remaining = items.length - visible.length;
 
   return (
     <Card padding="sm" className="@container space-y-0.5">
       <TrackListHeader />
-      {visible.map((t, idx) => {
+      {visible.map(({ track: t, originalIndex }) => {
         const isCurrent = currentVideoId === t.video_id;
         return (
           <TrackRow
-            key={`${t.video_id}-${idx}`}
-            index={idx}
+            key={`${t.video_id}-${originalIndex}`}
+            index={originalIndex}
             title={t.title}
             artist={cleanArtistName(t.artist) || t.artist}
             album={t.album}
@@ -294,7 +421,7 @@ function TrackTableCard({
             playing={isCurrent}
             paused={!isPlaying}
             style={{ contentVisibility: 'auto', containIntrinsicSize: '56px' }}
-            onClick={() => onSelect(t, idx)}
+            onClick={() => onSelect(t, originalIndex)}
             onArtistClick={() => onArtistClick(t)}
             onContextMenu={() => setContextMenuTarget({ track: t })}
           />
@@ -302,11 +429,7 @@ function TrackTableCard({
       })}
       {remaining > 0 && (
         <div className="pt-2 pb-1 flex justify-center">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setVisibleCount((c) => c + 100)}
-          >
+          <Button variant="ghost" size="sm" onClick={onShowMore}>
             Show {Math.min(100, remaining)} more ({remaining} remaining)
           </Button>
         </div>
@@ -314,3 +437,5 @@ function TrackTableCard({
     </Card>
   );
 }
+
+export type { LibrarySection };

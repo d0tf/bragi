@@ -559,11 +559,16 @@ pub async fn resolve_ambient_video(
 }
 
 #[tauri::command]
-pub async fn get_library_data(state: State<'_, SharedAppState>) -> Result<LibraryData, String> {
+pub async fn get_library_data(
+    state: State<'_, SharedAppState>,
+    force: Option<bool>,
+) -> Result<LibraryData, String> {
     let local_recent = state.local_recent.lock().clone();
-    if let Some(mut cached) = state.fetch_cache.lock().get_library() {
-        cached.local_recent = local_recent;
-        return Ok(cached);
+    if !force.unwrap_or(false) {
+        if let Some(mut cached) = state.fetch_cache.lock().get_library() {
+            cached.local_recent = local_recent;
+            return Ok(cached);
+        }
     }
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let ytm_cookie = state.auth.get_ytm_cookie().await;

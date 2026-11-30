@@ -9,6 +9,8 @@ import {
   Music,
   Heart,
   Share2,
+  Play,
+  Pause,
 } from 'lucide-react';
 import {
   Badge,
@@ -548,7 +550,13 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
             isCover ? 'max-w-[380px] space-y-6' : 'max-w-[320px] space-y-5'
           }`}
         >
-          <div className={`w-full ${isCover ? 'max-w-[360px]' : 'max-w-[320px]'}`}>
+          <button
+            type="button"
+            aria-label={player.is_playing ? 'Pause' : 'Play'}
+            title={player.is_playing ? 'Pause' : 'Play'}
+            onClick={() => void togglePlayPause()}
+            className={`group relative block w-full ${isCover ? 'max-w-[360px]' : 'max-w-[320px]'} rounded-xl cursor-pointer bragi-pressable focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-accent`}
+          >
             <MediaCover
               src={highResCover}
               fallbackSrc={track.thumbnail_url}
@@ -557,7 +565,23 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
               loading="eager"
               className="w-full aspect-square rounded-xl bragi-floating"
             />
-          </div>
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-0 rounded-xl flex items-center justify-center transition-opacity duration-200 ${
+                player.is_playing
+                  ? 'bg-bg-deep/30 opacity-0 group-hover:opacity-100'
+                  : 'bg-bg-deep/40 opacity-100'
+              }`}
+            >
+              <span className="h-14 w-14 rounded-full bg-bg-card/85 text-ink-primary bragi-floating flex items-center justify-center backdrop-blur-sm">
+                {player.is_playing ? (
+                  <Pause size={24} fill="currentColor" strokeWidth={0} />
+                ) : (
+                  <Play size={24} fill="currentColor" strokeWidth={0} className="translate-x-0.5" />
+                )}
+              </span>
+            </span>
+          </button>
 
           <div className="w-full flex items-start justify-between gap-2.5">
             <div className="min-w-0 flex-1 space-y-1">
@@ -793,6 +817,12 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
                     }}
                     className="relative block w-full text-left transition-[transform,opacity] duration-250 ease-[var(--ease-out)] hover:opacity-100 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent rounded-md py-1.5"
                   >
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute -left-5 top-2.5 bottom-2.5 w-[3px] rounded-full bg-accent transition-[opacity,transform] duration-250 ease-[var(--ease-out)] ${
+                        isActive ? 'opacity-100 scale-y-100' : 'opacity-0 scale-y-50'
+                      }`}
+                    />
                     <div className="flex items-baseline gap-4">
                       {showTimeCodes && (
                         <Mono tone="muted" className="shrink-0">

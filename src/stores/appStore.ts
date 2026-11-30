@@ -21,6 +21,8 @@ import type {
 
 export type NavTab = 'home' | 'search' | 'library' | 'equalizer' | 'settings';
 export type StageMode = 'cover' | 'lyrics';
+export type LibraryFilter = 'all' | 'playlists' | 'liked' | 'history';
+export type LibrarySection = 'liked' | 'history' | 'recent';
 
 export interface NavEntry {
   activeTab: NavTab;
@@ -58,6 +60,9 @@ interface AppStore {
 
   libraryData: LibraryData | null;
   libraryLoading: boolean;
+  libraryFilter: LibraryFilter;
+  librarySearchQuery: string;
+  libraryVisibleCounts: Record<LibrarySection, number>;
 
   searchQuery: string;
   recentSearches: string[];
@@ -92,6 +97,11 @@ interface AppStore {
   removeRecentSearch: (query: string) => void;
   clearRecentSearches: () => void;
   dismissHomeSyncError: () => void;
+
+  setLibraryFilter: (filter: LibraryFilter) => void;
+  setLibrarySearchQuery: (query: string) => void;
+  expandLibrarySection: (section: LibrarySection, step?: number) => void;
+  refreshCurrentView: () => Promise<void>;
 
   loadHome: (force?: boolean) => Promise<void>;
   loadLibrary: (force?: boolean) => Promise<void>;
@@ -304,6 +314,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   libraryData: null,
   libraryLoading: false,
+  libraryFilter: 'all',
+  librarySearchQuery: '',
+  libraryVisibleCounts: { liked: 60, history: 60, recent: 60 },
 
   searchQuery: '',
   recentSearches: readStoredRecentSearches(),
@@ -575,6 +588,55 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   dismissHomeSyncError: () => set({ homeSyncError: null }),
 
+  setLibraryFilter: (libraryFilter) => set({ libraryFilter }),
+  setLibrarySearchQuery: (librarySearchQuery) => set({ librarySearchQuery }),
+  expandLibrarySection: (section, step = 100) =>
+    set((s) => ({
+      libraryVisibleCounts: {
+        ...s.libraryVisibleCounts,
+        [section]: s.libraryVisibleCounts[section] + step,
+      },
+    })),
+
+  refreshCurrentView: async () => {
+    const state = get();
+    if (state.lyricsOpen && state.player.current_track) {
+      await state.loadLyrics(state.lyrics?.provider ?? null);
+      return;
+    }
+    if (state.activeCollection) {
+      await state.openCollection(state.activeCollection.id, state.activeCollection.kind);
+      return;
+    }
+    switch (state.activeTab) {
+      case 'home':
+        await state.loadHome(true);
+        return;
+      case 'library':
+        await state.loadLibrary(true);
+        return;
+      case 'search': {
+        const q = state.searchQuery.trim();
+        if (q) {
+          const [tracks, collections] = await bragiApi.searchMusic(q);
+          state.cacheSearchResults(q, tracks, collections);
+        }
+        return;
+      }
+      default: {
+        try {
+          const [config, player] = await Promise.all([
+            bragiApi.getConfig(),
+            bragiApi.getPlayerState(),
+          ]);
+          set({ config, player });
+        } catch {
+          // ignore transient sync failures
+        }
+      }
+    }
+  },
+
   loadHome: async (force = false) => {
     if (!force && get().homeShelves.length > 0) return;
     set({ homeLoading: true, homeSyncError: null });
@@ -593,7 +655,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (typeof bragiApi.getLibraryData !== 'function') return;
     set({ libraryLoading: true });
     try {
-      const data = await bragiApi.getLibraryData();
+      const data = await bragiApi.getLibraryData(force);
       set({ libraryData: data });
     } catch {
       // keep existing library data on transient failure
