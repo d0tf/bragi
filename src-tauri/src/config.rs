@@ -376,6 +376,7 @@ pub struct GeneralConfig {
     pub start_at_login: bool,
     pub resume_last_session: bool,
     pub auto_discover_radio: bool,
+    pub unload_webview_in_tray: bool,
 }
 
 impl Default for GeneralConfig {
@@ -386,6 +387,7 @@ impl Default for GeneralConfig {
             start_at_login: false,
             resume_last_session: true,
             auto_discover_radio: true,
+            unload_webview_in_tray: false,
         }
     }
 }
@@ -662,6 +664,29 @@ mod tests {
         let loaded = AppConfig::load_from_file(&cfg_path);
         assert_eq!(loaded.quality_changer.yt_dlp_path, "");
         assert_eq!(loaded.sponsorblock.api_url, "https://sponsor.ajay.app");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn general_config_unload_webview_in_tray_defaults_false_and_roundtrips() {
+        let dir = make_temp_dir("unload-webview-tray");
+        let cfg_path = dir.join("config.json");
+
+        let legacy_json = r#"{ "general": { "close_to_tray": true } }"#;
+        atomic_write_file(&cfg_path, legacy_json.as_bytes()).expect("write legacy config");
+
+        let loaded_legacy = AppConfig::load_from_file(&cfg_path);
+        assert!(!loaded_legacy.general.unload_webview_in_tray);
+
+        let mut enabled_cfg = loaded_legacy;
+        enabled_cfg.general.unload_webview_in_tray = true;
+        enabled_cfg
+            .save_to_file(&cfg_path)
+            .expect("save enabled config");
+
+        let reloaded = AppConfig::load_from_file(&cfg_path);
+        assert!(reloaded.general.unload_webview_in_tray);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

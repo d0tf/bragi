@@ -1,5 +1,5 @@
 use crate::audio::engine::AudioCommand;
-use crate::state::SharedAppState;
+use crate::state::{SavedWindowGeometry, SharedAppState};
 use parking_lot::Mutex;
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 use std::collections::VecDeque;
@@ -95,12 +95,59 @@ fn sync_smtc_and_discord(state: &SharedAppState, is_playing: bool, position_secs
     }
 }
 
+#[cfg(target_os = "windows")]
+static SMTC_PARKING_HWND: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn create_smtc_parking_hwnd() -> Option<*mut std::ffi::c_void> {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+    use windows::core::{PCWSTR, w};
+
+    let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!("BragiSMTC"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(HINSTANCE(hmodule.0)),
+            None,
+        )
+    }
+    .ok()?;
+    Some(hwnd.0)
+}
+
+fn parking_smtc_hwnd() -> Option<*mut std::ffi::c_void> {
+    #[cfg(target_os = "windows")]
+    {
+        (*SMTC_PARKING_HWND.get_or_init(|| create_smtc_parking_hwnd().map(|ptr| ptr as usize)))
+            .map(|addr| addr as *mut std::ffi::c_void)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Attach Windows System Media Transport Controls (SMTC) so hardware media keys
 /// and the Windows 10/11 volume flyout display track art and control Bragi.
 pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<MediaControls> {
-    let main_win = app.get_webview_window("main")?;
     #[cfg(target_os = "windows")]
-    let hwnd = main_win.hwnd().ok().map(|h| h.0);
+    let hwnd = parking_smtc_hwnd().or_else(|| {
+        app.get_webview_window("main")
+            .and_then(|w| w.hwnd().ok().map(|h| h.0))
+    });
+    #[cfg(target_os = "windows")]
+    hwnd?;
     #[cfg(not(target_os = "windows"))]
     let hwnd: Option<*mut std::ffi::c_void> = None;
 
@@ -374,6 +421,7 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
                 });
             }
             "tray_quit" => {
+                state_menu.quitting.store(true, Ordering::Release);
                 state_menu.persist_config();
                 state_menu.persist_session();
                 state_menu.discord.clear();
@@ -410,13 +458,129 @@ fn rebind_windows_smtc(app: &AppHandle, state: &SharedAppState) {
     }
 }
 
+fn capture_window_geometry(win: &tauri::WebviewWindow, state: &SharedAppState) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+
+    let maximized = win.is_maximized().unwrap_or(false);
+    if maximized {
+        let mut geom = state.saved_window_geometry.lock();
+        if let Some(existing) = geom.as_mut() {
+            existing.maximized = true;
+        } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+            if size.width > 0 && size.height > 0 && pos.x > -16000 && pos.y > -16000 {
+                *geom = Some(SavedWindowGeometry {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized: true,
+                });
+            }
+        }
+        return;
+    }
+
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+        if size.width > 0 && size.height > 0 && pos.x > -16000 && pos.y > -16000 {
+            *state.saved_window_geometry.lock() = Some(SavedWindowGeometry {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            });
+        }
+    }
+}
+
+fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
+    state.window_visible.store(false, Ordering::Relaxed);
+    if let Some(win) = app.get_webview_window("main") {
+        capture_window_geometry(&win, state);
+        let should_unload = state.config.lock().general.unload_webview_in_tray
+            && app.get_webview_window("ytm-login").is_none();
+        if should_unload {
+            if let Err(err) = win.destroy() {
+                tracing::warn!("Failed to destroy main window on tray unload: {err}");
+                let _ = win.hide();
+            }
+        } else {
+            let _ = win.hide();
+        }
+    }
+}
+
+const MIN_MONITOR_INTERSECTION_PX: i64 = 48;
+
+fn is_valid_restore_geometry(geom: &SavedWindowGeometry) -> bool {
+    geom.width > 0 && geom.height > 0 && geom.x > -16000 && geom.y > -16000
+}
+
+fn resolve_window_geometry_for_monitors(
+    geom: &SavedWindowGeometry,
+    monitors: &[(i32, i32, u32, u32)],
+) -> Option<(i32, i32, u32, u32)> {
+    if !is_valid_restore_geometry(geom) {
+        return None;
+    }
+
+    let gx1 = geom.x as i64;
+    let gy1 = geom.y as i64;
+    let gx2 = gx1 + geom.width as i64;
+    let gy2 = gy1 + geom.height as i64;
+
+    let best_monitor = monitors
+        .iter()
+        .filter_map(|&(mx, my, mw, mh)| {
+            if mw == 0 || mh == 0 {
+                return None;
+            }
+            let mx1 = mx as i64;
+            let my1 = my as i64;
+            let mx2 = mx1 + mw as i64;
+            let my2 = my1 + mh as i64;
+
+            let inter_w = (gx2.min(mx2) - gx1.max(mx1)).max(0);
+            let inter_h = (gy2.min(my2) - gy1.max(my1)).max(0);
+
+            let min_w = (geom.width as i64)
+                .min(mw as i64)
+                .min(MIN_MONITOR_INTERSECTION_PX);
+            let min_h = (geom.height as i64)
+                .min(mh as i64)
+                .min(MIN_MONITOR_INTERSECTION_PX);
+
+            if inter_w >= min_w && inter_h >= min_h {
+                Some(((inter_w as u64) * (inter_h as u64), mw, mh))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|&(area, _, _)| area);
+
+    best_monitor.map(|(_, mw, mh)| (geom.x, geom.y, geom.width.min(mw), geom.height.min(mh)))
+}
+
+#[cfg(test)]
+fn geometry_intersects_any_monitor(
+    geom: &SavedWindowGeometry,
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    resolve_window_geometry_for_monitors(geom, monitors).is_some()
+}
+
 async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
     let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
     };
 
-    // Unhook old SMTC controls before destroying the old HWND.
-    *state.smtc.lock() = None;
+    let using_parking_hwnd = parking_smtc_hwnd().is_some();
+    if !using_parking_hwnd {
+        // Unhook old SMTC controls before destroying the fallback main HWND.
+        *state.smtc.lock() = None;
+    }
     if let Some(old_win) = app.get_webview_window("main") {
         let _ = old_win.destroy();
         tokio::time::sleep(Duration::from_millis(180)).await;
@@ -428,10 +592,46 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
         return;
     };
 
-    match tauri::WebviewWindowBuilder::from_config(&app, &win_cfg).and_then(|b| b.build()) {
+    match tauri::WebviewWindowBuilder::from_config(&app, &win_cfg)
+        .and_then(|b| b.visible(false).build())
+    {
         Ok(new_win) => {
+            if let Some(geom) = *state.saved_window_geometry.lock() {
+                let monitors: Vec<(i32, i32, u32, u32)> = new_win
+                    .available_monitors()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| {
+                        let wa = m.work_area();
+                        if wa.size.width > 0 && wa.size.height > 0 {
+                            (wa.position.x, wa.position.y, wa.size.width, wa.size.height)
+                        } else {
+                            let pos = m.position();
+                            let size = m.size();
+                            (pos.x, pos.y, size.width, size.height)
+                        }
+                    })
+                    .collect();
+
+                if let Some((x, y, width, height)) =
+                    resolve_window_geometry_for_monitors(&geom, &monitors)
+                {
+                    // Position on the target monitor first so tao handles any WM_DPICHANGED
+                    // before physical dimensions are applied while still hidden.
+                    let _ = new_win.set_position(tauri::PhysicalPosition::new(x, y));
+                    // Flush the event-loop position message so WM_DPICHANGED finishes before set_size.
+                    let _ = new_win.outer_position();
+                    let _ = new_win.set_size(tauri::PhysicalSize::new(width, height));
+                }
+
+                if geom.maximized {
+                    let _ = new_win.maximize();
+                }
+            }
             attach_main_window_lifecycle(app.clone(), new_win.clone(), state.clone());
-            rebind_windows_smtc(&app, &state);
+            if !using_parking_hwnd {
+                rebind_windows_smtc(&app, &state);
+            }
             state.window_visible.store(true, Ordering::Relaxed);
             let _ = new_win.show();
             let _ = new_win.set_focus();
@@ -448,7 +648,9 @@ async fn park_dead_main_window_in_tray(app: AppHandle, state: SharedAppState) {
         return;
     };
     state.window_visible.store(false, Ordering::Relaxed);
-    *state.smtc.lock() = None;
+    if parking_smtc_hwnd().is_none() {
+        *state.smtc.lock() = None;
+    }
     if let Some(dead_win) = app.get_webview_window("main") {
         let _ = dead_win.destroy();
         tokio::time::sleep(Duration::from_millis(180)).await;
@@ -460,7 +662,7 @@ pub fn attach_main_window_lifecycle(
     win: tauri::WebviewWindow,
     state: SharedAppState,
 ) {
-    attach_webview_process_failed_recovery(app, &win, state.clone());
+    attach_webview_process_failed_recovery(app.clone(), &win, state.clone());
     let win_clone = win.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
@@ -469,18 +671,22 @@ pub fn attach_main_window_lifecycle(
             let close_to_tray = state.config.lock().general.close_to_tray;
             if close_to_tray {
                 api.prevent_close();
-                let _ = win_clone.hide();
-                state.window_visible.store(false, Ordering::Relaxed);
+                send_main_window_to_tray(&app, &state);
             } else {
+                state.quitting.store(true, Ordering::Release);
                 state.discord.clear();
             }
         }
         WindowEvent::Resized(_) => {
             let min_to_tray = state.config.lock().general.minimize_to_tray;
             if min_to_tray && win_clone.is_minimized().unwrap_or(false) {
-                let _ = win_clone.hide();
-                state.window_visible.store(false, Ordering::Relaxed);
+                send_main_window_to_tray(&app, &state);
+            } else {
+                capture_window_geometry(&win_clone, &state);
             }
+        }
+        WindowEvent::Moved(_) => {
+            capture_window_geometry(&win_clone, &state);
         }
         WindowEvent::Focused(true) => {
             state.window_visible.store(true, Ordering::Relaxed);
@@ -600,19 +806,15 @@ pub fn show_or_recreate_main_window(app: &AppHandle) {
 
 pub fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let visible = win.is_visible().unwrap_or(true);
+        let visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
         if visible {
-            let _ = win.hide();
             if let Some(st) = app.try_state::<SharedAppState>() {
-                st.window_visible.store(false, Ordering::Relaxed);
+                send_main_window_to_tray(app, st.inner());
+            } else {
+                let _ = win.hide();
             }
         } else {
-            let _ = win.show();
-            if let Some(st) = app.try_state::<SharedAppState>() {
-                st.window_visible.store(true, Ordering::Relaxed);
-            }
-            let _ = win.unminimize();
-            let _ = win.set_focus();
+            show_or_recreate_main_window(app);
         }
     } else if should_recreate_window_on_tray_click(
         false,
@@ -761,5 +963,97 @@ mod tests {
             drop(guard);
         }
         assert!(!super::RECOVERING_MAIN_WINDOW.load(super::Ordering::Acquire));
+    }
+
+    #[test]
+    fn saved_geometry_monitor_intersection_validates_and_clamps_correctly() {
+        let monitors = [(0, 0, 1920, 1040), (-1920, 0, 1920, 1040)];
+        let geom = |x, y, width, height| super::SavedWindowGeometry {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+        };
+
+        // 1. Rect on primary monitor is accepted unchanged.
+        let on_primary = geom(120, 80, 1280, 820);
+        assert!(super::geometry_intersects_any_monitor(
+            &on_primary,
+            &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&on_primary, &monitors),
+            Some((120, 80, 1280, 820))
+        );
+
+        // 2. Rect on negative-coordinate secondary monitor (-1920) is accepted.
+        let on_secondary = geom(-1920, 100, 1280, 820);
+        assert!(super::geometry_intersects_any_monitor(
+            &on_secondary,
+            &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&on_secondary, &monitors),
+            Some((-1920, 100, 1280, 820))
+        );
+
+        // 3. Rect stranded on disconnected monitor (-3840) is rejected.
+        let disconnected = geom(-3840, 100, 1280, 820);
+        assert!(!super::geometry_intersects_any_monitor(
+            &disconnected,
+            &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&disconnected, &monitors),
+            None
+        );
+
+        // 4. Minimized sentinel (-32000, -32000) is rejected even against broad monitors.
+        let minimized = geom(-32000, -32000, 1280, 820);
+        assert!(!super::geometry_intersects_any_monitor(
+            &minimized,
+            &[(-40000, -40000, 80000, 80000)]
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&minimized, &monitors),
+            None
+        );
+
+        // 5. Zero-size rects are rejected.
+        assert!(!super::geometry_intersects_any_monitor(
+            &geom(100, 100, 0, 820),
+            &monitors
+        ));
+        assert!(!super::geometry_intersects_any_monitor(
+            &geom(100, 100, 1280, 0),
+            &monitors
+        ));
+        assert!(!super::geometry_intersects_any_monitor(
+            &geom(100, 100, 0, 0),
+            &monitors
+        ));
+
+        // 6. Oversized rect is clamped to the intersecting monitor's bounds.
+        let oversized = geom(0, 0, 3840, 2160);
+        assert!(super::geometry_intersects_any_monitor(
+            &oversized, &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&oversized, &monitors),
+            Some((0, 0, 1920, 1040))
+        );
+
+        // Spanning rect picks the monitor with the largest intersection area and clamps to it.
+        let multi_monitors = [(0, 0, 1920, 1040), (1920, 0, 1280, 720)];
+        let spanning = geom(1850, 0, 1400, 900);
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&spanning, &multi_monitors),
+            Some((1850, 0, 1280, 720))
+        );
+
+        // Barely touching edge (< 48px intersection) is rejected so window re-centers cleanly.
+        let sliver = geom(1905, 100, 1280, 820);
+        assert!(!super::geometry_intersects_any_monitor(&sliver, &monitors));
     }
 }

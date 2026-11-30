@@ -458,6 +458,8 @@ pub fn run() {
                 radio_expand_lock: tokio::sync::Mutex::new(()),
                 config_save_seq: AtomicU64::new(0),
                 window_visible: AtomicBool::new(true),
+                quitting: AtomicBool::new(false),
+                saved_window_geometry: Mutex::new(None),
             });
 
             *shared_state_cell.lock() = Some(state.clone());
@@ -541,12 +543,27 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Bragi")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
-                if code.is_none()
-                    && platform::windows::RECOVERING_MAIN_WINDOW.load(Ordering::Acquire)
-                {
-                    api.prevent_exit();
+                if code.is_none() {
+                    let recovering =
+                        platform::windows::RECOVERING_MAIN_WINDOW.load(Ordering::Acquire);
+                    let (quitting, unload_webview_in_tray) = app_handle
+                        .try_state::<SharedAppState>()
+                        .map(|st| {
+                            (
+                                st.quitting.load(Ordering::Acquire),
+                                st.config.lock().general.unload_webview_in_tray,
+                            )
+                        })
+                        .unwrap_or((false, false));
+                    if state::should_prevent_exit_on_window_close(
+                        quitting,
+                        recovering,
+                        unload_webview_in_tray,
+                    ) {
+                        api.prevent_exit();
+                    }
                 }
             }
         });
