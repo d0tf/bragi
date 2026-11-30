@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "Bragi — Lightweight Rust + Tauri desktop YouTube Music client",
   "type": "module",
+  "packageManager": "pnpm@12.18.0",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

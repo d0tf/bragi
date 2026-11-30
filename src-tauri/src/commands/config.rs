@@ -1,0 +1,240 @@
+use crate::audio::engine::AudioCommand;
+use crate::config::{AppConfig, EqPreset, EqualizerConfig, builtin_eq_presets};
+use crate::plugins::precise_volume::step_volume;
+use crate::plugins::sponsorblock;
+use crate::state::SharedAppState;
+use crate::ytm;
+use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+// --- Config & Settings ---
+
+#[tauri::command]
+pub fn get_config(state: State<'_, SharedAppState>) -> AppConfig {
+    state.config.lock().clone()
+}
+
+#[tauri::command]
+pub fn get_builtin_eq_presets() -> Vec<EqPreset> {
+    builtin_eq_presets()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfigUpdateEffects {
+    eq_changed: bool,
+    volume_curve_changed: bool,
+    discord_changed: bool,
+    cache_enabled_changed: bool,
+    cache_budget_changed: bool,
+    autostart_changed: bool,
+    global_shortcuts_changed: bool,
+}
+
+fn merge_config_update(
+    prev: &AppConfig,
+    mut incoming: AppConfig,
+) -> (AppConfig, ConfigUpdateEffects) {
+    // Do Not Track privacy protection is always enabled by default and cannot be disabled.
+    incoming.do_not_track = crate::config::DoNotTrackConfig::default();
+    // Runtime playback volume is owned exclusively by `set_volume` / `step_precise_volume` /
+    // global volume shortcuts; never let a stale frontend `AppConfig` snapshot clobber it.
+    incoming.precise_volume.saved_volume = prev.precise_volume.saved_volume;
+
+    let effects = ConfigUpdateEffects {
+        eq_changed: prev.equalizer != incoming.equalizer,
+        volume_curve_changed: prev.precise_volume.exponential_curve
+            != incoming.precise_volume.exponential_curve,
+        discord_changed: prev.discord != incoming.discord,
+        cache_enabled_changed: prev.audio_cache.enabled != incoming.audio_cache.enabled,
+        cache_budget_changed: prev.audio_cache.max_size_mb != incoming.audio_cache.max_size_mb,
+        autostart_changed: prev.general.start_at_login != incoming.general.start_at_login,
+        global_shortcuts_changed: prev.precise_volume.enabled != incoming.precise_volume.enabled
+            || prev.precise_volume.global_volume_up != incoming.precise_volume.global_volume_up
+            || prev.precise_volume.global_volume_down != incoming.precise_volume.global_volume_down,
+    };
+
+    (incoming, effects)
+}
+
+#[tauri::command]
+pub fn update_config(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    new_config: AppConfig,
+) -> Result<AppConfig, String> {
+    ytm::validate_yt_dlp_path(&new_config.quality_changer.yt_dlp_path)?;
+    sponsorblock::validate_sponsorblock_url(&new_config.sponsorblock.api_url)?;
+
+    let (merged, effects) = {
+        let mut cfg = state.config.lock();
+        let (merged, effects) = merge_config_update(&cfg, new_config);
+        *cfg = merged.clone();
+        (merged, effects)
+    };
+    state.persist_config();
+
+    // Sync Equalizer DSP live only when EQ settings actually changed
+    if effects.eq_changed {
+        state
+            .audio
+            .send(AudioCommand::UpdateEq(merged.equalizer.clone()));
+    }
+
+    // Re-apply live volume only when the exponential volume curve setting changed
+    if effects.volume_curve_changed {
+        let (live_vol, muted) = {
+            let ps = state.player_state.lock();
+            (ps.volume_percent, ps.is_muted)
+        };
+        state.apply_volume(live_vol, muted);
+    }
+
+    // Sync Discord Rich Presence live only when Discord settings actually changed
+    if effects.discord_changed {
+        state.discord.update_config(merged.discord.clone());
+    }
+
+    // Sync offline audio cache enabled state & budget if changed
+    if effects.cache_enabled_changed {
+        state.audio_cache.set_enabled(merged.audio_cache.enabled);
+    }
+    if effects.cache_budget_changed {
+        state
+            .audio_cache
+            .set_max_bytes(merged.audio_cache.max_bytes());
+    }
+
+    // Sync Windows Start-at-Login if changed
+    if effects.autostart_changed {
+        let autostart = app.autolaunch();
+        if merged.general.start_at_login {
+            let _ = autostart.enable();
+        } else {
+            let _ = autostart.disable();
+        }
+    }
+
+    // Re-register global volume hotkeys if changed
+    if effects.global_shortcuts_changed {
+        sync_global_volume_shortcuts(&app, &state, &merged);
+    }
+
+    let _ = app.emit("config:updated", merged.clone());
+    Ok(merged)
+}
+
+#[tauri::command]
+pub fn update_equalizer(
+    app: AppHandle,
+    state: State<'_, SharedAppState>,
+    eq: EqualizerConfig,
+) -> EqualizerConfig {
+    state.config.lock().equalizer = eq.clone();
+    state.audio.send(AudioCommand::UpdateEq(eq.clone()));
+    state.inner().schedule_persist_config();
+    let _ = app.emit("config:updated", state.config.lock().clone());
+    eq
+}
+
+pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg: &AppConfig) {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    if !cfg.precise_volume.enabled {
+        return;
+    }
+
+    let up_key = cfg.precise_volume.global_volume_up.trim().to_string();
+    if !up_key.is_empty() {
+        let st = state.clone();
+        let app_h = app.clone();
+        let _ = gs.on_shortcut(up_key.as_str(), move |_app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let (cur, step, muted) = {
+                    let ps = st.player_state.lock();
+                    let cfg = st.config.lock();
+                    (
+                        ps.volume_percent,
+                        cfg.precise_volume.step_percent,
+                        ps.is_muted,
+                    )
+                };
+                let next = step_volume(cur, step, true);
+                st.apply_volume(next, muted && next <= 0.0);
+                st.schedule_persist_config();
+                let _ = app_h.emit("volume:hud", next);
+                let _ = app_h.emit("player:state", st.player_state.lock().clone());
+            }
+        });
+    }
+
+    let down_key = cfg.precise_volume.global_volume_down.trim().to_string();
+    if !down_key.is_empty() {
+        let st = state.clone();
+        let app_h = app.clone();
+        let _ = gs.on_shortcut(down_key.as_str(), move |_app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let (cur, step, muted) = {
+                    let ps = st.player_state.lock();
+                    let cfg = st.config.lock();
+                    (
+                        ps.volume_percent,
+                        cfg.precise_volume.step_percent,
+                        ps.is_muted,
+                    )
+                };
+                let next = step_volume(cur, step, false);
+                st.apply_volume(next, muted && next <= 0.0);
+                st.schedule_persist_config();
+                let _ = app_h.emit("volume:hud", next);
+                let _ = app_h.emit("player:state", st.player_state.lock().clone());
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_config_update;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn merge_config_update_preserves_live_volume_and_gates_unrelated_side_effects() {
+        let mut prev = AppConfig::default();
+        prev.precise_volume.saved_volume = 28.0;
+
+        // Toggling ambient video backdrop with a stale frontend saved_volume must NOT jump volume
+        // or trigger EQ / Discord updates.
+        let mut incoming = prev.clone();
+        incoming.precise_volume.saved_volume = 65.0; // stale frontend snapshot
+        incoming.synced_lyrics.ambient_backdrop = !prev.synced_lyrics.ambient_backdrop;
+
+        let (merged, effects) = merge_config_update(&prev, incoming);
+        assert_eq!(merged.precise_volume.saved_volume, 28.0);
+        assert_eq!(
+            merged.synced_lyrics.ambient_backdrop,
+            !prev.synced_lyrics.ambient_backdrop
+        );
+        assert!(!effects.eq_changed);
+        assert!(!effects.volume_curve_changed);
+        assert!(!effects.discord_changed);
+        assert!(!effects.cache_enabled_changed);
+        assert!(!effects.cache_budget_changed);
+        assert!(!effects.autostart_changed);
+        assert!(!effects.global_shortcuts_changed);
+
+        // Changing exponential_curve sets volume_curve_changed while still preserving live volume.
+        let mut curve_change = merged.clone();
+        curve_change.precise_volume.saved_volume = 99.0;
+        curve_change.precise_volume.exponential_curve = !merged.precise_volume.exponential_curve;
+        curve_change.equalizer.preamp_db = -3.0;
+        curve_change.discord.enabled = !merged.discord.enabled;
+
+        let (merged2, effects2) = merge_config_update(&merged, curve_change);
+        assert_eq!(merged2.precise_volume.saved_volume, 28.0);
+        assert!(effects2.volume_curve_changed);
+        assert!(effects2.eq_changed);
+        assert!(effects2.discord_changed);
+    }
+}

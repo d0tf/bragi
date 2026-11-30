@@ -44,7 +44,7 @@ src-tauri/
     ├── platform/         # Windows SMTC (souvlaki) & System Tray integration
     ├── plugins/          # Curated plugins (discord, do_not_track, lyrics/ incl. romanize.rs, precise_volume, sponsorblock)
     ├── ytm/              # Modular YTM client (ytm/{mod,parsers,browse,resolver,ambient}.rs): audio/ambient resolvers & InnerTube WEB_REMIX browse/search/radio
-    ├── commands.rs       # Tauri IPC command handlers + validation boundaries
+    ├── commands/         # Modular Tauri IPC handlers (commands/{mod,auth,browse,config,playback}.rs) + validation boundaries
     ├── config.rs         # Persistent JSON configuration schema & built-in EQ presets
     ├── models.rs         # Shared serializable structs
     ├── state.rs          # SharedAppState & PlaybackGeneration guards
