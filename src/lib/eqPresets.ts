@@ -59,7 +59,7 @@ function stripBom(text: string): string {
 
 function parseStrictFiniteNumber(raw: string): number | null {
   const trimmed = raw.trim();
-  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
     return null;
   }
   const num = Number(trimmed);
