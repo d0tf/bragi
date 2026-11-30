@@ -512,6 +512,65 @@ fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
     }
 }
 
+const MIN_MONITOR_INTERSECTION_PX: i64 = 48;
+
+fn is_valid_restore_geometry(geom: &SavedWindowGeometry) -> bool {
+    geom.width > 0 && geom.height > 0 && geom.x > -16000 && geom.y > -16000
+}
+
+fn resolve_window_geometry_for_monitors(
+    geom: &SavedWindowGeometry,
+    monitors: &[(i32, i32, u32, u32)],
+) -> Option<(i32, i32, u32, u32)> {
+    if !is_valid_restore_geometry(geom) {
+        return None;
+    }
+
+    let gx1 = geom.x as i64;
+    let gy1 = geom.y as i64;
+    let gx2 = gx1 + geom.width as i64;
+    let gy2 = gy1 + geom.height as i64;
+
+    let best_monitor = monitors
+        .iter()
+        .filter_map(|&(mx, my, mw, mh)| {
+            if mw == 0 || mh == 0 {
+                return None;
+            }
+            let mx1 = mx as i64;
+            let my1 = my as i64;
+            let mx2 = mx1 + mw as i64;
+            let my2 = my1 + mh as i64;
+
+            let inter_w = (gx2.min(mx2) - gx1.max(mx1)).max(0);
+            let inter_h = (gy2.min(my2) - gy1.max(my1)).max(0);
+
+            let min_w = (geom.width as i64)
+                .min(mw as i64)
+                .min(MIN_MONITOR_INTERSECTION_PX);
+            let min_h = (geom.height as i64)
+                .min(mh as i64)
+                .min(MIN_MONITOR_INTERSECTION_PX);
+
+            if inter_w >= min_w && inter_h >= min_h {
+                Some(((inter_w as u64) * (inter_h as u64), mw, mh))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|&(area, _, _)| area);
+
+    best_monitor.map(|(_, mw, mh)| (geom.x, geom.y, geom.width.min(mw), geom.height.min(mh)))
+}
+
+#[cfg(test)]
+fn geometry_intersects_any_monitor(
+    geom: &SavedWindowGeometry,
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    resolve_window_geometry_for_monitors(geom, monitors).is_some()
+}
+
 async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
     let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
@@ -538,12 +597,33 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
     {
         Ok(new_win) => {
             if let Some(geom) = *state.saved_window_geometry.lock() {
-                if geom.width > 0 && geom.height > 0 {
-                    let _ = new_win.set_size(tauri::PhysicalSize::new(geom.width, geom.height));
+                let monitors: Vec<(i32, i32, u32, u32)> = new_win
+                    .available_monitors()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| {
+                        let wa = m.work_area();
+                        if wa.size.width > 0 && wa.size.height > 0 {
+                            (wa.position.x, wa.position.y, wa.size.width, wa.size.height)
+                        } else {
+                            let pos = m.position();
+                            let size = m.size();
+                            (pos.x, pos.y, size.width, size.height)
+                        }
+                    })
+                    .collect();
+
+                if let Some((x, y, width, height)) =
+                    resolve_window_geometry_for_monitors(&geom, &monitors)
+                {
+                    // Position on the target monitor first so tao handles any WM_DPICHANGED
+                    // before physical dimensions are applied while still hidden.
+                    let _ = new_win.set_position(tauri::PhysicalPosition::new(x, y));
+                    // Flush the event-loop position message so WM_DPICHANGED finishes before set_size.
+                    let _ = new_win.outer_position();
+                    let _ = new_win.set_size(tauri::PhysicalSize::new(width, height));
                 }
-                if geom.x > -16000 && geom.y > -16000 {
-                    let _ = new_win.set_position(tauri::PhysicalPosition::new(geom.x, geom.y));
-                }
+
                 if geom.maximized {
                     let _ = new_win.maximize();
                 }
@@ -883,5 +963,97 @@ mod tests {
             drop(guard);
         }
         assert!(!super::RECOVERING_MAIN_WINDOW.load(super::Ordering::Acquire));
+    }
+
+    #[test]
+    fn saved_geometry_monitor_intersection_validates_and_clamps_correctly() {
+        let monitors = [(0, 0, 1920, 1040), (-1920, 0, 1920, 1040)];
+        let geom = |x, y, width, height| super::SavedWindowGeometry {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+        };
+
+        // 1. Rect on primary monitor is accepted unchanged.
+        let on_primary = geom(120, 80, 1280, 820);
+        assert!(super::geometry_intersects_any_monitor(
+            &on_primary,
+            &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&on_primary, &monitors),
+            Some((120, 80, 1280, 820))
+        );
+
+        // 2. Rect on negative-coordinate secondary monitor (-1920) is accepted.
+        let on_secondary = geom(-1920, 100, 1280, 820);
+        assert!(super::geometry_intersects_any_monitor(
+            &on_secondary,
+            &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&on_secondary, &monitors),
+            Some((-1920, 100, 1280, 820))
+        );
+
+        // 3. Rect stranded on disconnected monitor (-3840) is rejected.
+        let disconnected = geom(-3840, 100, 1280, 820);
+        assert!(!super::geometry_intersects_any_monitor(
+            &disconnected,
+            &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&disconnected, &monitors),
+            None
+        );
+
+        // 4. Minimized sentinel (-32000, -32000) is rejected even against broad monitors.
+        let minimized = geom(-32000, -32000, 1280, 820);
+        assert!(!super::geometry_intersects_any_monitor(
+            &minimized,
+            &[(-40000, -40000, 80000, 80000)]
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&minimized, &monitors),
+            None
+        );
+
+        // 5. Zero-size rects are rejected.
+        assert!(!super::geometry_intersects_any_monitor(
+            &geom(100, 100, 0, 820),
+            &monitors
+        ));
+        assert!(!super::geometry_intersects_any_monitor(
+            &geom(100, 100, 1280, 0),
+            &monitors
+        ));
+        assert!(!super::geometry_intersects_any_monitor(
+            &geom(100, 100, 0, 0),
+            &monitors
+        ));
+
+        // 6. Oversized rect is clamped to the intersecting monitor's bounds.
+        let oversized = geom(0, 0, 3840, 2160);
+        assert!(super::geometry_intersects_any_monitor(
+            &oversized, &monitors
+        ));
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&oversized, &monitors),
+            Some((0, 0, 1920, 1040))
+        );
+
+        // Spanning rect picks the monitor with the largest intersection area and clamps to it.
+        let multi_monitors = [(0, 0, 1920, 1040), (1920, 0, 1280, 720)];
+        let spanning = geom(1850, 0, 1400, 900);
+        assert_eq!(
+            super::resolve_window_geometry_for_monitors(&spanning, &multi_monitors),
+            Some((1850, 0, 1280, 720))
+        );
+
+        // Barely touching edge (< 48px intersection) is rejected so window re-centers cleanly.
+        let sliver = geom(1905, 100, 1280, 820);
+        assert!(!super::geometry_intersects_any_monitor(&sliver, &monitors));
     }
 }
