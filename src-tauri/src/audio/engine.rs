@@ -140,7 +140,14 @@ pub enum AudioEvent {
     },
 }
 
-#[inline]
+const MAX_IGNORED_SPONSOR_UUIDS: usize = 64;
+
+fn record_ignored_sponsor_uuid(ignored_uuids: &mut HashSet<String>, uuid: String) {
+    if ignored_uuids.len() < MAX_IGNORED_SPONSOR_UUIDS {
+        ignored_uuids.insert(uuid);
+    }
+}
+
 fn find_pending_sponsor_skip(
     segments: &[SponsorSegment],
     ignored_uuids: &HashSet<String>,
@@ -159,6 +166,7 @@ fn find_pending_sponsor_skip(
         })
 }
 
+#[inline]
 fn is_generation_current(latest_generation: &AtomicU64, generation: u64) -> bool {
     latest_generation.load(Ordering::SeqCst) == generation
 }
@@ -910,7 +918,7 @@ fn run_audio_thread(
                     sponsor_segments = segs;
                 }
                 AudioCommand::UndoSponsorSkip { uuid, seek_to_secs } => {
-                    ignored_sponsor_uuids.insert(uuid);
+                    record_ignored_sponsor_uuid(&mut ignored_sponsor_uuids, uuid);
                     if active.as_ref().is_some_and(|dec| {
                         !is_generation_current(&latest_generation, dec.generation)
                     }) {
@@ -1168,7 +1176,10 @@ fn run_audio_thread(
                             if is_generation_current(&latest_generation, generation) {
                                 // Prevent infinite re-skipping if coarse keyframe quantization snaps back inside segment
                                 if actual_pos < evt.to_secs - 0.35 {
-                                    ignored_sponsor_uuids.insert(evt.uuid.clone());
+                                    record_ignored_sponsor_uuid(
+                                        &mut ignored_sponsor_uuids,
+                                        evt.uuid.clone(),
+                                    );
                                 }
                                 event_cb(AudioEvent::SponsorSkipped(evt));
                             } else {
@@ -1177,7 +1188,7 @@ fn run_audio_thread(
                         }
                         Err(e) => {
                             if is_generation_current(&latest_generation, generation) {
-                                ignored_sponsor_uuids.insert(evt.uuid);
+                                record_ignored_sponsor_uuid(&mut ignored_sponsor_uuids, evt.uuid);
                                 tracing::warn!(
                                     "SponsorBlock auto-skip to {:.2}s failed; suppressing retries for segment: {e}",
                                     evt.to_secs
