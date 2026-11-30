@@ -819,6 +819,23 @@ export function SettingsPage() {
               />
 
               <SettingRow
+                title="Ultra-low-RAM tray mode"
+                description="Unload the UI process when sent to the tray to minimize memory usage while music keeps playing. Re-opening takes a brief moment."
+                control={
+                  <Toggle
+                    label="Ultra-low-RAM tray mode"
+                    checked={Boolean(config.general.unload_webview_in_tray)}
+                    onChange={(v) =>
+                      patch((d) => {
+                        d.general.unload_webview_in_tray = v;
+                        return d;
+                      })
+                    }
+                  />
+                }
+              />
+
+              <SettingRow
                 title="Start at Windows login"
                 description="Launch Bragi automatically when you sign in to Windows."
                 control={

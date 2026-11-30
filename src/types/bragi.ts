@@ -87,6 +87,7 @@ export interface GeneralConfig {
   start_at_login: boolean;
   resume_last_session: boolean;
   auto_discover_radio: boolean;
+  unload_webview_in_tray?: boolean;
 }
 
 export interface AppearanceConfig {
