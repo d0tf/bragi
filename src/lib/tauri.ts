@@ -60,6 +60,8 @@ export const bragiApi = {
       queue: queue ?? null,
       queueIndex: queueIndex ?? null,
     }),
+  playNextTrack: () => invoke<PlayerStateSnapshot>('play_next_track'),
+  playPreviousTrack: () => invoke<PlayerStateSnapshot>('play_previous_track'),
   loadMoreRadio: () => invoke<PlayerStateSnapshot>('load_more_radio'),
   enqueueTrack: (track: TrackItem, playNext: boolean) =>
     invoke<PlayerStateSnapshot>('enqueue_track', { track, playNext }),

@@ -1,10 +1,46 @@
 use crate::audio::engine::AudioCommand;
 use crate::state::SharedAppState;
+use parking_lot::Mutex;
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
-use std::sync::atomic::Ordering;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+
+const MAX_WEBVIEW_RECOVERIES: usize = 3;
+const WEBVIEW_RECOVERY_WINDOW: Duration = Duration::from_secs(15);
+
+pub(crate) static RECOVERING_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
+
+struct WebViewRecoveryTracker {
+    attempts: VecDeque<Instant>,
+}
+
+impl WebViewRecoveryTracker {
+    fn new() -> Self {
+        Self {
+            attempts: VecDeque::with_capacity(MAX_WEBVIEW_RECOVERIES),
+        }
+    }
+
+    fn record_and_allow(&mut self, now: Instant) -> bool {
+        while let Some(&oldest) = self.attempts.front() {
+            if now.saturating_duration_since(oldest) >= WEBVIEW_RECOVERY_WINDOW {
+                self.attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.attempts.len() >= MAX_WEBVIEW_RECOVERIES {
+            return false;
+        }
+        self.attempts.push_back(now);
+        true
+    }
+}
 
 fn apply_smtc_set_position(ps: &mut crate::models::PlayerStateSnapshot, secs: f64) -> f64 {
     let clamped = if secs.is_finite() {
@@ -141,10 +177,18 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             let _ = app_handle.emit("player:state", snap);
         }
         MediaControlEvent::Next => {
-            let _ = app_handle.emit("player:media-key", "next");
+            let app_h = app_handle.clone();
+            let st = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::commands::advance_playback_next(app_h, st, false).await;
+            });
         }
         MediaControlEvent::Previous => {
-            let _ = app_handle.emit("player:media-key", "previous");
+            let app_h = app_handle.clone();
+            let st = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::commands::advance_playback_previous(app_h, st).await;
+            });
         }
         MediaControlEvent::Stop => {
             let _ = state.next_playback_generation();
@@ -295,10 +339,18 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
                 let _ = app.emit("player:state", snap);
             }
             "tray_next" => {
-                let _ = app.emit("player:media-key", "next");
+                let app_h = app.clone();
+                let st = state_menu.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = crate::commands::advance_playback_next(app_h, st, false).await;
+                });
             }
             "tray_prev" => {
-                let _ = app.emit("player:media-key", "previous");
+                let app_h = app.clone();
+                let st = state_menu.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = crate::commands::advance_playback_previous(app_h, st).await;
+                });
             }
             "tray_quit" => {
                 state_menu.persist_config();
@@ -321,6 +373,156 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
         .build(app)?;
 
     Ok(())
+}
+
+pub fn attach_main_window_lifecycle(
+    app: AppHandle,
+    win: tauri::WebviewWindow,
+    state: SharedAppState,
+) {
+    attach_webview_process_failed_recovery(app, &win, state.clone());
+    let win_clone = win.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            state.persist_config();
+            state.persist_session();
+            let close_to_tray = state.config.lock().general.close_to_tray;
+            if close_to_tray {
+                api.prevent_close();
+                let _ = win_clone.hide();
+                state.window_visible.store(false, Ordering::Relaxed);
+            } else {
+                state.discord.clear();
+            }
+        }
+        WindowEvent::Resized(_) => {
+            let min_to_tray = state.config.lock().general.minimize_to_tray;
+            if min_to_tray && win_clone.is_minimized().unwrap_or(false) {
+                let _ = win_clone.hide();
+                state.window_visible.store(false, Ordering::Relaxed);
+            }
+        }
+        WindowEvent::Focused(true) => {
+            state.window_visible.store(true, Ordering::Relaxed);
+        }
+        _ => {}
+    });
+}
+
+/// Attach a native WebView2 `ProcessFailed` handler so if the renderer or browser process
+/// crashes or is killed in Task Manager (`RESULT_CODE_KILLED`), Bragi automatically heals
+/// its frameless UI without leaving a stuck Edge error page or interrupting audio playback.
+pub fn attach_webview_process_failed_recovery(
+    app: AppHandle,
+    win: &tauri::WebviewWindow,
+    state: SharedAppState,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+        };
+        use webview2_com::ProcessFailedEventHandler;
+
+        static RECOVERY_TRACKER: std::sync::OnceLock<Arc<Mutex<WebViewRecoveryTracker>>> =
+            std::sync::OnceLock::new();
+        let tracker = Arc::clone(
+            RECOVERY_TRACKER.get_or_init(|| Arc::new(Mutex::new(WebViewRecoveryTracker::new()))),
+        );
+
+        let _ = win.with_webview(move |wv| unsafe {
+            let Ok(core_wv) = wv.controller().CoreWebView2() else {
+                return;
+            };
+            let app_cb = app.clone();
+            let state_cb = state.clone();
+            let tracker_cb = Arc::clone(&tracker);
+            let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Some(args) = args {
+                    let _ = args.ProcessFailedKind(&mut kind);
+                }
+                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                {
+                    if tracker_cb.lock().record_and_allow(Instant::now()) {
+                        tracing::warn!(
+                            "WebView2 renderer exited (kind={}); auto-reloading Bragi UI",
+                            kind.0
+                        );
+                        if let Some(wv_sender) = sender {
+                            let _ = wv_sender.Reload();
+                        }
+                    } else {
+                        tracing::error!(
+                            "WebView2 renderer crash-loop threshold exceeded; hiding window to Tray"
+                        );
+                        if let Some(main_win) = app_cb.get_webview_window("main") {
+                            let _ = main_win.hide();
+                        }
+                        state_cb.window_visible.store(false, Ordering::Relaxed);
+                    }
+                } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                    if tracker_cb.lock().record_and_allow(Instant::now()) {
+                        tracing::warn!(
+                            "WebView2 browser process exited; recreating Bragi window cleanly"
+                        );
+                        let app_recreate = app_cb.clone();
+                        let state_recreate = state_cb.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if RECOVERING_MAIN_WINDOW
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if let Some(old_win) = app_recreate.get_webview_window("main") {
+                                let _ = old_win.destroy();
+                            }
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            if let Some(win_cfg) = app_recreate.config().app.windows.first().cloned()
+                            {
+                                if let Ok(builder) =
+                                    tauri::WebviewWindowBuilder::from_config(&app_recreate, &win_cfg)
+                                {
+                                    if let Ok(new_win) = builder.build() {
+                                        attach_main_window_lifecycle(
+                                            app_recreate.clone(),
+                                            new_win.clone(),
+                                            state_recreate.clone(),
+                                        );
+                                        state_recreate.window_visible.store(true, Ordering::Relaxed);
+                                        let _ = new_win.show();
+                                        let _ = new_win.set_focus();
+                                    }
+                                }
+                            }
+                            RECOVERING_MAIN_WINDOW.store(false, Ordering::Release);
+                        });
+                    } else {
+                        tracing::error!(
+                            "WebView2 browser process crash-loop threshold exceeded; staying in Tray"
+                        );
+                        state_cb.window_visible.store(false, Ordering::Relaxed);
+                    }
+                } else {
+                    tracing::warn!("WebView2 auxiliary process exited (kind={})", kind.0);
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            if let Err(err) = core_wv.add_ProcessFailed(&handler, &mut token) {
+                tracing::warn!("Failed to register WebView2 ProcessFailed handler: {err}");
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, win, state);
+    }
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
@@ -444,5 +646,20 @@ mod tests {
         assert!(!apply_pause_state(&mut ps));
         assert!(!ps.is_playing);
         assert!(!ps.is_buffering);
+    }
+
+    #[test]
+    fn webview_recovery_tracker_caps_attempts_within_window_and_recovers_after_cooldown() {
+        let mut tracker = super::WebViewRecoveryTracker::new();
+        let t0 = std::time::Instant::now();
+
+        assert!(tracker.record_and_allow(t0));
+        assert!(tracker.record_and_allow(t0 + std::time::Duration::from_secs(2)));
+        assert!(tracker.record_and_allow(t0 + std::time::Duration::from_secs(4)));
+        // 4th failure within 15s window is rejected to prevent infinite crash loops
+        assert!(!tracker.record_and_allow(t0 + std::time::Duration::from_secs(6)));
+
+        // Once the oldest attempt expires past 15s, recovery is permitted again
+        assert!(tracker.record_and_allow(t0 + std::time::Duration::from_secs(16)));
     }
 }
