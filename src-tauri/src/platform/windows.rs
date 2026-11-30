@@ -580,6 +580,24 @@ pub fn attach_webview_process_failed_recovery(
     }
 }
 
+pub fn show_or_recreate_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        if let Some(st) = app.try_state::<SharedAppState>() {
+            st.window_visible.store(true, Ordering::Relaxed);
+        }
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    } else if should_recreate_window_on_tray_click(
+        false,
+        RECOVERING_MAIN_WINDOW.load(Ordering::Acquire),
+    ) {
+        if let Some(st) = app.try_state::<SharedAppState>() {
+            tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
+        }
+    }
+}
+
 pub fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(true);

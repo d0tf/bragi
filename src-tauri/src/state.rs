@@ -125,6 +125,17 @@ impl PlaybackGeneration {
     pub fn is_current(&self, generation: u64) -> bool {
         self.current() == generation
     }
+
+    /// Atomically advance the generation only if it still equals `expected`.
+    /// Returns `Some(new_generation)` on success, or `None` if another playback
+    /// transition already superseded `expected`.
+    pub fn advance_if_current(&self, expected: u64) -> Option<u64> {
+        let next = expected.wrapping_add(1);
+        self.0
+            .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| next)
+    }
 }
 
 pub struct AppState {
@@ -181,6 +192,10 @@ impl AppState {
 
     pub fn is_playback_generation_current(&self, generation: u64) -> bool {
         self.playback_generation.is_current(generation)
+    }
+
+    pub fn advance_playback_generation_if_current(&self, expected: u64) -> Option<u64> {
+        self.playback_generation.advance_if_current(expected)
     }
 
     pub fn persist_config(&self) {
@@ -747,5 +762,63 @@ mod tests {
         assert_eq!(sanitize_artwork_url("https://127.0.0.1/a.png"), None);
         assert_eq!(sanitize_artwork_url("file:///C:/a.png"), None);
         assert_eq!(sanitize_artwork_url(""), None);
+    }
+
+    #[test]
+    fn playback_generation_advance_if_current_succeeds_only_when_uncontested() {
+        let generation = PlaybackGeneration::new();
+        let g1 = generation.next();
+        assert_eq!(generation.advance_if_current(g1), Some(g1 + 1));
+        assert_eq!(generation.current(), g1 + 1);
+        // Superseded caller with stale expected generation is rejected without mutating state.
+        assert_eq!(generation.advance_if_current(g1), None);
+        assert_eq!(generation.current(), g1 + 1);
+    }
+
+    #[test]
+    fn fetch_cache_stores_normalizes_invalidates_library_and_clears_entries() {
+        let mut cache = FetchCache::default();
+        let track = make_track(1);
+
+        cache.put_search("  Yeat  ", (vec![track.clone()], Vec::new()));
+        assert_eq!(cache.get_search("yeat").unwrap().0.len(), 1);
+
+        let detail = CollectionDetail {
+            id: "PL123".into(),
+            kind: "playlist".into(),
+            title: "My Playlist".into(),
+            subtitle: "1 track".into(),
+            thumbnail_url: String::new(),
+            tracks: vec![track.clone()],
+            description: None,
+            subscriber_count: None,
+            albums: Vec::new(),
+            singles: Vec::new(),
+            playlists: Vec::new(),
+            similar_artists: Vec::new(),
+        };
+        cache.put_collection("playlist", "PL123", detail);
+        assert!(cache.get_collection("playlist", "PL123").is_some());
+        assert!(cache.get_collection("album", "PL123").is_none());
+
+        cache.put_library(super::LibraryData {
+            liked_tracks: vec![track],
+            playlists: Vec::new(),
+            history: Vec::new(),
+            local_recent: Vec::new(),
+            sync_notice: None,
+        });
+        assert_eq!(cache.get_library().unwrap().liked_tracks.len(), 1);
+
+        // invalidate_library clears only library while preserving search & collection caches
+        cache.invalidate_library();
+        assert!(cache.get_library().is_none());
+        assert!(cache.get_search("yeat").is_some());
+        assert!(cache.get_collection("playlist", "PL123").is_some());
+
+        // clear wipes all caches
+        cache.clear();
+        assert!(cache.get_search("yeat").is_none());
+        assert!(cache.get_collection("playlist", "PL123").is_none());
     }
 }

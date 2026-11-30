@@ -1995,7 +1995,7 @@ pub async fn switch_audio_quality(
         if !ytm::is_valid_youtube_id(&track.video_id) {
             return Err("Invalid YouTube video ID".into());
         }
-        let generation = state.next_playback_generation();
+        let before_generation = state.current_playback_generation();
         let is_logged_in = state.auth.get_state().await.is_logged_in;
         let q_cfg = state.config.lock().quality_changer.clone();
         let stream_res = ytm::resolve_audio_streams(
@@ -2007,28 +2007,37 @@ pub async fn switch_audio_quality(
         )
         .await;
 
-        if !state.is_playback_generation_current(generation) {
+        if !state.is_playback_generation_current(before_generation) {
             return Ok(state.player_state.lock().clone());
         }
 
         match stream_res {
             Ok((chosen, available)) => {
-                let (live_pos, was_playing) = {
+                let (next_generation, live_pos, was_playing) = {
                     let mut ps = state.player_state.lock();
-                    if !state.is_playback_generation_current(generation) {
+                    if ps
+                        .current_track
+                        .as_ref()
+                        .is_none_or(|t| t.video_id != track.video_id)
+                    {
                         return Ok(ps.clone());
                     }
+                    let Some(next_generation) =
+                        state.advance_playback_generation_if_current(before_generation)
+                    else {
+                        return Ok(ps.clone());
+                    };
                     ps.active_stream = Some(chosen.info.clone());
                     ps.available_streams = available;
-                    (ps.position_secs, ps.is_playing)
+                    (next_generation, ps.position_secs, ps.is_playing)
                 };
                 let cache_enabled = state.config.lock().audio_cache.enabled;
-                if !state.is_playback_generation_current(generation) {
+                if !state.is_playback_generation_current(next_generation) {
                     return Ok(state.player_state.lock().clone());
                 }
                 *state.current_streams.lock() = vec![chosen.clone()];
                 state.audio.send(AudioCommand::Load {
-                    generation,
+                    generation: next_generation,
                     stream: chosen.clone(),
                     local_path: None,
                     start_secs: live_pos,
