@@ -9,11 +9,67 @@ use crate::plugins::do_not_track::DoNotTrackGuard;
 use parking_lot::Mutex;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
-use std::collections::HashMap;
+use serde::de::DeserializeOwned;
+use std::collections::{HashMap, VecDeque};
+
+pub(super) const MAX_LYRICS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_LYRICS: usize = 64;
+
+type LyricsCacheKey = (String, LyricsProviderId);
+
+#[derive(Default)]
+struct BoundedLyricsCache {
+    entries: HashMap<LyricsCacheKey, Option<LyricsResult>>,
+    order: VecDeque<LyricsCacheKey>,
+}
+
+impl BoundedLyricsCache {
+    fn insert(&mut self, key: LyricsCacheKey, val: Option<LyricsResult>) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_CACHED_LYRICS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, val);
+    }
+
+    fn get(&self, key: &LyricsCacheKey) -> Option<&Option<LyricsResult>> {
+        self.entries.get(key)
+    }
+}
+
+pub(super) async fn read_bounded_json_response<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<T> {
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<T>(&body).ok()
+}
 
 /// Strictly 2-provider synced lyrics orchestrator: LRClib & YouTube Music only.
 pub struct LyricsService {
-    cache: Mutex<HashMap<(String, LyricsProviderId), Option<LyricsResult>>>,
+    cache: Mutex<BoundedLyricsCache>,
 }
 
 impl Default for LyricsService {
@@ -38,8 +94,12 @@ fn resolve_provider_order(
 impl LyricsService {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(BoundedLyricsCache::default()),
         }
+    }
+
+    fn insert_cached(&self, key: LyricsCacheKey, val: Option<LyricsResult>) {
+        self.cache.lock().insert(key, val);
     }
 
     fn lookup_cached_lyrics(
@@ -106,8 +166,19 @@ impl LyricsService {
             };
 
             if let Some(mut res) = fetched {
-                romanize::romanize_lyrics_result(&mut res);
-                self.cache.lock().insert(cache_key, Some(res.clone()));
+                let res = match tokio::task::spawn_blocking(move || {
+                    romanize::romanize_lyrics_result(&mut res);
+                    res
+                })
+                .await
+                {
+                    Ok(romanized) => romanized,
+                    Err(err) => {
+                        tracing::warn!("Lyrics romanization task failed: {err}");
+                        return None;
+                    }
+                };
+                self.insert_cached(cache_key, Some(res.clone()));
                 return Some(res);
             }
         }
@@ -271,5 +342,98 @@ mod tests {
         assert_eq!(result.title, "Cached Track");
         assert_eq!(result.artist, "Cached Artist");
         assert_eq!(result.lines.len(), 1);
+    }
+
+    #[test]
+    fn cache_evicts_oldest_entries_beyond_capacity() {
+        let service = LyricsService::new();
+        for i in 0..(MAX_CACHED_LYRICS + 5) {
+            let vid = format!("vid_{i:03}");
+            let lyrics = sample_lyrics(LyricsProviderId::Lrclib, &vid, "Artist");
+            service.insert_cached((vid, LyricsProviderId::Lrclib), Some(lyrics));
+        }
+
+        assert_eq!(service.cache.lock().entries.len(), MAX_CACHED_LYRICS);
+        for evicted in 0..5 {
+            let vid = format!("vid_{evicted:03}");
+            assert!(
+                service
+                    .lookup_cached_lyrics(&vid, LyricsProviderId::Lrclib, None)
+                    .is_none(),
+                "expected oldest entry {vid} to be evicted"
+            );
+        }
+        let newest = format!("vid_{:03}", MAX_CACHED_LYRICS + 4);
+        assert!(
+            service
+                .lookup_cached_lyrics(&newest, LyricsProviderId::Lrclib, None)
+                .is_some(),
+            "expected newest entry {newest} to stay cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_json_response_rejects_oversized_and_non_2xx_payloads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 512];
+                    let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    let resp = if first_line.contains("/ok") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string()
+                    } else if first_line.contains("/err") {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}".to_string()
+                    } else {
+                        let big = format!("{{\"s\":\"{}\"}}", "x".repeat(120));
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{big}"
+                        )
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build loopback test client");
+
+        let ok_resp = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .expect("send /ok");
+        let parsed: Option<serde_json::Value> = read_bounded_json_response(ok_resp, 64).await;
+        assert_eq!(parsed.expect("valid json")["ok"], true);
+
+        let err_resp = client
+            .get(format!("http://{addr}/err"))
+            .send()
+            .await
+            .expect("send /err");
+        let parsed_err: Option<serde_json::Value> = read_bounded_json_response(err_resp, 64).await;
+        assert!(parsed_err.is_none());
+
+        let big_resp = client
+            .get(format!("http://{addr}/big"))
+            .send()
+            .await
+            .expect("send /big");
+        let parsed_big: Option<serde_json::Value> = read_bounded_json_response(big_resp, 64).await;
+        assert!(parsed_big.is_none());
+
+        let _ = server.await;
     }
 }

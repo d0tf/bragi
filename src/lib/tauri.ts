@@ -45,10 +45,10 @@ export const bragiApi = {
   logout: () => invoke<AuthState>('logout'),
 
   getHomeFeed: () => invoke<HomeShelf[]>('get_home_feed'),
-  searchMusic: (query: string) =>
-    invoke<[TrackItem[], ShelfItem[]]>('search_music', { query }),
-  getCollectionDetail: (id: string, kind: string) =>
-    invoke<CollectionDetail>('get_collection_detail', { id, kind }),
+  searchMusic: (query: string, force = false) =>
+    invoke<[TrackItem[], ShelfItem[]]>('search_music', { query, force }),
+  getCollectionDetail: (id: string, kind: string, force = false) =>
+    invoke<CollectionDetail>('get_collection_detail', { id, kind, force }),
   resolveAmbientVideo: (videoId: string, title: string, artist: string) =>
     invoke<AmbientVideoInfo | null>('resolve_ambient_video', { videoId, title, artist }),
   getLibraryData: (force = false) => invoke<LibraryData>('get_library_data', { force }),

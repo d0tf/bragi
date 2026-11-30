@@ -280,6 +280,7 @@ pub fn run() {
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(20))
                 .redirect(ytm::build_safe_redirect_policy())
+                .dns_resolver(Arc::new(plugins::sponsorblock::PublicIpDnsResolver))
                 .build()
                 .expect("failed to build HTTP client");
 

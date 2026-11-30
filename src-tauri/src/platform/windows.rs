@@ -15,6 +15,27 @@ const WEBVIEW_RECOVERY_WINDOW: Duration = Duration::from_secs(15);
 
 pub(crate) static RECOVERING_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
 
+struct MainWindowRecoveryGuard;
+
+impl MainWindowRecoveryGuard {
+    fn try_acquire() -> Option<Self> {
+        RECOVERING_MAIN_WINDOW
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for MainWindowRecoveryGuard {
+    fn drop(&mut self) {
+        RECOVERING_MAIN_WINDOW.store(false, Ordering::Release);
+    }
+}
+
+fn should_recreate_window_on_tray_click(has_main_window: bool, is_recovering: bool) -> bool {
+    !has_main_window && !is_recovering
+}
+
 struct WebViewRecoveryTracker {
     attempts: VecDeque<Instant>,
 }
@@ -375,6 +396,65 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
     Ok(())
 }
 
+fn rebind_windows_smtc(app: &AppHandle, state: &SharedAppState) {
+    *state.smtc.lock() = None;
+    let new_controls = init_windows_smtc(app, state.clone());
+    *state.smtc.lock() = new_controls;
+    let (track_opt, is_playing, pos) = {
+        let ps = state.player_state.lock();
+        (ps.current_track.clone(), ps.is_playing, ps.position_secs)
+    };
+    if let Some(track) = track_opt {
+        state.update_smtc_metadata(&track);
+        state.update_smtc_playback(is_playing, pos);
+    }
+}
+
+async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
+    let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
+        return;
+    };
+
+    // Unhook old SMTC controls before destroying the old HWND.
+    *state.smtc.lock() = None;
+    if let Some(old_win) = app.get_webview_window("main") {
+        let _ = old_win.destroy();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+
+    let Some(win_cfg) = app.config().app.windows.first().cloned() else {
+        tracing::error!("No main window config found; staying in Tray");
+        state.window_visible.store(false, Ordering::Relaxed);
+        return;
+    };
+
+    match tauri::WebviewWindowBuilder::from_config(&app, &win_cfg).and_then(|b| b.build()) {
+        Ok(new_win) => {
+            attach_main_window_lifecycle(app.clone(), new_win.clone(), state.clone());
+            rebind_windows_smtc(&app, &state);
+            state.window_visible.store(true, Ordering::Relaxed);
+            let _ = new_win.show();
+            let _ = new_win.set_focus();
+        }
+        Err(err) => {
+            tracing::error!("Failed to recreate Bragi main window: {err}");
+            state.window_visible.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn park_dead_main_window_in_tray(app: AppHandle, state: SharedAppState) {
+    let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
+        return;
+    };
+    state.window_visible.store(false, Ordering::Relaxed);
+    *state.smtc.lock() = None;
+    if let Some(dead_win) = app.get_webview_window("main") {
+        let _ = dead_win.destroy();
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+}
+
 pub fn attach_main_window_lifecycle(
     app: AppHandle,
     win: tauri::WebviewWindow,
@@ -470,43 +550,18 @@ pub fn attach_webview_process_failed_recovery(
                         tracing::warn!(
                             "WebView2 browser process exited; recreating Bragi window cleanly"
                         );
-                        let app_recreate = app_cb.clone();
-                        let state_recreate = state_cb.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if RECOVERING_MAIN_WINDOW
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_err()
-                            {
-                                return;
-                            }
-                            if let Some(old_win) = app_recreate.get_webview_window("main") {
-                                let _ = old_win.destroy();
-                            }
-                            tokio::time::sleep(Duration::from_millis(180)).await;
-                            if let Some(win_cfg) = app_recreate.config().app.windows.first().cloned()
-                            {
-                                if let Ok(builder) =
-                                    tauri::WebviewWindowBuilder::from_config(&app_recreate, &win_cfg)
-                                {
-                                    if let Ok(new_win) = builder.build() {
-                                        attach_main_window_lifecycle(
-                                            app_recreate.clone(),
-                                            new_win.clone(),
-                                            state_recreate.clone(),
-                                        );
-                                        state_recreate.window_visible.store(true, Ordering::Relaxed);
-                                        let _ = new_win.show();
-                                        let _ = new_win.set_focus();
-                                    }
-                                }
-                            }
-                            RECOVERING_MAIN_WINDOW.store(false, Ordering::Release);
-                        });
+                        tauri::async_runtime::spawn(recreate_main_window(
+                            app_cb.clone(),
+                            state_cb.clone(),
+                        ));
                     } else {
                         tracing::error!(
                             "WebView2 browser process crash-loop threshold exceeded; staying in Tray"
                         );
-                        state_cb.window_visible.store(false, Ordering::Relaxed);
+                        tauri::async_runtime::spawn(park_dead_main_window_in_tray(
+                            app_cb.clone(),
+                            state_cb.clone(),
+                        ));
                     }
                 } else {
                     tracing::warn!("WebView2 auxiliary process exited (kind={})", kind.0);
@@ -540,6 +595,13 @@ pub fn toggle_main_window(app: &AppHandle) {
             }
             let _ = win.unminimize();
             let _ = win.set_focus();
+        }
+    } else if should_recreate_window_on_tray_click(
+        false,
+        RECOVERING_MAIN_WINDOW.load(Ordering::Acquire),
+    ) {
+        if let Some(st) = app.try_state::<SharedAppState>() {
+            tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
         }
     }
 }
@@ -661,5 +723,25 @@ mod tests {
 
         // Once the oldest attempt expires past 15s, recovery is permitted again
         assert!(tracker.record_and_allow(t0 + std::time::Duration::from_secs(16)));
+    }
+
+    #[test]
+    fn recovery_guard_prevents_concurrent_recreation_and_tray_recreate_predicate_gates_cleanly() {
+        assert!(!super::should_recreate_window_on_tray_click(true, false));
+        assert!(!super::should_recreate_window_on_tray_click(true, true));
+        assert!(!super::should_recreate_window_on_tray_click(false, true));
+        assert!(super::should_recreate_window_on_tray_click(false, false));
+
+        {
+            let guard = super::MainWindowRecoveryGuard::try_acquire()
+                .expect("first recovery guard acquisition should succeed");
+            assert!(super::RECOVERING_MAIN_WINDOW.load(super::Ordering::Acquire));
+            assert!(
+                super::MainWindowRecoveryGuard::try_acquire().is_none(),
+                "concurrent recovery acquisition must be rejected"
+            );
+            drop(guard);
+        }
+        assert!(!super::RECOVERING_MAIN_WINDOW.load(super::Ordering::Acquire));
     }
 }
