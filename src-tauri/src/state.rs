@@ -138,6 +138,23 @@ impl PlaybackGeneration {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedWindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+pub fn should_prevent_exit_on_window_close(
+    quitting: bool,
+    recovering_main_window: bool,
+    unload_webview_in_tray: bool,
+) -> bool {
+    !quitting && (recovering_main_window || unload_webview_in_tray)
+}
+
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub app_data_dir: PathBuf,
@@ -162,6 +179,8 @@ pub struct AppState {
     pub radio_expand_lock: tokio::sync::Mutex<()>,
     pub config_save_seq: AtomicU64,
     pub window_visible: AtomicBool,
+    pub quitting: AtomicBool,
+    pub saved_window_geometry: Mutex<Option<SavedWindowGeometry>>,
 }
 
 impl AppState {
@@ -820,5 +839,34 @@ mod tests {
         cache.clear();
         assert!(cache.get_search("yeat").is_none());
         assert!(cache.get_collection("playlist", "PL123").is_none());
+    }
+
+    #[test]
+    fn exit_prevention_allows_explicit_quit_and_protects_ephemeral_tray_or_recovery() {
+        assert!(!super::should_prevent_exit_on_window_close(
+            true, false, false
+        ));
+        assert!(!super::should_prevent_exit_on_window_close(
+            true, true, false
+        ));
+        assert!(!super::should_prevent_exit_on_window_close(
+            true, false, true
+        ));
+        assert!(!super::should_prevent_exit_on_window_close(
+            true, true, true
+        ));
+
+        assert!(!super::should_prevent_exit_on_window_close(
+            false, false, false
+        ));
+        assert!(super::should_prevent_exit_on_window_close(
+            false, false, true
+        ));
+        assert!(super::should_prevent_exit_on_window_close(
+            false, true, false
+        ));
+        assert!(super::should_prevent_exit_on_window_close(
+            false, true, true
+        ));
     }
 }

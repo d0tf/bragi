@@ -1,5 +1,5 @@
 use crate::audio::engine::AudioCommand;
-use crate::state::SharedAppState;
+use crate::state::{SavedWindowGeometry, SharedAppState};
 use parking_lot::Mutex;
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 use std::collections::VecDeque;
@@ -95,12 +95,59 @@ fn sync_smtc_and_discord(state: &SharedAppState, is_playing: bool, position_secs
     }
 }
 
+#[cfg(target_os = "windows")]
+static SMTC_PARKING_HWND: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn create_smtc_parking_hwnd() -> Option<*mut std::ffi::c_void> {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+    use windows::core::{PCWSTR, w};
+
+    let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!("BragiSMTC"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(HINSTANCE(hmodule.0)),
+            None,
+        )
+    }
+    .ok()?;
+    Some(hwnd.0)
+}
+
+fn parking_smtc_hwnd() -> Option<*mut std::ffi::c_void> {
+    #[cfg(target_os = "windows")]
+    {
+        (*SMTC_PARKING_HWND.get_or_init(|| create_smtc_parking_hwnd().map(|ptr| ptr as usize)))
+            .map(|addr| addr as *mut std::ffi::c_void)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Attach Windows System Media Transport Controls (SMTC) so hardware media keys
 /// and the Windows 10/11 volume flyout display track art and control Bragi.
 pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<MediaControls> {
-    let main_win = app.get_webview_window("main")?;
     #[cfg(target_os = "windows")]
-    let hwnd = main_win.hwnd().ok().map(|h| h.0);
+    let hwnd = parking_smtc_hwnd().or_else(|| {
+        app.get_webview_window("main")
+            .and_then(|w| w.hwnd().ok().map(|h| h.0))
+    });
+    #[cfg(target_os = "windows")]
+    hwnd?;
     #[cfg(not(target_os = "windows"))]
     let hwnd: Option<*mut std::ffi::c_void> = None;
 
@@ -374,6 +421,7 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
                 });
             }
             "tray_quit" => {
+                state_menu.quitting.store(true, Ordering::Release);
                 state_menu.persist_config();
                 state_menu.persist_session();
                 state_menu.discord.clear();
@@ -410,13 +458,70 @@ fn rebind_windows_smtc(app: &AppHandle, state: &SharedAppState) {
     }
 }
 
+fn capture_window_geometry(win: &tauri::WebviewWindow, state: &SharedAppState) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+
+    let maximized = win.is_maximized().unwrap_or(false);
+    if maximized {
+        let mut geom = state.saved_window_geometry.lock();
+        if let Some(existing) = geom.as_mut() {
+            existing.maximized = true;
+        } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+            if size.width > 0 && size.height > 0 && pos.x > -16000 && pos.y > -16000 {
+                *geom = Some(SavedWindowGeometry {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized: true,
+                });
+            }
+        }
+        return;
+    }
+
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+        if size.width > 0 && size.height > 0 && pos.x > -16000 && pos.y > -16000 {
+            *state.saved_window_geometry.lock() = Some(SavedWindowGeometry {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            });
+        }
+    }
+}
+
+fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
+    state.window_visible.store(false, Ordering::Relaxed);
+    if let Some(win) = app.get_webview_window("main") {
+        capture_window_geometry(&win, state);
+        let should_unload = state.config.lock().general.unload_webview_in_tray
+            && app.get_webview_window("ytm-login").is_none();
+        if should_unload {
+            if let Err(err) = win.destroy() {
+                tracing::warn!("Failed to destroy main window on tray unload: {err}");
+                let _ = win.hide();
+            }
+        } else {
+            let _ = win.hide();
+        }
+    }
+}
+
 async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
     let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
     };
 
-    // Unhook old SMTC controls before destroying the old HWND.
-    *state.smtc.lock() = None;
+    let using_parking_hwnd = parking_smtc_hwnd().is_some();
+    if !using_parking_hwnd {
+        // Unhook old SMTC controls before destroying the fallback main HWND.
+        *state.smtc.lock() = None;
+    }
     if let Some(old_win) = app.get_webview_window("main") {
         let _ = old_win.destroy();
         tokio::time::sleep(Duration::from_millis(180)).await;
@@ -428,10 +533,25 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
         return;
     };
 
-    match tauri::WebviewWindowBuilder::from_config(&app, &win_cfg).and_then(|b| b.build()) {
+    match tauri::WebviewWindowBuilder::from_config(&app, &win_cfg)
+        .and_then(|b| b.visible(false).build())
+    {
         Ok(new_win) => {
+            if let Some(geom) = *state.saved_window_geometry.lock() {
+                if geom.width > 0 && geom.height > 0 {
+                    let _ = new_win.set_size(tauri::PhysicalSize::new(geom.width, geom.height));
+                }
+                if geom.x > -16000 && geom.y > -16000 {
+                    let _ = new_win.set_position(tauri::PhysicalPosition::new(geom.x, geom.y));
+                }
+                if geom.maximized {
+                    let _ = new_win.maximize();
+                }
+            }
             attach_main_window_lifecycle(app.clone(), new_win.clone(), state.clone());
-            rebind_windows_smtc(&app, &state);
+            if !using_parking_hwnd {
+                rebind_windows_smtc(&app, &state);
+            }
             state.window_visible.store(true, Ordering::Relaxed);
             let _ = new_win.show();
             let _ = new_win.set_focus();
@@ -448,7 +568,9 @@ async fn park_dead_main_window_in_tray(app: AppHandle, state: SharedAppState) {
         return;
     };
     state.window_visible.store(false, Ordering::Relaxed);
-    *state.smtc.lock() = None;
+    if parking_smtc_hwnd().is_none() {
+        *state.smtc.lock() = None;
+    }
     if let Some(dead_win) = app.get_webview_window("main") {
         let _ = dead_win.destroy();
         tokio::time::sleep(Duration::from_millis(180)).await;
@@ -460,7 +582,7 @@ pub fn attach_main_window_lifecycle(
     win: tauri::WebviewWindow,
     state: SharedAppState,
 ) {
-    attach_webview_process_failed_recovery(app, &win, state.clone());
+    attach_webview_process_failed_recovery(app.clone(), &win, state.clone());
     let win_clone = win.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
@@ -469,18 +591,22 @@ pub fn attach_main_window_lifecycle(
             let close_to_tray = state.config.lock().general.close_to_tray;
             if close_to_tray {
                 api.prevent_close();
-                let _ = win_clone.hide();
-                state.window_visible.store(false, Ordering::Relaxed);
+                send_main_window_to_tray(&app, &state);
             } else {
+                state.quitting.store(true, Ordering::Release);
                 state.discord.clear();
             }
         }
         WindowEvent::Resized(_) => {
             let min_to_tray = state.config.lock().general.minimize_to_tray;
             if min_to_tray && win_clone.is_minimized().unwrap_or(false) {
-                let _ = win_clone.hide();
-                state.window_visible.store(false, Ordering::Relaxed);
+                send_main_window_to_tray(&app, &state);
+            } else {
+                capture_window_geometry(&win_clone, &state);
             }
+        }
+        WindowEvent::Moved(_) => {
+            capture_window_geometry(&win_clone, &state);
         }
         WindowEvent::Focused(true) => {
             state.window_visible.store(true, Ordering::Relaxed);
@@ -600,19 +726,15 @@ pub fn show_or_recreate_main_window(app: &AppHandle) {
 
 pub fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let visible = win.is_visible().unwrap_or(true);
+        let visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
         if visible {
-            let _ = win.hide();
             if let Some(st) = app.try_state::<SharedAppState>() {
-                st.window_visible.store(false, Ordering::Relaxed);
+                send_main_window_to_tray(app, st.inner());
+            } else {
+                let _ = win.hide();
             }
         } else {
-            let _ = win.show();
-            if let Some(st) = app.try_state::<SharedAppState>() {
-                st.window_visible.store(true, Ordering::Relaxed);
-            }
-            let _ = win.unminimize();
-            let _ = win.set_focus();
+            show_or_recreate_main_window(app);
         }
     } else if should_recreate_window_on_tray_click(
         false,
