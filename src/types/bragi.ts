@@ -88,6 +88,7 @@ export interface GeneralConfig {
   resume_last_session: boolean;
   auto_discover_radio: boolean;
   unload_webview_in_tray?: boolean;
+  loudness_normalization?: boolean;
 }
 
 export interface AppearanceConfig {

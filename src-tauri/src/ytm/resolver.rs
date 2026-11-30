@@ -201,6 +201,12 @@ pub fn parse_innertube_player_audio_streams(
         })
         .unwrap_or(0.0);
 
+    let player_loudness_db = val
+        .pointer("/playerConfig/audioConfig/loudnessDb")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && (-60.0..=30.0).contains(v))
+        .map(|v| v as f32);
+
     let mut primary = Vec::new();
     let mut he_aac_fallback = Vec::new();
 
@@ -260,6 +266,12 @@ pub fn parse_innertube_player_audio_streams(
             .map(|ms| ms / 1000.0)
             .filter(|&secs| secs > 1.0)
             .unwrap_or(video_len_secs);
+        let loudness_db = f
+            .get("loudnessDb")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && (-60.0..=30.0).contains(v))
+            .map(|v| v as f32)
+            .or(player_loudness_db);
 
         let stream = ResolvedAudioStream {
             info: AudioStreamInfo {
@@ -275,6 +287,7 @@ pub fn parse_innertube_player_audio_streams(
             mime_type: mime.to_string(),
             user_agent: user_agent.map(str::to_string),
             duration_secs: format_dur_secs,
+            loudness_db,
         };
 
         if is_he_aac {
@@ -441,6 +454,7 @@ pub async fn resolve_audio_streams(
                     mime_type: s.mime,
                     user_agent: None,
                     duration_secs: rp_dur,
+                    loudness_db: None,
                 });
             }
             if let Some(verified) = select_verified_stream(http, rp_candidates, quality_cfg).await {
@@ -652,6 +666,7 @@ async fn resolve_via_yt_dlp(
             mime_type: mime.into(),
             user_agent: None,
             duration_secs: yt_dlp_dur,
+            loudness_db: None,
         });
     }
 
@@ -681,6 +696,7 @@ mod tests {
             },
             user_agent: None,
             duration_secs: 180.0,
+            loudness_db: None,
         }
     }
 
@@ -904,5 +920,78 @@ mod tests {
             err.contains("exceeded"),
             "expected error mentioning exceeded limit, got: {err}"
         );
+    }
+
+    #[test]
+    fn parses_player_loudness_db_and_ignores_out_of_range_values() {
+        let with_loudness = json!({
+            "playerConfig": { "audioConfig": { "loudnessDb": 4.5 } },
+            "videoDetails": { "lengthSeconds": "180" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/251",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 128000
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://cdn.example/140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "loudnessDb": -2.25
+                    }
+                ]
+            }
+        });
+        let streams = parse_innertube_player_audio_streams(&with_loudness, "test", None);
+        assert_eq!(streams.len(), 2);
+        let opus = streams.iter().find(|s| s.info.itag == 251).unwrap();
+        assert_eq!(opus.loudness_db, Some(4.5));
+        let aac = streams.iter().find(|s| s.info.itag == 140).unwrap();
+        assert_eq!(aac.loudness_db, Some(-2.25));
+
+        let missing_loudness = json!({
+            "videoDetails": { "lengthSeconds": "180" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/251",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 128000
+                    }
+                ]
+            }
+        });
+        let streams_missing = parse_innertube_player_audio_streams(&missing_loudness, "test", None);
+        assert_eq!(streams_missing.len(), 1);
+        assert_eq!(streams_missing[0].loudness_db, None);
+
+        let extreme_loudness = json!({
+            "playerConfig": { "audioConfig": { "loudnessDb": 999.0 } },
+            "videoDetails": { "lengthSeconds": "180" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "url": "https://cdn.example/251",
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 128000
+                    },
+                    {
+                        "itag": 140,
+                        "url": "https://cdn.example/140",
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "loudnessDb": -120.0
+                    }
+                ]
+            }
+        });
+        let streams_extreme = parse_innertube_player_audio_streams(&extreme_loudness, "test", None);
+        assert_eq!(streams_extreme.len(), 2);
+        assert!(streams_extreme.iter().all(|s| s.loudness_db.is_none()));
     }
 }

@@ -377,6 +377,7 @@ pub struct GeneralConfig {
     pub resume_last_session: bool,
     pub auto_discover_radio: bool,
     pub unload_webview_in_tray: bool,
+    pub loudness_normalization: bool,
 }
 
 impl Default for GeneralConfig {
@@ -388,6 +389,7 @@ impl Default for GeneralConfig {
             resume_last_session: true,
             auto_discover_radio: true,
             unload_webview_in_tray: false,
+            loudness_normalization: false,
         }
     }
 }
