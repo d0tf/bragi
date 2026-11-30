@@ -298,6 +298,7 @@ pub fn run() {
                 initial_config.precise_volume.saved_volume,
                 initial_config.precise_volume.exponential_curve,
                 initial_config.general.loudness_normalization,
+                initial_config.general.audio_output_device.clone(),
                 playback_generation.shared(),
                 move |evt| {
                     let Some(st) = shared_state_cb.lock().clone() else {
@@ -504,6 +505,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::get_builtin_eq_presets,
+            commands::list_audio_output_devices,
             commands::update_config,
             commands::update_equalizer,
             commands::get_auth_state,
