@@ -314,23 +314,17 @@ fn spawn_background_cache_download(
 struct PrefetchInFlightGuard {
     state: SharedAppState,
     generation: u64,
+    epoch: u64,
     video_id: String,
-    keep_dedup_on_drop: bool,
 }
 
 impl Drop for PrefetchInFlightGuard {
     fn drop(&mut self) {
-        if self.keep_dedup_on_drop {
-            return;
-        }
-        let mut pf = self.state.next_prefetch.lock();
-        if pf
-            .in_flight_key
-            .as_ref()
-            .is_some_and(|(g, id)| *g == self.generation && id == &self.video_id)
-        {
-            pf.in_flight_key = None;
-        }
+        self.state.next_prefetch.lock().clear_in_flight_if_matches(
+            self.generation,
+            self.epoch,
+            &self.video_id,
+        );
     }
 }
 
@@ -355,26 +349,22 @@ pub(crate) fn maybe_spawn_next_track_prefetch(
         )
     };
 
-    {
-        let mut pf = state.next_prefetch.lock();
-        if !pf.should_start(
-            generation,
-            &video_id,
-            quality_cfg.preference.clone(),
-            quality_cfg.codec_preference.clone(),
-        ) {
-            return;
-        }
-        pf.in_flight_key = Some((generation, video_id.clone()));
-    }
+    let Some(started_epoch) = state.next_prefetch.lock().begin_attempt(
+        generation,
+        &video_id,
+        quality_cfg.preference.clone(),
+        quality_cfg.codec_preference.clone(),
+    ) else {
+        return;
+    };
 
     let st = state.clone();
     tauri::async_runtime::spawn(async move {
-        let mut in_flight_guard = PrefetchInFlightGuard {
+        let _in_flight_guard = PrefetchInFlightGuard {
             state: st.clone(),
             generation,
+            epoch: started_epoch,
             video_id: video_id.clone(),
-            keep_dedup_on_drop: false,
         };
 
         if !st.is_playback_generation_current(generation) {
@@ -388,10 +378,11 @@ pub(crate) fn maybe_spawn_next_track_prefetch(
                 CacheLookup::ExactHit(_, _)
             )
         {
-            // Keep in_flight_key for this (generation, video_id) so remaining 12 Hz ticks
-            // do not repeatedly spawn disk metadata checks for an already-cached next track.
+            // Suppress remaining 12 Hz ticks for this (generation, epoch, video_id)
+            // so an already-cached next track does not trigger repeated disk metadata checks.
+            let mut pf = st.next_prefetch.lock();
             if st.is_playback_generation_current(generation) {
-                in_flight_guard.keep_dedup_on_drop = true;
+                pf.finish_suppressed(generation, started_epoch, &video_id);
             }
             return;
         }
@@ -424,30 +415,44 @@ pub(crate) fn maybe_spawn_next_track_prefetch(
             let cfg = st.config.lock();
             cfg.quality_changer.preference == quality_cfg.preference
                 && cfg.quality_changer.codec_preference == quality_cfg.codec_preference
+                && cfg.quality_changer.yt_dlp_fallback == quality_cfg.yt_dlp_fallback
+                && cfg.quality_changer.yt_dlp_path == quality_cfg.yt_dlp_path
         };
         if !quality_matches {
             return;
         }
 
-        if let Ok((chosen, available)) = stream_res {
-            let prefetched = crate::state::PrefetchedTrack {
-                video_id: video_id.clone(),
-                quality_pref: quality_cfg.preference.clone(),
-                codec_pref: quality_cfg.codec_preference.clone(),
-                chosen: chosen.clone(),
-                available,
-                segments,
-                fetched_at: std::time::Instant::now(),
-            };
-            {
-                let mut pf = st.next_prefetch.lock();
-                if st.is_playback_generation_current(generation) {
-                    pf.ready = Some(prefetched);
+        match stream_res {
+            Ok((chosen, available)) => {
+                let prefetched = crate::state::PrefetchedTrack {
+                    video_id: video_id.clone(),
+                    quality_pref: quality_cfg.preference.clone(),
+                    codec_pref: quality_cfg.codec_preference.clone(),
+                    chosen: chosen.clone(),
+                    available,
+                    segments,
+                    fetched_at: std::time::Instant::now(),
+                };
+                let stored = {
+                    let mut pf = st.next_prefetch.lock();
+                    if st.is_playback_generation_current(generation) {
+                        pf.finish_ready(generation, started_epoch, prefetched)
+                    } else {
+                        false
+                    }
+                };
+                let cache_still_enabled = st.config.lock().audio_cache.enabled;
+                if stored && cache_still_enabled && st.is_playback_generation_current(generation) {
+                    spawn_background_cache_download(&st, video_id, chosen, quality_cfg);
                 }
             }
-            let cache_still_enabled = st.config.lock().audio_cache.enabled;
-            if cache_still_enabled && st.is_playback_generation_current(generation) {
-                spawn_background_cache_download(&st, video_id, chosen, quality_cfg);
+            Err(_) => {
+                // Suppress remaining 12 Hz ticks in this (generation, epoch, video_id)
+                // so offline or unplayable next tracks do not cause a retry storm.
+                let mut pf = st.next_prefetch.lock();
+                if st.is_playback_generation_current(generation) {
+                    pf.finish_suppressed(generation, started_epoch, &video_id);
+                }
             }
         }
     });
