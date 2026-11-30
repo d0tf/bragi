@@ -1,10 +1,10 @@
 use crate::audio::cache::AudioCache;
 use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CodecPreference, QualityPreference};
 use crate::models::{
-    CollectionDetail, LastSessionSnapshot, LibraryData, PlayerStateSnapshot, ResolvedAudioStream,
-    ResolvedVideoStream, ShelfItem, TrackItem,
+    AudioStreamInfo, CollectionDetail, LastSessionSnapshot, LibraryData, PlayerStateSnapshot,
+    ResolvedAudioStream, ResolvedVideoStream, ShelfItem, SponsorSegment, TrackItem,
 };
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
@@ -23,6 +23,7 @@ const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHED_COLLECTIONS: usize = 64;
 const MAX_CACHED_SEARCHES: usize = 48;
 const MAX_AMBIENT_VIDEOS: usize = 8;
+const PREFETCH_STREAM_TTL: Duration = Duration::from_secs(25 * 60);
 
 type CachedSearchResult = (Vec<TrackItem>, Vec<ShelfItem>);
 
@@ -155,6 +156,105 @@ pub fn should_prevent_exit_on_window_close(
     !quitting && (recovering_main_window || unload_webview_in_tray)
 }
 
+#[derive(Debug, Clone)]
+pub struct PrefetchedTrack {
+    pub video_id: String,
+    pub quality_pref: QualityPreference,
+    pub codec_pref: CodecPreference,
+    pub chosen: ResolvedAudioStream,
+    pub available: Vec<AudioStreamInfo>,
+    pub segments: Vec<SponsorSegment>,
+    pub fetched_at: Instant,
+}
+
+#[derive(Default)]
+pub struct NextTrackPrefetchState {
+    pub in_flight_key: Option<(u64, String)>,
+    pub ready: Option<PrefetchedTrack>,
+}
+
+impl NextTrackPrefetchState {
+    pub fn should_start(
+        &self,
+        generation: u64,
+        video_id: &str,
+        q_pref: QualityPreference,
+        c_pref: CodecPreference,
+    ) -> bool {
+        if self
+            .in_flight_key
+            .as_ref()
+            .is_some_and(|(g, id)| *g == generation && id == video_id)
+        {
+            return false;
+        }
+        if self.ready.as_ref().is_some_and(|entry| {
+            entry.video_id == video_id
+                && entry.quality_pref == q_pref
+                && entry.codec_pref == c_pref
+                && entry.fetched_at.elapsed() < PREFETCH_STREAM_TTL
+        }) {
+            return false;
+        }
+        true
+    }
+
+    pub fn take_matching(
+        &mut self,
+        video_id: &str,
+        q_pref: QualityPreference,
+        c_pref: CodecPreference,
+    ) -> Option<PrefetchedTrack> {
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|entry| entry.fetched_at.elapsed() >= PREFETCH_STREAM_TTL)
+        {
+            self.ready = None;
+            return None;
+        }
+        let matches = self.ready.as_ref().is_some_and(|entry| {
+            entry.video_id == video_id && entry.quality_pref == q_pref && entry.codec_pref == c_pref
+        });
+        if matches { self.ready.take() } else { None }
+    }
+
+    pub fn clear(&mut self) {
+        self.in_flight_key = None;
+        self.ready = None;
+    }
+}
+
+pub fn select_prefetch_candidate(
+    ps: &PlayerStateSnapshot,
+    position_secs: f64,
+    duration_secs: f64,
+) -> Option<String> {
+    if !ps.is_playing || ps.is_buffering || ps.shuffle || ps.repeat_mode == "one" {
+        return None;
+    }
+    if !duration_secs.is_finite() || !position_secs.is_finite() || duration_secs <= 25.0 {
+        return None;
+    }
+    let remaining = duration_secs - position_secs;
+    if !(1.0..=18.0).contains(&remaining) {
+        return None;
+    }
+    let target_idx = match ps.queue_index.checked_add(1) {
+        Some(next_idx) if next_idx < ps.queue.len() => next_idx,
+        _ if ps.repeat_mode == "all" && ps.queue.len() > 1 => 0,
+        _ => return None,
+    };
+    let target = ps.queue.get(target_idx)?;
+    if ps.current_track.as_ref().map(|t| t.video_id.as_str()) == Some(target.video_id.as_str()) {
+        return None;
+    }
+    if !crate::ytm::is_valid_youtube_id(&target.video_id) {
+        return None;
+    }
+    Some(target.video_id.clone())
+}
+
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub app_data_dir: PathBuf,
@@ -181,6 +281,7 @@ pub struct AppState {
     pub window_visible: AtomicBool,
     pub quitting: AtomicBool,
     pub saved_window_geometry: Mutex<Option<SavedWindowGeometry>>,
+    pub next_prefetch: Mutex<NextTrackPrefetchState>,
 }
 
 impl AppState {
@@ -459,13 +560,17 @@ pub fn apply_last_session(ps: &mut PlayerStateSnapshot, session: LastSessionSnap
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchCache, MAX_CACHED_COLLECTIONS, MAX_CACHED_SEARCHES, PlaybackGeneration,
-        apply_last_session, build_last_session_snapshot, load_last_session, sanitize_artwork_url,
+        FetchCache, MAX_CACHED_COLLECTIONS, MAX_CACHED_SEARCHES, NextTrackPrefetchState,
+        PREFETCH_STREAM_TTL, PlaybackGeneration, PrefetchedTrack, apply_last_session,
+        build_last_session_snapshot, load_last_session, sanitize_artwork_url,
+        select_prefetch_candidate,
     };
+    use crate::config::{CodecPreference, QualityPreference};
     use crate::models::{
-        CollectionDetail, LastSessionSnapshot, PlayerStateSnapshot, ShelfItem, TrackItem,
+        AudioStreamInfo, CollectionDetail, LastSessionSnapshot, PlayerStateSnapshot,
+        ResolvedAudioStream, ShelfItem, SponsorSegment, TrackItem,
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn make_track(i: usize) -> TrackItem {
         TrackItem {
@@ -868,5 +973,212 @@ mod tests {
         assert!(super::should_prevent_exit_on_window_close(
             false, true, true
         ));
+    }
+
+    #[test]
+    fn select_prefetch_candidate_triggers_in_eof_window_and_skips_shuffle_or_repeat_one() {
+        let queue = vec![make_track(1), make_track(2), make_track(3)];
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(queue[0].clone()),
+            is_playing: true,
+            is_buffering: false,
+            position_secs: 185.0,
+            duration_secs: 200.0,
+            repeat_mode: "off".into(),
+            shuffle: false,
+            queue: queue.clone(),
+            queue_index: 0,
+            ..Default::default()
+        };
+
+        // 15s remaining on a 200s track with next track in queue -> prefetch next track
+        assert_eq!(
+            select_prefetch_candidate(&ps, 185.0, 200.0).as_deref(),
+            Some("vid_0002")
+        );
+        // Boundary checks: 18s and 1s remaining inclusive
+        assert_eq!(
+            select_prefetch_candidate(&ps, 182.0, 200.0).as_deref(),
+            Some("vid_0002")
+        );
+        assert_eq!(
+            select_prefetch_candidate(&ps, 199.0, 200.0).as_deref(),
+            Some("vid_0002")
+        );
+
+        // > 18s remaining or < 1s remaining -> None
+        assert_eq!(select_prefetch_candidate(&ps, 181.9, 200.0), None);
+        assert_eq!(select_prefetch_candidate(&ps, 199.1, 200.0), None);
+
+        // Short track (<= 25s) or non-finite -> None
+        assert_eq!(select_prefetch_candidate(&ps, 15.0, 25.0), None);
+        assert_eq!(select_prefetch_candidate(&ps, 10.0, 20.0), None);
+        assert_eq!(select_prefetch_candidate(&ps, f64::NAN, 200.0), None);
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, f64::INFINITY), None);
+
+        // Paused, buffering, shuffle, or repeat_mode == "one" -> None
+        ps.is_playing = false;
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, 200.0), None);
+        ps.is_playing = true;
+        ps.is_buffering = true;
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, 200.0), None);
+        ps.is_buffering = false;
+        ps.shuffle = true;
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, 200.0), None);
+        ps.shuffle = false;
+        ps.repeat_mode = "one".into();
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, 200.0), None);
+
+        // Last track with repeat_mode == "off" -> None; with "all" -> wraps to queue[0]
+        ps.queue_index = 2;
+        ps.current_track = Some(queue[2].clone());
+        ps.repeat_mode = "off".into();
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, 200.0), None);
+        ps.repeat_mode = "all".into();
+        assert_eq!(
+            select_prefetch_candidate(&ps, 185.0, 200.0).as_deref(),
+            Some("vid_0001")
+        );
+
+        // Same video_id as current track or invalid YouTube ID -> None
+        let mut bad_next = make_track(4);
+        bad_next.video_id = "../invalid".into();
+        ps.queue = vec![queue[0].clone(), queue[0].clone(), bad_next];
+        ps.queue_index = 0;
+        ps.current_track = Some(queue[0].clone());
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, 200.0), None);
+        ps.queue_index = 1;
+        assert_eq!(select_prefetch_candidate(&ps, 185.0, 200.0), None);
+    }
+
+    #[test]
+    fn next_track_prefetch_state_deduplicates_and_rejects_mismatched_quality() {
+        let mut state = NextTrackPrefetchState::default();
+        assert!(state.should_start(
+            1,
+            "vid_0002",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+
+        // Same (generation, video_id) in-flight deduplicates
+        state.in_flight_key = Some((1, "vid_0002".into()));
+        assert!(!state.should_start(
+            1,
+            "vid_0002",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+        // Different generation or video_id may start
+        assert!(state.should_start(
+            2,
+            "vid_0002",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+        assert!(state.should_start(
+            1,
+            "vid_0003",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+
+        // Populate ready entry and clear in-flight
+        state.in_flight_key = None;
+        let sample_stream = ResolvedAudioStream {
+            info: AudioStreamInfo {
+                itag: 251,
+                codec: "opus".into(),
+                bitrate_kbps: 160,
+                sample_rate: 48_000,
+                quality_label: "High (160 kbps)".into(),
+                source: "ytm-visionos".into(),
+            },
+            url: "https://example.com/audio.webm".into(),
+            content_length: 1024,
+            mime_type: "audio/webm".into(),
+            user_agent: None,
+            duration_secs: 200.0,
+            loudness_db: Some(-4.5),
+        };
+        state.ready = Some(PrefetchedTrack {
+            video_id: "vid_0002".into(),
+            quality_pref: QualityPreference::High,
+            codec_pref: CodecPreference::Opus,
+            chosen: sample_stream,
+            available: Vec::new(),
+            segments: vec![SponsorSegment {
+                uuid: "seg-1".into(),
+                category: "sponsor".into(),
+                start: 5.0,
+                end: 15.0,
+            }],
+            fetched_at: Instant::now(),
+        });
+
+        // Matching unexpired ready suppresses duplicate prefetch, while mismatched quality does not
+        assert!(!state.should_start(
+            2,
+            "vid_0002",
+            QualityPreference::High,
+            CodecPreference::Opus
+        ));
+        assert!(state.should_start(2, "vid_0002", QualityPreference::Low, CodecPreference::Opus));
+        assert!(state.should_start(2, "vid_0002", QualityPreference::High, CodecPreference::Aac));
+
+        // take_matching rejects mismatched quality/codec/video_id without consuming
+        assert!(
+            state
+                .take_matching("vid_0002", QualityPreference::Low, CodecPreference::Opus)
+                .is_none()
+        );
+        assert!(
+            state
+                .take_matching("vid_0002", QualityPreference::High, CodecPreference::Aac)
+                .is_none()
+        );
+        assert!(
+            state
+                .take_matching("vid_9999", QualityPreference::High, CodecPreference::Opus)
+                .is_none()
+        );
+        assert!(state.ready.is_some());
+
+        // Matching take_matching returns entry and consumes ready
+        let taken = state
+            .take_matching("vid_0002", QualityPreference::High, CodecPreference::Opus)
+            .expect("matching prefetched track");
+        assert_eq!(taken.video_id, "vid_0002");
+        assert_eq!(taken.chosen.loudness_db, Some(-4.5));
+        assert_eq!(taken.segments.len(), 1);
+        assert!(state.ready.is_none());
+
+        // Expired ready is cleared and allows re-prefetch (when system uptime allows backdating Instant)
+        if let Some(expired_at) =
+            Instant::now().checked_sub(PREFETCH_STREAM_TTL + Duration::from_secs(1))
+        {
+            state.ready = Some(PrefetchedTrack {
+                fetched_at: expired_at,
+                ..taken
+            });
+            assert!(state.should_start(
+                2,
+                "vid_0002",
+                QualityPreference::High,
+                CodecPreference::Opus
+            ));
+            assert!(
+                state
+                    .take_matching("vid_0002", QualityPreference::High, CodecPreference::Opus)
+                    .is_none()
+            );
+            assert!(state.ready.is_none());
+        }
+
+        // clear() resets both in_flight_key and ready
+        state.in_flight_key = Some((3, "vid_0005".into()));
+        state.clear();
+        assert!(state.in_flight_key.is_none());
+        assert!(state.ready.is_none());
     }
 }

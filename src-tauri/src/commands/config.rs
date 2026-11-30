@@ -33,6 +33,7 @@ struct ConfigUpdateEffects {
     volume_curve_changed: bool,
     loudness_norm_changed: bool,
     output_device_changed: bool,
+    quality_changed: bool,
     discord_changed: bool,
     cache_enabled_changed: bool,
     cache_budget_changed: bool,
@@ -60,6 +61,10 @@ fn merge_config_update(
             != incoming.general.loudness_normalization,
         output_device_changed: prev.general.audio_output_device
             != incoming.general.audio_output_device,
+        quality_changed: prev.quality_changer.preference != incoming.quality_changer.preference
+            || prev.quality_changer.codec_preference != incoming.quality_changer.codec_preference
+            || prev.quality_changer.yt_dlp_fallback != incoming.quality_changer.yt_dlp_fallback
+            || prev.quality_changer.yt_dlp_path != incoming.quality_changer.yt_dlp_path,
         discord_changed: prev.discord != incoming.discord,
         cache_enabled_changed: prev.audio_cache.enabled != incoming.audio_cache.enabled,
         cache_budget_changed: prev.audio_cache.max_size_mb != incoming.audio_cache.max_size_mb,
@@ -117,6 +122,11 @@ pub fn update_config(
         state.audio.send(AudioCommand::SetOutputDevice(
             merged.general.audio_output_device.clone(),
         ));
+    }
+
+    // Invalidate pre-resolved next track when quality/codec preferences change
+    if effects.quality_changed {
+        state.next_prefetch.lock().clear();
     }
 
     // Sync Discord Rich Presence live only when Discord settings actually changed
@@ -249,6 +259,7 @@ mod tests {
         assert!(!effects.volume_curve_changed);
         assert!(!effects.loudness_norm_changed);
         assert!(!effects.output_device_changed);
+        assert!(!effects.quality_changed);
         assert!(!effects.discord_changed);
         assert!(!effects.cache_enabled_changed);
         assert!(!effects.cache_budget_changed);
@@ -268,8 +279,22 @@ mod tests {
         assert!(effects2.volume_curve_changed);
         assert!(effects2.loudness_norm_changed);
         assert!(!effects2.output_device_changed);
+        assert!(!effects2.quality_changed);
         assert!(effects2.eq_changed);
         assert!(effects2.discord_changed);
+
+        // Changing quality preference or codec preference sets quality_changed without unrelated flags
+        let mut quality_change = merged2.clone();
+        quality_change.quality_changer.preference = crate::config::QualityPreference::High;
+        let (merged3, effects3) = merge_config_update(&merged2, quality_change);
+        assert!(effects3.quality_changed);
+        assert!(!effects3.eq_changed);
+        assert!(!effects3.output_device_changed);
+
+        let mut codec_change = merged3.clone();
+        codec_change.quality_changer.codec_preference = crate::config::CodecPreference::Opus;
+        let (_merged4, effects4) = merge_config_update(&merged3, codec_change);
+        assert!(effects4.quality_changed);
     }
 
     #[test]
