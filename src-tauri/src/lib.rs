@@ -247,14 +247,7 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.show();
-                if let Some(st) = app.try_state::<SharedAppState>() {
-                    st.window_visible.store(true, Ordering::Relaxed);
-                }
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-            }
+            platform::windows::show_or_recreate_main_window(app);
         }))
         .setup(|app| {
             let app_data_dir = app
