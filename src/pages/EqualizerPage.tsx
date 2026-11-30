@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   RotateCcw,
   Plus,
   Trash2,
   Sliders,
   SplitSquareHorizontal,
+  Upload,
+  Download,
 } from 'lucide-react';
 import {
   Button,
@@ -18,6 +20,14 @@ import {
   Text,
   Toggle,
 } from '@/components/ui';
+import {
+  MAX_EQ_PRESET_FILE_BYTES,
+  hasParametricOverrides,
+  parseEqPresetFile,
+  sanitizePresetFileName,
+  sanitizePresetName,
+  serializeAutoEqText,
+} from '@/lib/eqPresets';
 import { useAppStore } from '@/stores/appStore';
 import type { EqBandConfig, EqPreset, FilterType } from '@/types/bragi';
 
@@ -100,6 +110,14 @@ export function EqualizerPage() {
 
   const [newPresetName, setNewPresetName] = useState('');
   const [savingPreset, setSavingPreset] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!importError) return;
+    const timer = window.setTimeout(() => setImportError(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [importError]);
 
   const eq = config?.equalizer;
 
@@ -169,6 +187,7 @@ export function EqualizerPage() {
   };
 
   const applyPreset = (preset: EqPreset) => {
+    setImportError(null);
     void updateEqualizer({
       ...eq,
       enabled: true,
@@ -187,6 +206,7 @@ export function EqualizerPage() {
   const handleSaveCustomPreset = () => {
     const trimmed = newPresetName.trim();
     if (!trimmed) return;
+    setImportError(null);
     const preset: EqPreset = {
       name: trimmed,
       preamp_db: eq.preamp_db,
@@ -201,6 +221,72 @@ export function EqualizerPage() {
     });
     setNewPresetName('');
     setSavingPreset(false);
+  };
+
+  const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (file.size > MAX_EQ_PRESET_FILE_BYTES) {
+      setImportError('Preset file exceeds the 64 KiB maximum size.');
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      const result = parseEqPresetFile(text, file.name);
+      if (!result.ok) {
+        setImportError(result.error);
+        return;
+      }
+
+      const collidesWithBuiltin = builtinPresets.some(
+        (b) => b.name.toLowerCase() === result.preset.name.toLowerCase(),
+      );
+      const uniqueName = collidesWithBuiltin
+        ? sanitizePresetName(`${result.preset.name.slice(0, 37)} (Imported)`)
+        : result.preset.name;
+      const imported: EqPreset = {
+        ...result.preset,
+        name: uniqueName,
+      };
+      const filtered = eq.custom_presets.filter((p) => p.name !== imported.name);
+      const nextProMode = eq.pro_mode || hasParametricOverrides(imported.bands);
+
+      setImportError(null);
+      await updateEqualizer({
+        ...eq,
+        enabled: true,
+        bypass: false,
+        pro_mode: nextProMode,
+        active_preset: imported.name,
+        preamp_db: imported.preamp_db,
+        bands: imported.bands.map((b) => ({ ...b })),
+        custom_presets: [...filtered, imported],
+      });
+    } catch {
+      setImportError('Failed to read the selected preset file.');
+    }
+  };
+
+  const handleExportPreset = () => {
+    setImportError(null);
+    const presetName = eq.active_preset?.trim() || 'Bragi EQ';
+    const content = serializeAutoEqText({
+      name: presetName,
+      preamp_db: eq.preamp_db,
+      bands: eq.bands,
+    });
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${sanitizePresetFileName(presetName)}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   };
 
   const deleteCustomPreset = (name: string) => {
@@ -329,7 +415,15 @@ export function EqualizerPage() {
 
       {/* Presets as neutral Chips (selected = ink-primary, never crimson) */}
       <Card padding="md" className="space-y-3">
-        <div className="flex items-center justify-between gap-3">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".txt,.json,text/plain,application/json"
+          className="hidden"
+          onChange={handleImportFile}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <Label>Presets</Label>
           {savingPreset ? (
             <div className="flex items-center gap-2">
@@ -350,16 +444,42 @@ export function EqualizerPage() {
               </Button>
             </div>
           ) : (
-            <Button variant="ghost" size="sm" onClick={() => setSavingPreset(true)}>
-              <Plus size={14} strokeWidth={1.75} />
-              Save preset
-            </Button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setImportError(null);
+                  fileInputRef.current?.click();
+                }}
+              >
+                <Upload size={14} strokeWidth={1.75} />
+                Import
+              </Button>
+              <Button variant="ghost" size="sm" onClick={handleExportPreset}>
+                <Download size={14} strokeWidth={1.75} />
+                Export
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setSavingPreset(true)}>
+                <Plus size={14} strokeWidth={1.75} />
+                Save preset
+              </Button>
+            </div>
           )}
         </div>
 
+        {importError && (
+          <Text size="xs" tone="ember" role="alert">
+            {importError}
+          </Text>
+        )}
+
         <div className="flex flex-wrap gap-2">
           {allPresets.map((preset) => (
-            <div key={preset.name} className="inline-flex items-center gap-1">
+            <div
+              key={`${preset.builtin ? 'builtin' : 'custom'}-${preset.name}`}
+              className="inline-flex items-center gap-1"
+            >
               <Chip
                 selected={eq.active_preset === preset.name}
                 onClick={() => applyPreset(preset)}
