@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { X, ListMusic } from 'lucide-react';
+import { X, ListMusic, LocateFixed } from 'lucide-react';
 import {
   Button,
   Heading,
@@ -40,18 +40,26 @@ export function QueueDrawer() {
   const listRef = useRef<HTMLDivElement>(null);
   const wasOpenRef = useRef(false);
 
-  // Keep the currently playing track visible as playback advances downward through the queue.
-  // Jump immediately when opening the drawer (no vertical bounce), and glide smoothly on track changes.
+  // Position the currently playing track once when the drawer opens — never yank scroll back
+  // while the user is browsing or auto-discovering tracks near the bottom.
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
-    if (!open || queue.length === 0) return;
+    if (!justOpened || queue.length === 0) return;
     const activeEl = listRef.current?.querySelector<HTMLElement>('[data-queue-current="true"]');
     activeEl?.scrollIntoView({
-      block: 'nearest',
-      behavior: justOpened || prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'center',
+      behavior: 'auto',
     });
-  }, [open, queueIndex, queue.length]);
+  }, [open, queue.length]);
+
+  const jumpToNowPlaying = () => {
+    const activeEl = listRef.current?.querySelector<HTMLElement>('[data-queue-current="true"]');
+    activeEl?.scrollIntoView({
+      block: 'center',
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+    });
+  };
 
   if (!open) return null;
 
@@ -127,6 +135,16 @@ export function QueueDrawer() {
           {queue.length > 0 && <Mono tone="muted">{queue.length}</Mono>}
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {queue.length > 0 && (
+            <IconButton
+              label="Jump to now playing"
+              title="Jump to now playing"
+              size="sm"
+              onClick={jumpToNowPlaying}
+            >
+              <LocateFixed size={15} strokeWidth={1.75} />
+            </IconButton>
+          )}
           {upcomingCount > 0 && (
             <Button
               variant="ghost"

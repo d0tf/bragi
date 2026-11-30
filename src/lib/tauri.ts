@@ -51,7 +51,7 @@ export const bragiApi = {
     invoke<CollectionDetail>('get_collection_detail', { id, kind }),
   resolveAmbientVideo: (videoId: string, title: string, artist: string) =>
     invoke<AmbientVideoInfo | null>('resolve_ambient_video', { videoId, title, artist }),
-  getLibraryData: () => invoke<LibraryData>('get_library_data'),
+  getLibraryData: (force = false) => invoke<LibraryData>('get_library_data', { force }),
 
   getPlayerState: () => invoke<PlayerStateSnapshot>('get_player_state'),
   playTrack: (track: TrackItem, queue?: TrackItem[], queueIndex?: number) =>

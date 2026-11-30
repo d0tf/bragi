@@ -269,39 +269,267 @@ pub(super) fn normalize_track_key(s: &str) -> String {
         .join(" ")
 }
 
-/// Deduplicate artist tracks by `video_id` AND normalized `(title, lead_artist)`,
-/// always keeping the higher-metadata entry (album-tagged audio track with duration over video dupes).
-pub fn dedupe_artist_tracks(tracks: Vec<TrackItem>) -> Vec<TrackItem> {
-    fn metadata_score(t: &TrackItem) -> u8 {
-        let mut score = 0u8;
-        if t.album
-            .as_deref()
-            .map(|a| !a.trim().is_empty())
-            .unwrap_or(false)
+fn is_musical_variant_tag(inner_lower: &str) -> bool {
+    const VARIANT_KEYWORDS: &[&str] = &[
+        "slowed",
+        "sped up",
+        "speed up",
+        "remix",
+        "live",
+        "acoustic",
+        "instrumental",
+        "nightcore",
+        "reverb",
+        "chopped",
+        "screwed",
+        "cover",
+        "karaoke",
+        "demo",
+        "unplugged",
+        "orchestral",
+        "extended",
+        "vip",
+        "edit",
+        "mix",
+        "version",
+        "pt.",
+        "part ",
+    ];
+    VARIANT_KEYWORDS.iter().any(|kw| inner_lower.contains(kw))
+}
+
+fn is_noise_bracket_tag(inner_lower: &str) -> bool {
+    if is_musical_variant_tag(inner_lower) {
+        return false;
+    }
+    const NOISE_PREFIXES: &[&str] = &[
+        "feat.",
+        "feat ",
+        "ft.",
+        "ft ",
+        "featuring ",
+        "with ",
+        "prod.",
+    ];
+    if NOISE_PREFIXES.iter().any(|p| inner_lower.starts_with(p)) {
+        return true;
+    }
+    const NOISE_KEYWORDS: &[&str] = &[
+        "official",
+        "audio",
+        "music video",
+        "video",
+        "lyric",
+        "visualizer",
+        "visualiser",
+        "remaster",
+        "explicit",
+        "clean",
+        "topic",
+        "premiere",
+        "full song",
+        "clip",
+        "4k",
+        "hd",
+        "hq",
+        "mv",
+        "m/v",
+    ];
+    NOISE_KEYWORDS.iter().any(|kw| inner_lower.contains(kw))
+}
+
+fn clean_word_alnum(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Extract normalized artist credit tokens (handling `,`, `&`, `•`, `·`, `feat.`, `ft.`, `x`, `and`, `with`,
+/// and stripping `" - Topic"` / `"VEVO"` suffixes).
+pub(super) fn artist_tokens(raw_artist: &str) -> Vec<String> {
+    let mut s = normalize_track_key(raw_artist);
+    for suffix in [" - topic", " vevo", " official"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+    for sep in [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " with ",
+        " and ",
+        " x ",
+        " & ",
+        "&",
+        ",",
+        "•",
+        "·",
+        "/",
+    ] {
+        s = s.replace(sep, "|");
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for part in s.split('|') {
+        let cleaned = clean_word_alnum(part);
+        if cleaned.is_empty()
+            || matches!(
+                cleaned.as_str(),
+                "youtube music" | "unknown artist" | "various artists"
+            )
         {
-            score += 2;
+            continue;
         }
-        if t.duration_secs > 0 {
-            score += 2;
+        if !tokens.contains(&cleaned) {
+            tokens.push(cleaned);
         }
-        if t.artist_id.is_some() {
-            score += 1;
+    }
+    tokens
+}
+
+fn artists_overlap(a: &str, b: &str) -> bool {
+    let ta = artist_tokens(a);
+    let tb = artist_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    for x in &ta {
+        for y in &tb {
+            if x == y {
+                return true;
+            }
+            // Match e.g. "dj mustard" vs "mustard" (full word boundary containment, >= 4 chars)
+            let (shorter, longer) = if x.len() <= y.len() { (x, y) } else { (y, x) };
+            if shorter.len() >= 4 && longer.split_whitespace().any(|w| w == shorter) {
+                return true;
+            }
         }
-        score
+    }
+    false
+}
+
+/// Canonicalize a track title by removing non-musical YouTube noise tags
+/// (`(Official Audio)`, `(Official Music Video)`, `(feat. ...)`, inline `ft. ...`, leading `Artist - `),
+/// while strictly preserving genuine musical variant tags (`slowed`, `remix`, `live`, `instrumental`, etc.).
+pub(super) fn canonical_track_title(raw_title: &str, raw_artist: &str) -> String {
+    let mut s = normalize_track_key(raw_title);
+
+    // Strip leading "Artist - Title" prefix when it matches one of the credited artists
+    if let Some((prefix, rest)) = s.split_once(" - ") {
+        let rest_trimmed = rest.trim();
+        if !rest_trimmed.is_empty() && artists_overlap(prefix, raw_artist) {
+            s = rest_trimmed.to_string();
+        }
     }
 
+    // Walk bracketed `(...)` and `[...]` groups: drop noise tags, keep musical variants
+    let mut rebuilt = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+                let end = i + 1 + rel_end;
+                let inner: String = chars[i + 1..end].iter().collect();
+                let inner_trimmed = inner.trim();
+                if !is_noise_bracket_tag(inner_trimmed) {
+                    rebuilt.push(' ');
+                    rebuilt.push_str(inner_trimmed);
+                    rebuilt.push(' ');
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        rebuilt.push(ch);
+        i += 1;
+    }
+
+    // Strip unbracketed trailing " ft. ..." / " feat. ..." / " featuring ..."
+    let mut stripped = rebuilt;
+    for marker in [" feat. ", " feat ", " ft. ", " ft ", " featuring "] {
+        if let Some(pos) = stripped.find(marker) {
+            stripped.truncate(pos);
+        }
+    }
+
+    clean_word_alnum(&stripped)
+}
+
+fn is_distinctive_title(canonical: &str) -> bool {
+    canonical.split_whitespace().count() >= 2 || canonical.chars().count() >= 10
+}
+
+fn track_metadata_score(t: &TrackItem) -> u8 {
+    let mut score = 0u8;
+    if t.album
+        .as_deref()
+        .map(|a| !a.trim().is_empty())
+        .unwrap_or(false)
+    {
+        score += 3;
+    }
+    if t.duration_secs > 0 {
+        score += 2;
+    }
+    if t.artist_id.is_some() {
+        score += 2;
+    }
+    let lower_title = t.title.to_lowercase();
+    let looks_like_video_noise = lower_title.contains("official")
+        || lower_title.contains("music video")
+        || lower_title.contains("lyric")
+        || lower_title.contains(" - ");
+    if !looks_like_video_noise {
+        score += 2;
+    }
+    score
+}
+
+fn tracks_are_duplicate(a: &TrackItem, b: &TrackItem) -> bool {
+    if a.video_id == b.video_id {
+        return true;
+    }
+    let ta = canonical_track_title(&a.title, &a.artist);
+    let tb = canonical_track_title(&b.title, &b.artist);
+    if ta.is_empty() || ta != tb {
+        return false;
+    }
+    if artists_overlap(&a.artist, &b.artist) {
+        return true;
+    }
+    // Cross-channel fan re-uploads (e.g. "bleood" vs "oranyan"):
+    // Only match when the canonical title is distinctive (not a generic 1-word title)
+    // and both known durations are within 8 seconds.
+    is_distinctive_title(&ta)
+        && a.duration_secs > 0
+        && b.duration_secs > 0
+        && a.duration_secs.abs_diff(b.duration_secs) <= 8
+}
+
+/// Deduplicate artist tracks by `video_id` AND canonical title/artist match,
+/// always keeping the higher-metadata entry (album-tagged audio track with duration over video dupes).
+pub fn dedupe_artist_tracks(tracks: Vec<TrackItem>) -> Vec<TrackItem> {
     let mut out: Vec<TrackItem> = Vec::with_capacity(tracks.len());
     for cand in tracks {
-        let cand_title = normalize_track_key(&cand.title);
-        let cand_artist = normalize_track_key(&cand.artist);
-        if let Some(pos) = out.iter().position(|existing| {
-            existing.video_id == cand.video_id
-                || (!cand_title.is_empty()
-                    && normalize_track_key(&existing.title) == cand_title
-                    && (cand_artist.is_empty()
-                        || normalize_track_key(&existing.artist) == cand_artist))
-        }) {
-            if metadata_score(&cand) > metadata_score(&out[pos]) {
+        if let Some(pos) = out
+            .iter()
+            .position(|existing| tracks_are_duplicate(existing, &cand))
+        {
+            if track_metadata_score(&cand) > track_metadata_score(&out[pos]) {
                 out[pos] = cand;
             }
         } else {
@@ -311,18 +539,11 @@ pub fn dedupe_artist_tracks(tracks: Vec<TrackItem>) -> Vec<TrackItem> {
     out
 }
 
-/// Deduplicate queue/radio tracks by `video_id` OR normalized `(title, artist)`
-/// so audio-only (`ATV`) and music-video (`OMV`) variants of the same song never appear twice.
+/// Deduplicate queue/radio tracks by `video_id`, canonical `(title, artist)` overlap
+/// (stripping `(Official Audio)`, `(feat. ...)`, `Artist - Title`, reordered artists),
+/// or cross-channel fan re-uploads with identical distinctive titles and matching durations (`<= 8s`).
 pub fn is_duplicate_track(existing: &[TrackItem], cand: &TrackItem) -> bool {
-    let cand_title = normalize_track_key(&cand.title);
-    let cand_artist = normalize_track_key(&cand.artist);
-    existing.iter().any(|q| {
-        q.video_id == cand.video_id
-            || (!cand_title.is_empty()
-                && !cand_artist.is_empty()
-                && normalize_track_key(&q.title) == cand_title
-                && normalize_track_key(&q.artist) == cand_artist)
-    })
+    existing.iter().any(|q| tracks_are_duplicate(q, cand))
 }
 
 /// Recursively extract `musicResponsiveListItemRenderer` tracks from any `WEB_REMIX` browse / continuation JSON.
@@ -663,11 +884,8 @@ pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: u
                         item.pointer("/thumbnail/thumbnails")
                             .unwrap_or(&Value::Null),
                     );
-                    if !vid.is_empty()
-                        && !title.is_empty()
-                        && !out.iter().any(|t| t.video_id == vid)
-                    {
-                        out.push(TrackItem {
+                    if !vid.is_empty() && !title.is_empty() {
+                        let cand = TrackItem {
                             video_id: vid.to_string(),
                             title,
                             artist: if artist.is_empty() {
@@ -684,7 +902,14 @@ pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: u
                             } else {
                                 thumb
                             },
-                        });
+                        };
+                        if let Some(pos) = out.iter().position(|t| tracks_are_duplicate(t, &cand)) {
+                            if track_metadata_score(&cand) > track_metadata_score(&out[pos]) {
+                                out[pos] = cand;
+                            }
+                        } else {
+                            out.push(cand);
+                        }
                         return;
                     }
                 }
@@ -995,5 +1220,98 @@ mod tests {
         assert_eq!(deduped[0].video_id, "atv_1");
         assert_eq!(deduped[0].album.as_deref(), Some("DANGEROUS SUMMER"));
         assert_eq!(deduped[0].duration_secs, 162);
+    }
+
+    #[test]
+    fn smart_dedup_catches_official_tags_feats_reordered_artists_and_fan_reuploads() {
+        let mk = |id: &str, title: &str, artist: &str, dur: u32| TrackItem {
+            video_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: dur,
+            thumbnail_url: String::new(),
+        };
+
+        // 1. Official Audio / Video suffix
+        let bday = mk("v1", "Birthday Song", "ApolloRed1, OsamaSon & Pz'", 177);
+        let bday_off = mk(
+            "v2",
+            "Birthday Song (Official Audio)",
+            "ApolloRed1, OsamaSon & Pz'",
+            177,
+        );
+        assert!(is_duplicate_track(&[bday], &bday_off));
+
+        // 2. Featured artist in title vs artist column + DJ prefix
+        let backrooms_a = mk("v3", "BACKROOMS (feat. Travis Scott)", "Playboi Carti", 161);
+        let backrooms_b = mk("v4", "BACKROOMS", "Playboi Carti & Travis Scott", 161);
+        assert!(is_duplicate_track(&[backrooms_a], &backrooms_b));
+
+        let lr_a = mk("v5", "Left, Right ft. DJ Mustard", "YG", 402);
+        let lr_b = mk("v6", "Left, Right (feat. Mustard)", "YG", 233);
+        assert!(is_duplicate_track(&[lr_a], &lr_b));
+
+        // 3. Leading "Artist - Title" video upload vs clean track
+        let nc_a = mk("v7", "Don Toliver - No Comments", "Don Toliver", 109);
+        let nc_b = mk("v8", "NO COMMENTS", "Don Toliver", 130);
+        assert!(is_duplicate_track(&[nc_a], &nc_b));
+
+        // 4. Reordered / subset multi-artist credits
+        let lln_a = mk(
+            "v9",
+            "Living Life, In The Night (Official Video)",
+            "Sierra Kidd & Cheriimoya",
+            138,
+        );
+        let lln_b = mk(
+            "v10",
+            "Living Life, In The Night",
+            "Cheriimoya & Sierra Kidd",
+            123,
+        );
+        assert!(is_duplicate_track(&[lln_a], &lln_b));
+
+        let fwu_a = mk("v11", "FWU", "Don Toliver & Mustard", 171);
+        let fwu_b = mk("v12", "FWU", "Don Toliver", 119);
+        assert!(is_duplicate_track(&[fwu_a], &fwu_b));
+
+        // 5. Cross-channel fan re-upload (different artist, identical distinctive title, <= 8s duration diff)
+        let custo_a = mk("v13", "custo a burger", "bleood", 98);
+        let custo_b = mk("v14", "custo a burger", "oranyan", 101);
+        assert!(is_duplicate_track(&[custo_a], &custo_b));
+
+        let money_a = mk(
+            "v15",
+            "i aint start making money till i started",
+            "bleood",
+            108,
+        );
+        let money_b = mk(
+            "v16",
+            "i aint start making money till i started",
+            "oranyan",
+            108,
+        );
+        assert!(is_duplicate_track(&[money_a], &money_b));
+
+        // Negative cases: MUST NOT deduplicate genuine musical variants or generic 1-word titles across different artists
+        let win_orig = mk("v17", "win again", "trucky", 120);
+        let win_slowed = mk("v18", "win again (slowed)", "trucky", 150);
+        let win_remix = mk("v19", "win again (Remix)", "trucky", 122);
+        assert!(!is_duplicate_track(
+            std::slice::from_ref(&win_orig),
+            &win_slowed
+        ));
+        assert!(!is_duplicate_track(
+            std::slice::from_ref(&win_orig),
+            &win_remix
+        ));
+
+        let stay_a = mk("v20", "Stay", "The Kid LAROI", 141);
+        let stay_b = mk("v21", "Stay", "Rihanna", 145);
+        assert!(!is_duplicate_track(&[stay_a], &stay_b));
     }
 }

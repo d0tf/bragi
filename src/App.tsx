@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Check, Search } from 'lucide-react';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
@@ -38,13 +38,24 @@ export default function App() {
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const stepUiZoom = useAppStore((s) => s.stepUiZoom);
   const resetUiZoom = useAppStore((s) => s.resetUiZoom);
+  const refreshCurrentView = useAppStore((s) => s.refreshCurrentView);
 
+  const mainRef = useRef<HTMLElement>(null);
   const pageOutletRef = useRef<HTMLDivElement>(null);
+  const scrollPositionsRef = useRef<Map<string, number>>(new Map());
   const firstViewRenderRef = useRef(true);
   const viewKey =
     activeCollection || collectionLoading
       ? `collection:${activeCollection?.id ?? 'loading'}`
       : `tab:${activeTab}`;
+  const activeViewKeyRef = useRef(viewKey);
+
+  useLayoutEffect(() => {
+    activeViewKeyRef.current = viewKey;
+    const mainEl = mainRef.current;
+    if (!mainEl) return;
+    mainEl.scrollTop = scrollPositionsRef.current.get(viewKey) ?? 0;
+  }, [viewKey]);
 
   useGSAP(
     () => {
@@ -85,6 +96,19 @@ export default function App() {
   // Global desktop shortcuts: Ctrl+, (Settings), Ctrl+B (Sidebar), Ctrl++/-/0 (Zoom), Alt+Left/Right & Mouse4/Mouse5 (Back/Forward)
   useEffect(() => {
     const onCaptureKeyDown = (e: KeyboardEvent) => {
+      // Handle Ctrl+R cleanly in both dev & production as a soft refresh of the active view
+      if (
+        !isShortcutCaptureActive() &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'r'
+      ) {
+        e.preventDefault();
+        void refreshCurrentView();
+        return;
+      }
+
       // Suppress unnecessary native WebView2 / Edge browser shortcuts (Ctrl+F Find bar, F3/F5/F7, Print, Save, etc.)
       // Never stop propagation here so SettingsPage's capture-phase shortcut recorder still receives the event.
       if (shouldSuppressBrowserShortcut(e, import.meta.env.DEV)) {
@@ -124,12 +148,6 @@ export default function App() {
       if (!e.shiftKey && lowerKey === 'b') {
         e.preventDefault();
         toggleSidebar();
-        return;
-      }
-
-      if (import.meta.env.DEV && !e.shiftKey && lowerKey === 'r') {
-        e.preventDefault();
-        window.location.reload();
         return;
       }
 
@@ -203,6 +221,7 @@ export default function App() {
     toggleSidebar,
     stepUiZoom,
     resetUiZoom,
+    refreshCurrentView,
   ]);
 
   useEffect(() => {
@@ -219,7 +238,13 @@ export default function App() {
         <Sidebar />
 
         {/* Framed page canvas with symmetric rounded top corners inside bg-deep chrome */}
-        <main className="@container/main flex-1 min-w-0 overflow-y-auto bg-bg-canvas rounded-t-lg bragi-surface">
+        <main
+          ref={mainRef}
+          onScroll={(e) => {
+            scrollPositionsRef.current.set(activeViewKeyRef.current, e.currentTarget.scrollTop);
+          }}
+          className="@container/main flex-1 min-w-0 overflow-y-auto bg-bg-canvas rounded-t-lg bragi-surface"
+        >
           {errorMessage && (
             <div className="mx-8 mt-5 rounded-md bg-ember-soft px-4 py-2.5">
               <Text size="sm" tone="ember">
