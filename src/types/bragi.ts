@@ -89,6 +89,7 @@ export interface GeneralConfig {
   auto_discover_radio: boolean;
   unload_webview_in_tray?: boolean;
   loudness_normalization?: boolean;
+  audio_output_device?: string | null;
 }
 
 export interface AppearanceConfig {
@@ -118,6 +119,11 @@ export interface AudioCacheStats {
   total_bytes: number;
   max_bytes: number;
   cache_dir: string;
+}
+
+export interface AudioOutputDevice {
+  name: string;
+  is_default: boolean;
 }
 
 export interface AppConfig {

@@ -1,11 +1,11 @@
 use crate::audio::dsp::equalizer::EqualizerDsp;
 use crate::audio::stream_source::HttpRangeMediaSource;
 use crate::config::EqualizerConfig;
-use crate::models::{ResolvedAudioStream, SponsorSegment, SponsorSkipEvent};
+use crate::models::{AudioOutputDevice, ResolvedAudioStream, SponsorSegment, SponsorSkipEvent};
 use crate::plugins::precise_volume::volume_percent_to_gain;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -114,6 +114,7 @@ pub enum AudioCommand {
         muted: bool,
     },
     SetLoudnessNormalization(bool),
+    SetOutputDevice(Option<String>),
     UpdateEq(EqualizerConfig),
     SetSponsorSegments(Vec<SponsorSegment>),
     UndoSponsorSkip {
@@ -202,6 +203,7 @@ struct InitialAudioSettings {
     volume: f32,
     exponential: bool,
     loudness_normalization: bool,
+    output_device: Option<String>,
 }
 
 struct SharedAudioPipe {
@@ -244,6 +246,7 @@ impl AudioEngineHandle {
         initial_volume: f32,
         initial_exp: bool,
         initial_loudness_norm: bool,
+        initial_output_device: Option<String>,
         latest_generation: Arc<AtomicU64>,
         event_cb: impl Fn(AudioEvent) + Send + 'static,
     ) -> Self {
@@ -253,6 +256,7 @@ impl AudioEngineHandle {
             volume: initial_volume,
             exponential: initial_exp,
             loudness_normalization: initial_loudness_norm,
+            output_device: initial_output_device,
         };
         thread::Builder::new()
             .name("bragi-audio-engine".into())
@@ -276,14 +280,102 @@ fn build_codec_registry() -> CodecRegistry {
     registry
 }
 
+pub(crate) fn select_output_device_index(
+    preferred: Option<&str>,
+    available_names: &[String],
+) -> Option<usize> {
+    let target = preferred?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(idx) = available_names.iter().position(|name| name == target) {
+        return Some(idx);
+    }
+    available_names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(target))
+}
+
+fn dedup_and_sort_output_devices(
+    entries: impl IntoIterator<Item = (String, bool)>,
+) -> Vec<AudioOutputDevice> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<AudioOutputDevice> = Vec::new();
+    for (name, is_default) in entries {
+        if name.trim().is_empty() {
+            continue;
+        }
+        if let Some(&idx) = seen.get(&name) {
+            out[idx].is_default |= is_default;
+        } else {
+            seen.insert(name.clone(), out.len());
+            out.push(AudioOutputDevice { name, is_default });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+pub fn list_output_devices() -> Vec<AudioOutputDevice> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|d| d.description().ok())
+        .map(|d| d.name().to_string());
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let entries = devices.filter_map(|dev| {
+        let name = dev.description().ok()?.name().to_string();
+        let is_default = default_name.as_deref() == Some(name.as_str());
+        Some((name, is_default))
+    });
+    dedup_and_sort_output_devices(entries)
+}
+
+fn resolve_cpal_output_device(
+    host: &cpal::Host,
+    preferred_device: Option<&str>,
+) -> Option<cpal::Device> {
+    let target = preferred_device.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_name) = target {
+        if let Ok(devices) = host.output_devices() {
+            let mut candidates: Vec<(String, cpal::Device)> = Vec::new();
+            for dev in devices {
+                if let Ok(desc) = dev.description() {
+                    candidates.push((desc.name().to_string(), dev));
+                }
+            }
+            let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
+            if let Some(idx) = select_output_device_index(Some(target_name), &names) {
+                return Some(candidates.swap_remove(idx).1);
+            }
+        }
+        tracing::info!(
+            "Preferred audio output device {:?} unavailable; falling back to system default",
+            target_name
+        );
+    }
+    host.default_output_device()
+}
+
 fn open_output_stream(
     pipe: &Arc<SharedAudioPipe>,
     stream_error: &Arc<AtomicBool>,
+    preferred_device: Option<&str>,
 ) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "No default audio output device found".to_string())?;
+    let device = resolve_cpal_output_device(&host, preferred_device)
+        .ok_or_else(|| "No audio output device found".to_string())?;
     let supported_cfg = device
         .default_output_config()
         .map_err(|e| format!("Failed to query audio output config: {e}"))?;
@@ -700,6 +792,7 @@ fn run_audio_thread(
     let mut base_volume_gain: f64 = volume_percent_to_gain(initial_volume, initial_exp) as f64;
     let mut loudness_norm_enabled: bool = initial.loudness_normalization;
     let mut active_loudness_db: Option<f32> = None;
+    let mut preferred_output_device: Option<String> = initial.output_device;
     let default_sample_rate = 48_000u32;
     let pipe = Arc::new(SharedAudioPipe {
         pcm_queue: Mutex::new(VecDeque::with_capacity(MAX_PCM_BUFFER_SAMPLES)),
@@ -715,22 +808,25 @@ fn run_audio_thread(
 
     let stream_error_flag = Arc::new(AtomicBool::new(false));
     let mut recovery = OutputRecoveryTracker::new();
-    let mut output_stream: Option<cpal::Stream> =
-        match open_output_stream(&pipe, &stream_error_flag) {
-            Ok((stream, rate)) => {
-                pipe.output_sample_rate.store(rate, Ordering::Relaxed);
-                *pipe.eq.lock() = EqualizerDsp::new(rate as f64, &eq_cfg);
-                Some(stream)
-            }
-            Err(err) => {
-                tracing::warn!("Initial audio output stream unavailable: {err}");
-                event_cb(AudioEvent::Error {
-                    generation: 0,
-                    message: err,
-                });
-                None
-            }
-        };
+    let mut output_stream: Option<cpal::Stream> = match open_output_stream(
+        &pipe,
+        &stream_error_flag,
+        preferred_output_device.as_deref(),
+    ) {
+        Ok((stream, rate)) => {
+            pipe.output_sample_rate.store(rate, Ordering::Relaxed);
+            *pipe.eq.lock() = EqualizerDsp::new(rate as f64, &eq_cfg);
+            Some(stream)
+        }
+        Err(err) => {
+            tracing::warn!("Initial audio output stream unavailable: {err}");
+            event_cb(AudioEvent::Error {
+                generation: 0,
+                message: err,
+            });
+            None
+        }
+    };
 
     let codec_registry = build_codec_registry();
     let decoder_ctx = DecoderContext {
@@ -968,6 +1064,47 @@ fn run_audio_thread(
                         active_loudness_db,
                     ));
                 }
+                AudioCommand::SetOutputDevice(next_device) => {
+                    preferred_output_device = next_device;
+                    let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1);
+                    if let Some(dec) = active.as_mut() {
+                        let played = pipe.samples_played.swap(0, Ordering::Relaxed);
+                        dec.base_position_secs += played as f64 / (prev_rate as f64);
+                    } else {
+                        pipe.samples_played.store(0, Ordering::Relaxed);
+                    }
+                    pipe.pcm_queue.lock().clear();
+                    pipe.eq.lock().reset_state();
+                    // Drop the active CPAL stream before opening the new device so Windows WASAPI
+                    // releases the previous endpoint handle cleanly.
+                    drop(output_stream.take());
+                    recovery.reset();
+                    stream_error_flag.store(false, Ordering::Release);
+
+                    match open_output_stream(
+                        &pipe,
+                        &stream_error_flag,
+                        preferred_output_device.as_deref(),
+                    ) {
+                        Ok((new_stream, new_rate)) => {
+                            pipe.output_sample_rate.store(new_rate, Ordering::Relaxed);
+                            if new_rate != prev_rate {
+                                *pipe.eq.lock() = EqualizerDsp::new(new_rate as f64, &eq_cfg);
+                            }
+                            output_stream = Some(new_stream);
+                            tracing::info!(
+                                "Switched audio output device to {:?} ({new_rate} Hz)",
+                                preferred_output_device
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Failed to switch audio output device to {:?}: {e}",
+                                preferred_output_device
+                            );
+                        }
+                    }
+                }
                 AudioCommand::UpdateEq(new_cfg) => {
                     eq_cfg = new_cfg;
                     pipe.eq.lock().apply_config(&eq_cfg, false);
@@ -1050,7 +1187,11 @@ fn run_audio_thread(
             && (had_stream_error || (active.is_some() && pipe.is_playing.load(Ordering::Relaxed)))
             && recovery.can_attempt_at(now)
         {
-            match open_output_stream(&pipe, &stream_error_flag) {
+            match open_output_stream(
+                &pipe,
+                &stream_error_flag,
+                preferred_output_device.as_deref(),
+            ) {
                 Ok((new_stream, new_rate)) => {
                     let prev_rate = pipe.output_sample_rate.swap(new_rate, Ordering::Relaxed);
                     if new_rate != prev_rate {
@@ -1518,6 +1659,7 @@ mod tests {
             80.0,
             true,
             false,
+            None,
             Arc::clone(&latest_generation),
             move |evt| {
                 let _ = evt_tx.send(evt);
@@ -1877,5 +2019,72 @@ mod tests {
         // Unmuted base gain scales by bounded loudness gain
         let unmuted = compute_effective_gain(0.5, true, Some(6.0));
         assert!((unmuted - 0.5 * 10.0_f64.powf(-6.0 / 20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn output_device_selection_matches_exact_case_insensitive_and_falls_back_to_default() {
+        let devices = vec![
+            "Speakers (Realtek)".to_string(),
+            "Headphones (USB DAC)".to_string(),
+            "headphones (usb dac)".to_string(),
+        ];
+
+        // None / empty / whitespace => None (system default)
+        assert_eq!(select_output_device_index(None, &devices), None);
+        assert_eq!(select_output_device_index(Some(""), &devices), None);
+        assert_eq!(select_output_device_index(Some("   \t  "), &devices), None);
+
+        // Exact match takes priority over earlier case-insensitive match
+        assert_eq!(
+            select_output_device_index(Some("headphones (usb dac)"), &devices),
+            Some(2)
+        );
+        assert_eq!(
+            select_output_device_index(Some("  Speakers (Realtek)  "), &devices),
+            Some(0)
+        );
+
+        // Case-insensitive fallback when exact match misses
+        assert_eq!(
+            select_output_device_index(Some("HEADPHONES (USB DAC)"), &devices),
+            Some(1)
+        );
+
+        // Unplugged / missing device => None (graceful fallback to default)
+        assert_eq!(
+            select_output_device_index(Some("Bluetooth Studio Monitors"), &devices),
+            None
+        );
+
+        // Deduplication & sorting: default first, then case-insensitive alphabetical
+        let sorted = dedup_and_sort_output_devices([
+            ("zeta DAC".to_string(), false),
+            ("Alpha Speakers".to_string(), false),
+            ("   ".to_string(), false),
+            ("Main Headphones".to_string(), false),
+            ("Main Headphones".to_string(), true),
+            ("beta Monitor".to_string(), false),
+        ]);
+        assert_eq!(
+            sorted,
+            vec![
+                AudioOutputDevice {
+                    name: "Main Headphones".to_string(),
+                    is_default: true,
+                },
+                AudioOutputDevice {
+                    name: "Alpha Speakers".to_string(),
+                    is_default: false,
+                },
+                AudioOutputDevice {
+                    name: "beta Monitor".to_string(),
+                    is_default: false,
+                },
+                AudioOutputDevice {
+                    name: "zeta DAC".to_string(),
+                    is_default: false,
+                },
+            ]
+        );
     }
 }

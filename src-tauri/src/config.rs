@@ -378,6 +378,7 @@ pub struct GeneralConfig {
     pub auto_discover_radio: bool,
     pub unload_webview_in_tray: bool,
     pub loudness_normalization: bool,
+    pub audio_output_device: Option<String>,
 }
 
 impl Default for GeneralConfig {
@@ -390,8 +391,20 @@ impl Default for GeneralConfig {
             auto_discover_radio: true,
             unload_webview_in_tray: false,
             loudness_normalization: false,
+            audio_output_device: None,
         }
     }
+}
+
+pub(crate) fn normalize_audio_output_device(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +499,8 @@ impl AppConfig {
         };
         // Do Not Track privacy protections are always active by default and cannot be disabled.
         cfg.do_not_track = DoNotTrackConfig::default();
+        cfg.general.audio_output_device =
+            normalize_audio_output_device(cfg.general.audio_output_device);
         if crate::ytm::validate_yt_dlp_path(&cfg.quality_changer.yt_dlp_path).is_err() {
             tracing::warn!(
                 "Ignoring invalid persisted yt_dlp_path in config; resetting to default"
@@ -689,6 +704,27 @@ mod tests {
 
         let reloaded = AppConfig::load_from_file(&cfg_path);
         assert!(reloaded.general.unload_webview_in_tray);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_file_normalizes_audio_output_device_whitespace() {
+        let dir = make_temp_dir("audio-output-device-norm");
+        let cfg_path = dir.join("config.json");
+
+        let blank_json = r#"{ "general": { "audio_output_device": "   \t  " } }"#;
+        atomic_write_file(&cfg_path, blank_json.as_bytes()).expect("write blank device config");
+        let loaded_blank = AppConfig::load_from_file(&cfg_path);
+        assert_eq!(loaded_blank.general.audio_output_device, None);
+
+        let padded_json = r#"{ "general": { "audio_output_device": "  Speakers (USB DAC)  " } }"#;
+        atomic_write_file(&cfg_path, padded_json.as_bytes()).expect("write padded device config");
+        let loaded_padded = AppConfig::load_from_file(&cfg_path);
+        assert_eq!(
+            loaded_padded.general.audio_output_device.as_deref(),
+            Some("Speakers (USB DAC)")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

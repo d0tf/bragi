@@ -29,6 +29,7 @@ import type {
   AppConfig,
   AudioCacheConfig,
   AudioCacheStats,
+  AudioOutputDevice,
   CodecPreference,
   DiscordStatusDisplay,
   LyricsProviderId,
@@ -90,6 +91,8 @@ export function SettingsPage() {
   } | null>(null);
   const [cacheStats, setCacheStats] = useState<AudioCacheStats | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
+  const [audioDevices, setAudioDevices] = useState<AudioOutputDevice[]>([]);
+  const [refreshingDevices, setRefreshingDevices] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const lockUntilRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -100,6 +103,14 @@ export function SettingsPage() {
       .getAudioCacheStats()
       .then((stats) => {
         if (!cancelled) setCacheStats(stats);
+      })
+      .catch(() => {
+        // Ignore when running outside Tauri runtime
+      });
+    bragiApi
+      .listAudioOutputDevices()
+      .then((devices) => {
+        if (!cancelled) setAudioDevices(devices);
       })
       .catch(() => {
         // Ignore when running outside Tauri runtime
@@ -276,6 +287,25 @@ export function SettingsPage() {
       setClearingCache(false);
     }
   };
+
+  const handleRefreshAudioDevices = async () => {
+    if (refreshingDevices) return;
+    setRefreshingDevices(true);
+    try {
+      const devices = await bragiApi.listAudioOutputDevices();
+      setAudioDevices(devices);
+    } catch {
+      // Ignore when running outside Tauri runtime
+    } finally {
+      setRefreshingDevices(false);
+    }
+  };
+
+  const savedOutputDevice = config.general.audio_output_device?.trim() ?? '';
+  const matchedOutputDevice = audioDevices.find(
+    (d) => d.name.toLowerCase() === savedOutputDevice.toLowerCase(),
+  );
+  const selectOutputValue = matchedOutputDevice ? matchedOutputDevice.name : savedOutputDevice;
 
   const toggleSponsorCategory = (cat: string) => {
     patch((d) => {
@@ -669,6 +699,47 @@ export function SettingsPage() {
           <section id="settings-quality" className="space-y-4 scroll-mt-6">
             <Heading level={3}>Audio quality</Heading>
             <Card padding="none">
+              <SettingRow
+                title="Output device"
+                description="Choose a specific speaker, headset, or DAC, or follow Windows default."
+                control={
+                  <div className="flex items-center gap-2">
+                    <Select
+                      aria-label="Output device"
+                      className="max-w-[260px] truncate"
+                      value={selectOutputValue}
+                      onChange={(e) =>
+                        patch((d) => {
+                          const nextVal = e.target.value.trim();
+                          d.general.audio_output_device = nextVal.length > 0 ? nextVal : null;
+                          return d;
+                        })
+                      }
+                    >
+                      <option value="">System default</option>
+                      {audioDevices.map((device) => (
+                        <option key={device.name} value={device.name}>
+                          {device.is_default ? `${device.name} (Default)` : device.name}
+                        </option>
+                      ))}
+                      {savedOutputDevice.length > 0 && !matchedOutputDevice && (
+                        <option value={savedOutputDevice}>
+                          {savedOutputDevice} (Disconnected)
+                        </option>
+                      )}
+                    </Select>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={refreshingDevices}
+                      onClick={() => void handleRefreshAudioDevices()}
+                    >
+                      Refresh
+                    </Button>
+                  </div>
+                }
+              />
+
               <SettingRow
                 title="Preferred stream quality"
                 description="Target audio bitrate; also switchable live from the player bar."
