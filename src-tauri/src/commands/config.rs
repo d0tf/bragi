@@ -34,6 +34,7 @@ struct ConfigUpdateEffects {
     loudness_norm_changed: bool,
     output_device_changed: bool,
     quality_changed: bool,
+    sponsorblock_changed: bool,
     discord_changed: bool,
     cache_enabled_changed: bool,
     cache_budget_changed: bool,
@@ -65,6 +66,9 @@ fn merge_config_update(
             || prev.quality_changer.codec_preference != incoming.quality_changer.codec_preference
             || prev.quality_changer.yt_dlp_fallback != incoming.quality_changer.yt_dlp_fallback
             || prev.quality_changer.yt_dlp_path != incoming.quality_changer.yt_dlp_path,
+        sponsorblock_changed: prev.sponsorblock.enabled != incoming.sponsorblock.enabled
+            || prev.sponsorblock.api_url != incoming.sponsorblock.api_url
+            || prev.sponsorblock.categories != incoming.sponsorblock.categories,
         discord_changed: prev.discord != incoming.discord,
         cache_enabled_changed: prev.audio_cache.enabled != incoming.audio_cache.enabled,
         cache_budget_changed: prev.audio_cache.max_size_mb != incoming.audio_cache.max_size_mb,
@@ -124,9 +128,12 @@ pub fn update_config(
         ));
     }
 
-    // Invalidate pre-resolved/suppressed next track when quality/codec preferences change
-    // or when offline audio cache is disabled.
-    if effects.quality_changed || (effects.cache_enabled_changed && !merged.audio_cache.enabled) {
+    // Invalidate pre-resolved/suppressed next track when quality/codec or SponsorBlock
+    // preferences change, or when offline audio cache is disabled.
+    if effects.quality_changed
+        || effects.sponsorblock_changed
+        || (effects.cache_enabled_changed && !merged.audio_cache.enabled)
+    {
         state.next_prefetch.lock().clear();
     }
 
@@ -261,6 +268,7 @@ mod tests {
         assert!(!effects.loudness_norm_changed);
         assert!(!effects.output_device_changed);
         assert!(!effects.quality_changed);
+        assert!(!effects.sponsorblock_changed);
         assert!(!effects.discord_changed);
         assert!(!effects.cache_enabled_changed);
         assert!(!effects.cache_budget_changed);
@@ -294,8 +302,26 @@ mod tests {
 
         let mut codec_change = merged3.clone();
         codec_change.quality_changer.codec_preference = crate::config::CodecPreference::Opus;
-        let (_merged4, effects4) = merge_config_update(&merged3, codec_change);
+        let (merged4, effects4) = merge_config_update(&merged3, codec_change);
         assert!(effects4.quality_changed);
+        assert!(!effects4.sponsorblock_changed);
+
+        // Changing SponsorBlock enabled, categories, or api_url sets sponsorblock_changed
+        let mut sb_toggle = merged4.clone();
+        sb_toggle.sponsorblock.enabled = !merged4.sponsorblock.enabled;
+        let (merged5, effects5) = merge_config_update(&merged4, sb_toggle);
+        assert!(effects5.sponsorblock_changed);
+        assert!(!effects5.quality_changed);
+
+        let mut sb_cats = merged5.clone();
+        sb_cats.sponsorblock.categories.push("preview".into());
+        let (merged6, effects6) = merge_config_update(&merged5, sb_cats);
+        assert!(effects6.sponsorblock_changed);
+
+        let mut sb_url = merged6.clone();
+        sb_url.sponsorblock.api_url = "https://sb.example.com".into();
+        let (_merged7, effects7) = merge_config_update(&merged6, sb_url);
+        assert!(effects7.sponsorblock_changed);
     }
 
     #[test]
