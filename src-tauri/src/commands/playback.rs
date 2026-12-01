@@ -190,6 +190,24 @@ struct ResolvedTrackLoad {
     stream_res: Result<(ResolvedAudioStream, Vec<AudioStreamInfo>), String>,
     local_path: Option<PathBuf>,
     segments: Vec<SponsorSegment>,
+    sponsorblock_resolved: bool,
+}
+
+fn resolve_exact_cache_hit_payload(
+    cached_stream: &ResolvedAudioStream,
+    prefetched: Option<crate::state::PrefetchedTrack>,
+) -> (Vec<AudioStreamInfo>, Vec<SponsorSegment>, bool) {
+    match prefetched {
+        Some(pf) => {
+            let available = if pf.available.is_empty() {
+                vec![cached_stream.info.clone()]
+            } else {
+                pf.available
+            };
+            (available, pf.segments, true)
+        }
+        None => (vec![cached_stream.info.clone()], Vec::new(), false),
+    }
 }
 
 async fn resolve_track_stream_and_segments(
@@ -206,13 +224,20 @@ async fn resolve_track_stream_and_segments(
         CacheLookup::Miss
     };
 
-    let (stream_res, local_path, segments) = match cache_lookup {
+    let (stream_res, local_path, segments, sponsorblock_resolved) = match cache_lookup {
         CacheLookup::ExactHit(cached_path, cached_stream) => {
-            let available = vec![cached_stream.info.clone()];
+            let prefetched = state.next_prefetch.lock().take_matching(
+                video_id,
+                quality_cfg.preference.clone(),
+                quality_cfg.codec_preference.clone(),
+            );
+            let (available, segments, sb_resolved) =
+                resolve_exact_cache_hit_payload(&cached_stream, prefetched);
             (
                 Ok((cached_stream, available)),
                 Some(cached_path),
-                Vec::new(),
+                segments,
+                sb_resolved,
             )
         }
         CacheLookup::StaleQualityHit(fallback_path, fallback_stream) => {
@@ -225,6 +250,7 @@ async fn resolve_track_stream_and_segments(
                     stream_res: Ok((pf.chosen, pf.available)),
                     local_path: None,
                     segments: pf.segments,
+                    sponsorblock_resolved: true,
                 };
             }
             let is_logged_in = state.auth.get_state().await.is_logged_in;
@@ -240,13 +266,18 @@ async fn resolve_track_stream_and_segments(
                 sponsorblock::fetch_segments(&state.http, video_id, sb_cfg, dnt_cfg, &state.dnt)
             );
             match res {
-                Ok(ok) => (Ok(ok), None, segs),
+                Ok(ok) => (Ok(ok), None, segs, true),
                 Err(err) => {
                     tracing::debug!(
                         "Live stream resolution failed for {video_id} ({err}); falling back to cached audio"
                     );
                     let available = vec![fallback_stream.info.clone()];
-                    (Ok((fallback_stream, available)), Some(fallback_path), segs)
+                    (
+                        Ok((fallback_stream, available)),
+                        Some(fallback_path),
+                        segs,
+                        true,
+                    )
                 }
             }
         }
@@ -260,6 +291,7 @@ async fn resolve_track_stream_and_segments(
                     stream_res: Ok((pf.chosen, pf.available)),
                     local_path: None,
                     segments: pf.segments,
+                    sponsorblock_resolved: true,
                 };
             }
             let is_logged_in = state.auth.get_state().await.is_logged_in;
@@ -274,7 +306,7 @@ async fn resolve_track_stream_and_segments(
                 ),
                 sponsorblock::fetch_segments(&state.http, video_id, sb_cfg, dnt_cfg, &state.dnt)
             );
-            (res, None, segs)
+            (res, None, segs, true)
         }
     };
 
@@ -282,6 +314,7 @@ async fn resolve_track_stream_and_segments(
         stream_res,
         local_path,
         segments,
+        sponsorblock_resolved,
     }
 }
 
@@ -371,20 +404,29 @@ pub(crate) fn maybe_spawn_next_track_prefetch(
             return;
         }
 
-        // Check local cache inside the async worker (get_for_quality does disk metadata + index I/O).
-        if cache_enabled
-            && matches!(
-                st.audio_cache.get_for_quality(&video_id, &quality_cfg),
-                CacheLookup::ExactHit(_, _)
-            )
-        {
-            // Suppress remaining 12 Hz ticks for this (generation, epoch, video_id)
-            // so an already-cached next track does not trigger repeated disk metadata checks.
-            let mut pf = st.next_prefetch.lock();
-            if st.is_playback_generation_current(generation) {
-                pf.finish_suppressed(generation, started_epoch, &video_id);
+        // Check local cache via a read-only blocking probe so we neither hold up the async worker
+        // nor mutate LRU timestamps / index.json for an upcoming track that may never play.
+        if cache_enabled {
+            let cache_probe = st.audio_cache.clone();
+            let vid_probe = video_id.clone();
+            let q_probe = quality_cfg.clone();
+            let already_cached = tokio::task::spawn_blocking(move || {
+                cache_probe.has_exact_quality(&vid_probe, &q_probe)
+            })
+            .await
+            .unwrap_or(false);
+            if !st.is_playback_generation_current(generation) {
+                return;
             }
-            return;
+            if already_cached {
+                // Suppress remaining 12 Hz ticks for this (generation, epoch, video_id)
+                // so an already-cached next track does not trigger repeated disk metadata checks.
+                let mut pf = st.next_prefetch.lock();
+                if st.is_playback_generation_current(generation) {
+                    pf.finish_suppressed(generation, started_epoch, &video_id);
+                }
+                return;
+            }
         }
 
         if !st.is_playback_generation_current(generation) {
@@ -528,6 +570,7 @@ async fn resolve_and_load_prepared_track(
         stream_res,
         local_path,
         segments,
+        sponsorblock_resolved,
     } = resolve_track_stream_and_segments(
         &state,
         &track.video_id,
@@ -596,7 +639,6 @@ async fn resolve_and_load_prepared_track(
             *state.current_streams.lock() = full_list;
 
             let is_cache_hit = local_path.is_some();
-            let had_segments = !segments.is_empty();
             state.audio.send(AudioCommand::SetSponsorSegments(segments));
             state.audio.send(AudioCommand::Load {
                 generation,
@@ -607,7 +649,7 @@ async fn resolve_and_load_prepared_track(
             });
 
             if is_cache_hit {
-                if !had_segments {
+                if !sponsorblock_resolved {
                     spawn_opportunistic_sponsorblock(
                         app.clone(),
                         state.clone(),
@@ -1340,6 +1382,7 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
         stream_res,
         local_path,
         segments,
+        sponsorblock_resolved,
     } = resolve_track_stream_and_segments(
         &state,
         &track.video_id,
@@ -1386,7 +1429,6 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
             };
 
             let is_cache_hit = local_path.is_some();
-            let had_segments = !segments.is_empty();
             if !state.is_playback_generation_current(generation) {
                 return;
             }
@@ -1400,7 +1442,7 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
                 auto_play: true,
             });
             if is_cache_hit {
-                if !had_segments {
+                if !sponsorblock_resolved {
                     spawn_opportunistic_sponsorblock(
                         app.clone(),
                         state.clone(),
@@ -1663,11 +1705,15 @@ mod tests {
         apply_enqueue_track, apply_pause_state, apply_play_track_state, apply_remove_from_queue,
         apply_reorder_queue, apply_repeat_shuffle_state, apply_seek_state, apply_stop_state,
         apply_toggle_play_pause_state, prepare_advance_next_state, prepare_advance_previous_state,
-        sanitize_undo_sponsor_skip, select_next_queue_index, select_prev_queue_index,
-        should_rewind_instead_of_previous,
+        resolve_exact_cache_hit_payload, sanitize_undo_sponsor_skip, select_next_queue_index,
+        select_prev_queue_index, should_rewind_instead_of_previous,
     };
-    use crate::models::{PlayerStateSnapshot, SponsorSegment, TrackItem};
-    use crate::state::PlaybackGeneration;
+    use crate::config::{CodecPreference, QualityPreference};
+    use crate::models::{
+        AudioStreamInfo, PlayerStateSnapshot, ResolvedAudioStream, SponsorSegment, TrackItem,
+    };
+    use crate::state::{PlaybackGeneration, PrefetchedTrack};
+    use std::time::Instant;
 
     fn make_track(id: &str, duration_secs: u32) -> TrackItem {
         TrackItem {
@@ -2330,5 +2376,92 @@ mod tests {
         assert!(sanitize_undo_sponsor_skip("seg-1".into(), -0.1).is_none());
         assert!(sanitize_undo_sponsor_skip("seg-1".into(), f64::NAN).is_none());
         assert!(sanitize_undo_sponsor_skip("seg-1".into(), f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn exact_cache_hit_reuses_prefetched_sponsorblock_segments_and_available_streams() {
+        let cached_info = AudioStreamInfo {
+            itag: 251,
+            codec: "OPUS".into(),
+            bitrate_kbps: 160,
+            sample_rate: 48_000,
+            quality_label: "OPUS • 160 kbps".into(),
+            source: "cache".into(),
+        };
+        let cached_stream = ResolvedAudioStream {
+            info: cached_info.clone(),
+            url: String::new(),
+            content_length: 1024,
+            mime_type: "audio/webm".into(),
+            user_agent: None,
+            duration_secs: 180.0,
+            loudness_db: None,
+        };
+
+        // 1. No prefetch available -> single cached stream, empty segments, sponsorblock_resolved == false
+        let (avail_none, segs_none, sb_none) =
+            resolve_exact_cache_hit_payload(&cached_stream, None);
+        assert_eq!(avail_none.len(), 1);
+        assert_eq!(avail_none[0].itag, 251);
+        assert_eq!(avail_none[0].source, "cache");
+        assert!(segs_none.is_empty());
+        assert!(!sb_none);
+
+        // 2. Prefetched track with SponsorBlock segments and multiple available streams
+        let expected_segments = vec![SponsorSegment {
+            uuid: "seg-intro".into(),
+            category: "intro".into(),
+            start: 0.0,
+            end: 8.5,
+        }];
+        let alt_stream_info = AudioStreamInfo {
+            itag: 140,
+            codec: "AAC".into(),
+            bitrate_kbps: 128,
+            sample_rate: 44_100,
+            quality_label: "AAC • 128 kbps".into(),
+            source: "innertube".into(),
+        };
+        let live_primary_info = AudioStreamInfo {
+            source: "innertube".into(),
+            ..cached_info
+        };
+        let prefetched_full = PrefetchedTrack {
+            video_id: "dQw4w9WgXcQ".into(),
+            quality_pref: QualityPreference::Auto,
+            codec_pref: CodecPreference::Auto,
+            chosen: cached_stream.clone(),
+            available: vec![live_primary_info, alt_stream_info],
+            segments: expected_segments.clone(),
+            fetched_at: Instant::now(),
+        };
+        let (avail_full, segs_full, sb_full) =
+            resolve_exact_cache_hit_payload(&cached_stream, Some(prefetched_full));
+        assert_eq!(avail_full.len(), 2);
+        assert_eq!(avail_full[0].itag, 251);
+        assert_eq!(avail_full[0].source, "innertube");
+        assert_eq!(avail_full[1].itag, 140);
+        assert_eq!(avail_full[1].codec, "AAC");
+        assert_eq!(segs_full, expected_segments);
+        assert!(sb_full);
+
+        // 3. Prefetched track with empty segments & empty available -> falls back to cached info,
+        //    but marks sponsorblock_resolved == true so we don't redundantly re-fetch.
+        let prefetched_empty = PrefetchedTrack {
+            video_id: "dQw4w9WgXcQ".into(),
+            quality_pref: QualityPreference::Auto,
+            codec_pref: CodecPreference::Auto,
+            chosen: cached_stream.clone(),
+            available: Vec::new(),
+            segments: Vec::new(),
+            fetched_at: Instant::now(),
+        };
+        let (avail_empty, segs_empty, sb_empty) =
+            resolve_exact_cache_hit_payload(&cached_stream, Some(prefetched_empty));
+        assert_eq!(avail_empty.len(), 1);
+        assert_eq!(avail_empty[0].itag, 251);
+        assert_eq!(avail_empty[0].source, "cache");
+        assert!(segs_empty.is_empty());
+        assert!(sb_empty);
     }
 }
