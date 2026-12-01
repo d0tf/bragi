@@ -346,30 +346,72 @@ pub fn list_output_devices() -> Vec<AudioOutputDevice> {
     dedup_and_sort_output_devices(entries)
 }
 
-fn resolve_cpal_output_device(
+fn find_preferred_output_device(
     host: &cpal::Host,
     preferred_device: Option<&str>,
-) -> Option<cpal::Device> {
-    let target = preferred_device.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(target_name) = target {
-        if let Ok(devices) = host.output_devices() {
-            let mut candidates: Vec<(String, cpal::Device)> = Vec::new();
-            for dev in devices {
-                if let Ok(desc) = dev.description() {
-                    candidates.push((desc.name().trim().to_string(), dev));
-                }
-            }
-            let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
-            if let Some(idx) = select_output_device_index(Some(target_name), &names) {
-                return Some(candidates.swap_remove(idx).1);
+) -> Option<(String, cpal::Device)> {
+    let target_name = preferred_device.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Ok(devices) = host.output_devices() {
+        let mut candidates: Vec<(String, cpal::Device)> = Vec::new();
+        for dev in devices {
+            if let Ok(desc) = dev.description() {
+                candidates.push((desc.name().trim().to_string(), dev));
             }
         }
-        tracing::info!(
-            "Preferred audio output device {:?} unavailable; falling back to system default",
-            target_name
-        );
+        let names: Vec<String> = candidates.iter().map(|(n, _)| n.clone()).collect();
+        if let Some(idx) = select_output_device_index(Some(target_name), &names) {
+            return Some(candidates.swap_remove(idx));
+        }
     }
-    host.default_output_device()
+    tracing::info!(
+        "Preferred audio output device {:?} unavailable; falling back to system default",
+        target_name
+    );
+    None
+}
+
+fn default_output_device_with_name(host: &cpal::Host) -> Option<(String, cpal::Device)> {
+    let dev = host.default_output_device()?;
+    let name = dev
+        .description()
+        .ok()
+        .map(|d| d.name().trim().to_string())
+        .unwrap_or_default();
+    Some((name, dev))
+}
+
+fn open_with_default_fallback<D, T, F>(
+    preferred: Option<(String, D)>,
+    default_device_fn: impl FnOnce() -> Option<(String, D)>,
+    mut open_fn: F,
+) -> Result<(T, bool), String>
+where
+    F: FnMut(D) -> Result<T, String>,
+{
+    if let Some((pref_name, pref_dev)) = preferred {
+        match open_fn(pref_dev) {
+            Ok(opened) => return Ok((opened, false)),
+            Err(pref_err) => {
+                if let Some((def_name, def_dev)) = default_device_fn() {
+                    let same_device = !pref_name.trim().is_empty()
+                        && def_name.trim().eq_ignore_ascii_case(pref_name.trim());
+                    if !same_device {
+                        tracing::warn!(
+                            "Preferred audio output device {:?} failed to open ({pref_err}); falling back to system default {:?}",
+                            pref_name,
+                            def_name
+                        );
+                        return open_fn(def_dev).map(|opened| (opened, true));
+                    }
+                }
+                return Err(pref_err);
+            }
+        }
+    }
+
+    let (_, def_dev) =
+        default_device_fn().ok_or_else(|| "No audio output device found".to_string())?;
+    open_fn(def_dev).map(|opened| (opened, false))
 }
 
 fn open_output_stream(
@@ -378,8 +420,20 @@ fn open_output_stream(
     preferred_device: Option<&str>,
 ) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
-    let device = resolve_cpal_output_device(&host, preferred_device)
-        .ok_or_else(|| "No audio output device found".to_string())?;
+    let preferred = find_preferred_output_device(&host, preferred_device);
+    open_with_default_fallback(
+        preferred,
+        || default_output_device_with_name(&host),
+        |dev| open_stream_on_device(&dev, pipe, stream_error),
+    )
+    .map(|(res, _used_fallback)| res)
+}
+
+fn open_stream_on_device(
+    device: &cpal::Device,
+    pipe: &Arc<SharedAudioPipe>,
+    stream_error: &Arc<AtomicBool>,
+) -> Result<(cpal::Stream, u32), String> {
     let supported_cfg = device
         .default_output_config()
         .map_err(|e| format!("Failed to query audio output config: {e}"))?;
@@ -2174,5 +2228,133 @@ mod tests {
             "expected ~441 resampled frames for 48kHz -> 44.1kHz, got {out_frames}"
         );
         assert!(rate_change_q.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn open_with_default_fallback_retries_distinct_default_without_double_opening_same_device() {
+        use std::cell::{Cell, RefCell};
+
+        // 1. Preferred device opens cleanly -> Ok((val, false)), never invokes default_device_fn
+        let default_calls = Cell::new(0usize);
+        let opened = RefCell::new(Vec::new());
+        let res = open_with_default_fallback(
+            Some(("Headphones (USB DAC)".to_string(), "pref-dev")),
+            || {
+                default_calls.set(default_calls.get() + 1);
+                Some(("Speakers (Realtek)".to_string(), "def-dev"))
+            },
+            |dev| {
+                opened.borrow_mut().push(dev);
+                Ok::<_, String>("stream-pref")
+            },
+        );
+        let (val, used_fallback) = res.expect("preferred device should open cleanly");
+        assert_eq!(val, "stream-pref");
+        assert!(!used_fallback);
+        assert_eq!(default_calls.get(), 0);
+        assert_eq!(opened.borrow().as_slice(), ["pref-dev"]);
+
+        // 2. Preferred device fails + distinct default succeeds -> Ok((val, true)), tries each once
+        let default_calls = Cell::new(0usize);
+        let opened = RefCell::new(Vec::new());
+        let res = open_with_default_fallback(
+            Some(("Headphones (BT)".to_string(), "pref-dev")),
+            || {
+                default_calls.set(default_calls.get() + 1);
+                Some(("Speakers (Realtek)".to_string(), "def-dev"))
+            },
+            |dev| {
+                opened.borrow_mut().push(dev);
+                if dev == "pref-dev" {
+                    Err("bt endpoint disconnected".to_string())
+                } else {
+                    Ok("stream-default")
+                }
+            },
+        );
+        let (val, used_fallback) = res.expect("distinct default fallback should succeed");
+        assert_eq!(val, "stream-default");
+        assert!(used_fallback);
+        assert_eq!(default_calls.get(), 1);
+        assert_eq!(opened.borrow().as_slice(), ["pref-dev", "def-dev"]);
+
+        // 3. Preferred device fails + default has same name (case-insensitive / extra whitespace)
+        //    -> returns preferred error directly without calling open_fn a second time
+        let default_calls = Cell::new(0usize);
+        let opened = RefCell::new(Vec::new());
+        let res: Result<(&str, bool), String> = open_with_default_fallback(
+            Some(("Speakers (Realtek)".to_string(), "pref-dev")),
+            || {
+                default_calls.set(default_calls.get() + 1);
+                Some(("  speakers (realtek) \t".to_string(), "def-dev"))
+            },
+            |dev| {
+                opened.borrow_mut().push(dev);
+                Err("exclusive mode lock".to_string())
+            },
+        );
+        assert_eq!(res, Err("exclusive mode lock".to_string()));
+        assert_eq!(default_calls.get(), 1);
+        assert_eq!(opened.borrow().as_slice(), ["pref-dev"]);
+
+        // 4. Preferred device fails + distinct default also fails -> returns default device's error
+        let default_calls = Cell::new(0usize);
+        let opened = RefCell::new(Vec::new());
+        let res: Result<(&str, bool), String> = open_with_default_fallback(
+            Some(("Headphones (BT)".to_string(), "pref-dev")),
+            || {
+                default_calls.set(default_calls.get() + 1);
+                Some(("Speakers (Realtek)".to_string(), "def-dev"))
+            },
+            |dev| {
+                opened.borrow_mut().push(dev);
+                if dev == "pref-dev" {
+                    Err("pref open error".to_string())
+                } else {
+                    Err("default open error".to_string())
+                }
+            },
+        );
+        assert_eq!(res, Err("default open error".to_string()));
+        assert_eq!(default_calls.get(), 1);
+        assert_eq!(opened.borrow().as_slice(), ["pref-dev", "def-dev"]);
+
+        // 5. Preferred is None + default succeeds -> Ok((val, false))
+        let default_calls = Cell::new(0usize);
+        let opened = RefCell::new(Vec::new());
+        let res = open_with_default_fallback(
+            None,
+            || {
+                default_calls.set(default_calls.get() + 1);
+                Some(("Speakers (Realtek)".to_string(), "def-dev"))
+            },
+            |dev| {
+                opened.borrow_mut().push(dev);
+                Ok::<_, String>("stream-default")
+            },
+        );
+        let (val, used_fallback) = res.expect("default device should open when preferred is None");
+        assert_eq!(val, "stream-default");
+        assert!(!used_fallback);
+        assert_eq!(default_calls.get(), 1);
+        assert_eq!(opened.borrow().as_slice(), ["def-dev"]);
+
+        // 6. Both None -> Err("No audio output device found")
+        let default_calls = Cell::new(0usize);
+        let opened = RefCell::new(Vec::<&str>::new());
+        let res: Result<(&str, bool), String> = open_with_default_fallback(
+            None::<(String, &str)>,
+            || {
+                default_calls.set(default_calls.get() + 1);
+                None
+            },
+            |dev| {
+                opened.borrow_mut().push(dev);
+                Ok("unreachable")
+            },
+        );
+        assert_eq!(res, Err("No audio output device found".to_string()));
+        assert_eq!(default_calls.get(), 1);
+        assert!(opened.borrow().is_empty());
     }
 }
