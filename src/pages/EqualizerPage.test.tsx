@@ -1,0 +1,260 @@
+// @vitest-environment happy-dom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { STANDARD_EQ_FREQS } from '@/lib/eqPresets';
+import { DEFAULT_PLAYBACK_SHORTCUTS } from '@/lib/shortcuts';
+import type { AppConfig, EqBandConfig, EqualizerConfig } from '@/types/bragi';
+
+const mockUpdateEqualizer = vi.fn<(eq: EqualizerConfig) => Promise<EqualizerConfig>>();
+
+vi.mock('@/lib/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tauri')>();
+  return {
+    ...actual,
+    bragiApi: {
+      ...actual.bragiApi,
+      updateEqualizer: mockUpdateEqualizer,
+    },
+  };
+});
+
+const { useAppStore } = await import('@/stores/appStore');
+const { EqualizerPage } = await import('@/pages/EqualizerPage');
+
+const DEFAULT_BANDS: EqBandConfig[] = STANDARD_EQ_FREQS.map((freq_hz, idx) => ({
+  freq_hz,
+  gain_db: 0,
+  q_factor: idx === 0 || idx === STANDARD_EQ_FREQS.length - 1 ? 0.707 : 1.414,
+  filter_type:
+    idx === 0 ? 'lowshelf' : idx === STANDARD_EQ_FREQS.length - 1 ? 'highshelf' : 'peaking',
+}));
+
+function makeConfig(): AppConfig {
+  return {
+    general: {
+      minimize_to_tray: false,
+      close_to_tray: false,
+      start_at_login: false,
+      resume_last_session: true,
+      auto_discover_radio: true,
+      unload_webview_in_tray: true,
+      loudness_normalization: false,
+      audio_output_device: null,
+    },
+    appearance: { theme: 'skald-dark' },
+    equalizer: {
+      enabled: false,
+      bypass: false,
+      pro_mode: false,
+      preamp_db: 0,
+      limiter_enabled: true,
+      auto_preamp: false,
+      active_preset: 'Flat',
+      bands: DEFAULT_BANDS.map((b) => ({ ...b })),
+      custom_presets: [],
+    },
+    precise_volume: {
+      enabled: true,
+      step_percent: 2,
+      exponential_curve: true,
+      arrows_shortcut: true,
+      global_volume_up: '',
+      global_volume_down: '',
+      saved_volume: 65,
+    },
+    quality_changer: {
+      preference: 'auto',
+      codec_preference: 'auto',
+      yt_dlp_fallback: true,
+      yt_dlp_path: '',
+    },
+    sponsorblock: {
+      enabled: true,
+      api_url: 'https://sponsor.ajay.app',
+      categories: ['sponsor'],
+      show_skip_toast: true,
+    },
+    synced_lyrics: {
+      enabled: true,
+      preferred_provider: 'lrclib',
+      show_time_codes: false,
+      show_inexact: true,
+      ambient_backdrop: false,
+      show_romanization: true,
+    },
+    discord: {
+      enabled: false,
+      auto_reconnect: true,
+      hide_duration_left: false,
+      activity_timeout_enabled: true,
+      clear_on_pause_timeout_secs: 600,
+      status_display_type: 'title',
+      show_listen_button: true,
+    },
+    do_not_track: {
+      enabled: true,
+      send_dnt_headers: true,
+      strip_tracking_params: true,
+      use_sponsorblock_hash_prefix: true,
+    },
+    shortcuts: { ...DEFAULT_PLAYBACK_SHORTCUTS },
+    audio_cache: {
+      enabled: true,
+      max_size_mb: 512,
+    },
+  };
+}
+
+function createPresetFile(content: string, name: string, overrideSize?: number): File {
+  const file = new File([content], name, { type: 'text/plain' });
+  Object.defineProperty(file, 'text', { value: async () => content });
+  if (overrideSize !== undefined) {
+    Object.defineProperty(file, 'size', { value: overrideSize });
+  }
+  return file;
+}
+
+describe('EqualizerPage', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUpdateEqualizer.mockImplementation(async (eq: EqualizerConfig) => eq);
+    useAppStore.setState({
+      config: makeConfig(),
+      builtinPresets: [
+        {
+          name: 'Flat',
+          preamp_db: 0,
+          bands: DEFAULT_BANDS.map((b) => ({ ...b })),
+          builtin: true,
+        },
+      ],
+      homeSyncError: null,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('imports a valid AutoEQ .txt file, enables pro_mode for parametric overrides, and saves the custom preset', async () => {
+    const { container } = render(<EqualizerPage />);
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = createPresetFile(
+      'Preamp: -4.2 dB\nFilter 1: ON PK Fc 105 Hz Gain 3.5 dB Q 1.8',
+      'HD600.txt',
+    );
+
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => expect(mockUpdateEqualizer).toHaveBeenCalledTimes(1));
+    const saved = mockUpdateEqualizer.mock.calls[0][0];
+    expect(saved.enabled).toBe(true);
+    expect(saved.bypass).toBe(false);
+    expect(saved.pro_mode).toBe(true);
+    expect(saved.active_preset).toBe('HD600');
+    expect(saved.preamp_db).toBe(-4.2);
+    expect(saved.custom_presets.some((p) => p.name === 'HD600')).toBe(true);
+  });
+
+  it('appends " (Imported)" when an imported preset name collides with a built-in preset', async () => {
+    const { container } = render(<EqualizerPage />);
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = createPresetFile(
+      'Preamp: -1.5 dB\nFilter 1: ON PK Fc 1000 Hz Gain 2.0 dB Q 1.414',
+      'Flat.txt',
+    );
+
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => expect(mockUpdateEqualizer).toHaveBeenCalledTimes(1));
+    const saved = mockUpdateEqualizer.mock.calls[0][0];
+    expect(saved.active_preset).toBe('Flat (Imported)');
+    expect(saved.custom_presets.some((p) => p.name === 'Flat (Imported)')).toBe(true);
+  });
+
+  it('shows role="alert" for oversized (> 64 KiB) and malformed files without calling updateEqualizer', async () => {
+    const { container } = render(<EqualizerPage />);
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+
+    const oversizedFile = createPresetFile(
+      'Preamp: 0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 1.0 dB Q 1.414',
+      'Oversized.txt',
+      65 * 1024,
+    );
+    fireEvent.change(input, { target: { files: [oversizedFile] } });
+
+    const sizeAlert = await screen.findByRole('alert');
+    expect(sizeAlert.textContent).toContain('64 KiB');
+    expect(mockUpdateEqualizer).not.toHaveBeenCalled();
+
+    cleanup();
+    const { container: malformedContainer } = render(<EqualizerPage />);
+    expect(screen.queryByRole('alert')).toBeNull();
+    const malformedInput = malformedContainer.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+
+    const malformedFile = createPresetFile('not a valid preset', 'Broken.txt');
+    fireEvent.change(malformedInput, { target: { files: [malformedFile] } });
+
+    const parseAlert = await screen.findByRole('alert');
+    expect(parseAlert.textContent).toContain(
+      'No enabled peaking or shelf filter bands found in preset.',
+    );
+    expect(parseAlert.textContent).not.toContain('64 KiB');
+    expect(mockUpdateEqualizer).not.toHaveBeenCalled();
+  });
+
+  it('rolls back optimistic equalizer state and shows an alert when backend IPC save fails', async () => {
+    mockUpdateEqualizer.mockRejectedValueOnce(new Error('IPC write failed'));
+
+    const { container } = render(<EqualizerPage />);
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = createPresetFile(
+      'Preamp: -2.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 2.5 dB Q 1.414',
+      'BrokenSave.txt',
+    );
+
+    fireEvent.change(input, { target: { files: [file] } });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Failed to save the imported equalizer preset.');
+
+    const currentEq = useAppStore.getState().config?.equalizer;
+    expect(currentEq?.active_preset).toBe('Flat');
+    expect(currentEq?.custom_presets.some((p) => p.name === 'BrokenSave')).toBe(false);
+  });
+
+  it('defers URL.revokeObjectURL by 1000 ms when exporting an AutoEQ preset', () => {
+    vi.useFakeTimers();
+    try {
+      const createObjectUrlSpy = vi
+        .spyOn(URL, 'createObjectURL')
+        .mockReturnValue('blob:bragi-test');
+      const revokeObjectUrlSpy = vi
+        .spyOn(URL, 'revokeObjectURL')
+        .mockImplementation(() => {});
+      const anchorClickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, 'click')
+        .mockImplementation(() => {});
+
+      render(<EqualizerPage />);
+      fireEvent.click(screen.getByRole('button', { name: /Export/i }));
+
+      expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectUrlSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(999);
+      expect(revokeObjectUrlSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectUrlSpy).toHaveBeenCalledWith('blob:bragi-test');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
