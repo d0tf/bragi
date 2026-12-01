@@ -472,11 +472,13 @@ pub fn run() {
                 config_save_seq: AtomicU64::new(0),
                 window_visible: AtomicBool::new(true),
                 quitting: AtomicBool::new(false),
+                window_parked_in_tray: AtomicBool::new(false),
                 saved_window_geometry: Mutex::new(None),
                 next_prefetch: Mutex::new(NextTrackPrefetchState::default()),
             });
 
             *shared_state_cell.lock() = Some(state.clone());
+            app.manage(state.clone());
 
             // Initialize Windows SMTC & System Tray
             if let Some(smtc) = platform::windows::init_windows_smtc(app.handle(), state.clone()) {
@@ -491,16 +493,21 @@ pub fn run() {
             // Register configured global precise-volume shortcuts
             commands::sync_global_volume_shortcuts(app.handle(), &state, &initial_config);
 
+            let started_minimized = std::env::args().any(|a| a == "--minimized");
             // Wire Windows close-to-tray, minimize-to-tray, WebView2 low-memory hint, and crash self-healing
-            if let Some(win) = app.get_webview_window("main") {
+            if platform::windows::should_attach_main_lifecycle_on_startup(
+                started_minimized,
+                initial_config.general.unload_webview_in_tray,
+            ) && let Some(win) = app.get_webview_window("main")
+            {
                 platform::windows::attach_main_window_lifecycle(
                     app.handle().clone(),
                     win,
                     state.clone(),
                 );
             }
-            if std::env::args().any(|a| a == "--minimized") {
-                platform::windows::send_main_window_to_tray(app.handle(), &state);
+            if started_minimized {
+                platform::windows::send_startup_window_to_tray(app.handle(), &state);
             }
 
             // Silently check cached Google OAuth session on startup & resolve real profile
@@ -514,7 +521,6 @@ pub fn run() {
                 let _ = app_auth.emit("auth:state-changed", auth_state);
             });
 
-            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -566,19 +572,21 @@ pub fn run() {
                 if code.is_none() {
                     let recovering =
                         platform::windows::RECOVERING_MAIN_WINDOW.load(Ordering::Acquire);
-                    let (quitting, unload_webview_in_tray) = app_handle
+                    let (quitting, unload_webview_in_tray, window_parked_in_tray) = app_handle
                         .try_state::<SharedAppState>()
                         .map(|st| {
                             (
                                 st.quitting.load(Ordering::Acquire),
                                 st.config.lock().general.unload_webview_in_tray,
+                                st.window_parked_in_tray.load(Ordering::Acquire),
                             )
                         })
-                        .unwrap_or((false, false));
+                        .unwrap_or((false, false, false));
                     if state::should_prevent_exit_on_window_close(
                         quitting,
                         recovering,
                         unload_webview_in_tray,
+                        window_parked_in_tray,
                     ) {
                         api.prevent_exit();
                     }

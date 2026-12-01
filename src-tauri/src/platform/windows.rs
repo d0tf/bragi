@@ -14,6 +14,7 @@ const MAX_WEBVIEW_RECOVERIES: usize = 3;
 const WEBVIEW_RECOVERY_WINDOW: Duration = Duration::from_secs(15);
 
 pub(crate) static RECOVERING_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
+static PENDING_SHOW_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
 
 struct MainWindowRecoveryGuard;
 
@@ -34,6 +35,24 @@ impl Drop for MainWindowRecoveryGuard {
 
 fn should_recreate_window_on_tray_click(has_main_window: bool, is_recovering: bool) -> bool {
     !has_main_window && !is_recovering
+}
+
+fn should_attach_lifecycle_on_startup(
+    started_minimized: bool,
+    unload_webview_in_tray: bool,
+) -> bool {
+    !(started_minimized && unload_webview_in_tray)
+}
+
+pub fn should_attach_main_lifecycle_on_startup(
+    started_minimized: bool,
+    unload_webview_in_tray: bool,
+) -> bool {
+    should_attach_lifecycle_on_startup(started_minimized, unload_webview_in_tray)
+}
+
+fn take_pending_show_flag(flag: &AtomicBool) -> bool {
+    flag.swap(false, Ordering::AcqRel)
 }
 
 struct WebViewRecoveryTracker {
@@ -495,21 +514,58 @@ fn capture_window_geometry(win: &tauri::WebviewWindow, state: &SharedAppState) {
     }
 }
 
-pub fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
-    state.window_visible.store(false, Ordering::Relaxed);
-    if let Some(win) = app.get_webview_window("main") {
-        capture_window_geometry(&win, state);
-        let should_unload = state.config.lock().general.unload_webview_in_tray
-            && app.get_webview_window("ytm-login").is_none();
-        if should_unload {
+async fn unload_main_window_to_tray(
+    app: AppHandle,
+    state: SharedAppState,
+    guard: MainWindowRecoveryGuard,
+) {
+    let should_reopen = {
+        let _guard = guard;
+        if let Some(win) = app.get_webview_window("main") {
+            state.window_parked_in_tray.store(true, Ordering::Release);
             if let Err(err) = win.destroy() {
                 tracing::warn!("Failed to destroy main window on tray unload: {err}");
+                state.window_parked_in_tray.store(false, Ordering::Release);
                 let _ = win.hide();
+            } else {
+                tokio::time::sleep(Duration::from_millis(180)).await;
             }
-        } else {
-            let _ = win.hide();
+        }
+        take_pending_show_flag(&PENDING_SHOW_MAIN_WINDOW)
+    };
+
+    if should_reopen && !state.quitting.load(Ordering::Acquire) {
+        recreate_main_window(app, state).await;
+    }
+}
+
+fn send_main_window_to_tray_inner(app: &AppHandle, state: &SharedAppState, capture_geometry: bool) {
+    PENDING_SHOW_MAIN_WINDOW.store(false, Ordering::Release);
+    state.window_visible.store(false, Ordering::Relaxed);
+    if let Some(win) = app.get_webview_window("main") {
+        if capture_geometry {
+            capture_window_geometry(&win, state);
+        }
+        let _ = win.hide();
+        let should_unload = state.config.lock().general.unload_webview_in_tray
+            && app.get_webview_window("ytm-login").is_none();
+        if should_unload && let Some(guard) = MainWindowRecoveryGuard::try_acquire() {
+            state.window_parked_in_tray.store(true, Ordering::Release);
+            tauri::async_runtime::spawn(unload_main_window_to_tray(
+                app.clone(),
+                state.clone(),
+                guard,
+            ));
         }
     }
+}
+
+pub fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
+    send_main_window_to_tray_inner(app, state, true);
+}
+
+pub fn send_startup_window_to_tray(app: &AppHandle, state: &SharedAppState) {
+    send_main_window_to_tray_inner(app, state, false);
 }
 
 const MIN_MONITOR_INTERSECTION_PX: i64 = 48;
@@ -575,6 +631,7 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
     let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
     };
+    PENDING_SHOW_MAIN_WINDOW.store(false, Ordering::Release);
 
     let using_parking_hwnd = parking_smtc_hwnd().is_some();
     if !using_parking_hwnd {
@@ -582,12 +639,14 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
         *state.smtc.lock() = None;
     }
     if let Some(old_win) = app.get_webview_window("main") {
+        state.window_parked_in_tray.store(true, Ordering::Release);
         let _ = old_win.destroy();
         tokio::time::sleep(Duration::from_millis(180)).await;
     }
 
     let Some(win_cfg) = app.config().app.windows.first().cloned() else {
         tracing::error!("No main window config found; staying in Tray");
+        state.window_parked_in_tray.store(true, Ordering::Release);
         state.window_visible.store(false, Ordering::Relaxed);
         return;
     };
@@ -632,12 +691,15 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
             if !using_parking_hwnd {
                 rebind_windows_smtc(&app, &state);
             }
+            PENDING_SHOW_MAIN_WINDOW.store(false, Ordering::Release);
+            state.window_parked_in_tray.store(false, Ordering::Release);
             state.window_visible.store(true, Ordering::Relaxed);
             let _ = new_win.show();
             let _ = new_win.set_focus();
         }
         Err(err) => {
             tracing::error!("Failed to recreate Bragi main window: {err}");
+            state.window_parked_in_tray.store(true, Ordering::Release);
             state.window_visible.store(false, Ordering::Relaxed);
         }
     }
@@ -647,6 +709,8 @@ async fn park_dead_main_window_in_tray(app: AppHandle, state: SharedAppState) {
     let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
     };
+    PENDING_SHOW_MAIN_WINDOW.store(false, Ordering::Release);
+    state.window_parked_in_tray.store(true, Ordering::Release);
     state.window_visible.store(false, Ordering::Relaxed);
     if parking_smtc_hwnd().is_none() {
         *state.smtc.lock() = None;
@@ -826,9 +890,14 @@ pub fn attach_webview_process_failed_recovery(
 }
 
 pub fn show_or_recreate_main_window(app: &AppHandle) {
+    if RECOVERING_MAIN_WINDOW.load(Ordering::Acquire) {
+        PENDING_SHOW_MAIN_WINDOW.store(true, Ordering::Release);
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         if let Some(st) = app.try_state::<SharedAppState>() {
+            st.window_parked_in_tray.store(false, Ordering::Release);
             st.window_visible.store(true, Ordering::Relaxed);
         }
         let _ = win.unminimize();
@@ -844,6 +913,10 @@ pub fn show_or_recreate_main_window(app: &AppHandle) {
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
+    if RECOVERING_MAIN_WINDOW.load(Ordering::Acquire) {
+        PENDING_SHOW_MAIN_WINDOW.store(true, Ordering::Release);
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
         if visible {
@@ -1002,6 +1075,20 @@ mod tests {
             drop(guard);
         }
         assert!(!super::RECOVERING_MAIN_WINDOW.load(super::Ordering::Acquire));
+    }
+
+    #[test]
+    fn startup_lifecycle_predicate_and_pending_show_handoff_flag_behave_cleanly() {
+        assert!(super::should_attach_lifecycle_on_startup(false, false));
+        assert!(super::should_attach_lifecycle_on_startup(false, true));
+        assert!(super::should_attach_lifecycle_on_startup(true, false));
+        assert!(!super::should_attach_lifecycle_on_startup(true, true));
+
+        let pending = super::AtomicBool::new(false);
+        assert!(!super::take_pending_show_flag(&pending));
+        pending.store(true, super::Ordering::Release);
+        assert!(super::take_pending_show_flag(&pending));
+        assert!(!super::take_pending_show_flag(&pending));
     }
 
     #[test]
