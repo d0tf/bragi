@@ -189,11 +189,21 @@ describe('EqualizerPage', () => {
     expect(sizeAlert.textContent).toContain('64 KiB');
     expect(mockUpdateEqualizer).not.toHaveBeenCalled();
 
+    cleanup();
+    const { container: malformedContainer } = render(<EqualizerPage />);
+    expect(screen.queryByRole('alert')).toBeNull();
+    const malformedInput = malformedContainer.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+
     const malformedFile = createPresetFile('not a valid preset', 'Broken.txt');
-    fireEvent.change(input, { target: { files: [malformedFile] } });
+    fireEvent.change(malformedInput, { target: { files: [malformedFile] } });
 
     const parseAlert = await screen.findByRole('alert');
-    expect(parseAlert.textContent).toBeTruthy();
+    expect(parseAlert.textContent).toContain(
+      'No enabled peaking or shelf filter bands found in preset.',
+    );
+    expect(parseAlert.textContent).not.toContain('64 KiB');
     expect(mockUpdateEqualizer).not.toHaveBeenCalled();
   });
 
@@ -237,8 +247,10 @@ describe('EqualizerPage', () => {
       expect(anchorClickSpy).toHaveBeenCalledTimes(1);
       expect(revokeObjectUrlSpy).not.toHaveBeenCalled();
 
-      vi.advanceTimersByTime(1000);
+      vi.advanceTimersByTime(999);
+      expect(revokeObjectUrlSpy).not.toHaveBeenCalled();
 
+      vi.advanceTimersByTime(1);
       expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(1);
       expect(revokeObjectUrlSpy).toHaveBeenCalledWith('blob:bragi-test');
     } finally {

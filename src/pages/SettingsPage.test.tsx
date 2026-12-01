@@ -139,6 +139,7 @@ describe('SettingsPage', () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it('renders output devices with (Default) and (Disconnected), persists selection changes, and refreshes devices', async () => {
@@ -232,6 +233,7 @@ describe('SettingsPage', () => {
 
     expect(screen.getByRole('status').textContent).toContain('reserved by Bragi');
     expect(mockUpdateConfig).not.toHaveBeenCalled();
+    expect(screen.getByText('Press keys...')).toBeTruthy();
 
     await act(async () => {
       window.dispatchEvent(
