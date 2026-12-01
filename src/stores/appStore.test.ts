@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AppConfig,
   AuthState,
+  EqualizerConfig,
   LyricsResult,
   PlayerStateSnapshot,
   PrivacyStats,
@@ -1040,6 +1041,70 @@ describe('useAppStore', () => {
     mockBragiApi.switchAudioQuality.mockRejectedValueOnce('Stream reload failed');
     await expect(useAppStore.getState().switchQuality('high')).resolves.toBeUndefined();
     expect(useAppStore.getState().homeSyncError).toBe('Stream reload failed');
+  });
+
+  it('updateEqualizer rolls back optimistic state on IPC failure and ignores stale out-of-order rejections', async () => {
+    const initial = makeConfig('skald-dark');
+    useAppStore.setState({ config: initial, homeSyncError: null });
+
+    const eq1: EqualizerConfig = {
+      ...initial.equalizer,
+      enabled: true,
+      active_preset: 'Warm',
+      preamp_db: -1.5,
+    };
+    const savedEq1: EqualizerConfig = {
+      ...eq1,
+      preamp_db: -2,
+    };
+
+    // (a) Success: resolves to true, applies backend response, preserves unrelated config fields
+    mockBragiApi.updateEqualizer.mockResolvedValueOnce(savedEq1);
+    await expect(useAppStore.getState().updateEqualizer(eq1)).resolves.toBe(true);
+    expect(useAppStore.getState().config?.equalizer).toEqual(savedEq1);
+    expect(useAppStore.getState().config?.appearance.theme).toBe('skald-dark');
+    expect(useAppStore.getState().homeSyncError).toBeNull();
+
+    // (b) Failure: resolves to false, rolls back to prevEq, populates homeSyncError
+    const badEq: EqualizerConfig = {
+      ...savedEq1,
+      active_preset: 'Broken Preset',
+      preamp_db: 6,
+    };
+    mockBragiApi.updateEqualizer.mockRejectedValueOnce(new Error('Invalid EQ band configuration'));
+    await expect(useAppStore.getState().updateEqualizer(badEq)).resolves.toBe(false);
+    expect(useAppStore.getState().config?.equalizer).toEqual(savedEq1);
+    expect(useAppStore.getState().homeSyncError).toBe('Invalid EQ band configuration');
+
+    // (c) Out-of-order rejection: newer resolved update must not be overwritten by stale failure
+    useAppStore.setState({ homeSyncError: null });
+    let rejectReq1!: (reason?: unknown) => void;
+    const deferredReq1 = new Promise<EqualizerConfig>((_resolve, reject) => {
+      rejectReq1 = reject;
+    });
+    const staleEq: EqualizerConfig = {
+      ...savedEq1,
+      active_preset: 'Stale',
+      preamp_db: -4,
+    };
+    const eq2: EqualizerConfig = {
+      ...savedEq1,
+      active_preset: 'Latest',
+      preamp_db: 1.5,
+    };
+
+    mockBragiApi.updateEqualizer.mockImplementationOnce(() => deferredReq1);
+    const req1Promise = useAppStore.getState().updateEqualizer(staleEq);
+    expect(useAppStore.getState().config?.equalizer).toEqual(staleEq);
+
+    mockBragiApi.updateEqualizer.mockResolvedValueOnce(eq2);
+    await expect(useAppStore.getState().updateEqualizer(eq2)).resolves.toBe(true);
+    expect(useAppStore.getState().config?.equalizer).toEqual(eq2);
+
+    rejectReq1(new Error('Stale EQ save failed'));
+    await expect(req1Promise).resolves.toBe(false);
+    expect(useAppStore.getState().config?.equalizer).toEqual(eq2);
+    expect(useAppStore.getState().homeSyncError).toBeNull();
   });
 
   it('deduplicates loadLyrics when player:state and playNext both observe the same track change with lyricsOpen', async () => {
