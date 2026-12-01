@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
@@ -72,6 +74,17 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Audit production frontend dependencies
+        run: pnpm audit --prod --audit-level=high
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust dependencies (RustSec)
+        run: cargo audit --file src-tauri/Cargo.lock
+
       - name: Run verification tests before bundling
         shell: pwsh
         run: |
@@ -87,13 +100,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Tauri Windows installers & publish GitHub Release
+        id: tauri_release
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRAGI_DISCORD_CLIENT_ID: ${{ vars.BRAGI_DISCORD_CLIENT_ID }}
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          releaseName: 'Bragi ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}'
+          releaseName: "Bragi ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           releaseBody: |
             ## Bragi Desktop YouTube Music Client (Windows)
 
@@ -105,3 +119,45 @@ jobs:
             - Synced Karaoke Lyrics (LRClib & YouTube Music, with offline CJK romanization & optional muted ambient MV backdrop), SponsorBlock, Precise Volume, Quality Changer, Discord Rich Presence, and Do Not Track
           releaseDraft: false
           prerelease: false
+
+      - name: Generate & upload SHA256SUMS.txt
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          ARTIFACT_PATHS: ${{ steps.tauri_release.outputs.artifactPaths }}
+        run: |
+          $files = @()
+          if ($env:ARTIFACT_PATHS) {
+            try {
+              $parsed = $env:ARTIFACT_PATHS | ConvertFrom-Json
+              foreach ($p in @($parsed)) {
+                if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+                  $files += Get-Item -LiteralPath $p
+                }
+              }
+            } catch {
+              Write-Warning "Could not parse artifactPaths JSON; falling back to bundle directory scan."
+            }
+          }
+          if ($files.Count -eq 0) {
+            $files = @(
+              Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue
+              Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue
+            )
+          }
+          $files = $files | Sort-Object -Property Name -Unique
+          if ($files.Count -eq 0) {
+            Write-Error "No built Windows installer artifacts found for SHA256SUMS.txt."
+            exit 1
+          }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "SHA256SUMS.txt"), (($lines -join "`n") + "`n"), $utf8NoBom)
+          Get-Content SHA256SUMS.txt
+          gh release upload $env:RELEASE_TAG SHA256SUMS.txt --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
