@@ -128,7 +128,7 @@ interface AppStore {
   cycleRepeat: () => Promise<void>;
 
   updateConfig: (next: AppConfig) => Promise<void>;
-  updateEqualizer: (eq: EqualizerConfig) => Promise<void>;
+  updateEqualizer: (eq: EqualizerConfig) => Promise<boolean>;
   loadLyrics: (forcedProvider?: LyricsProviderId | null) => Promise<void>;
   undoSponsorSkip: () => Promise<void>;
   dismissSponsorToast: () => void;
@@ -254,6 +254,7 @@ let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
 let collectionRequestSeq = 0;
 let lyricsRequestSeq = 0;
+let eqUpdateSeq = 0;
 let lastAutoLyricsVideoId: string | null = null;
 let seekFlightCount = 0;
 let seekGraceUntilMs = 0;
@@ -1075,11 +1076,29 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   updateEqualizer: async (eq) => {
-    const cur = get().config;
-    if (cur) {
-      set({ config: { ...cur, equalizer: eq } });
+    const seq = ++eqUpdateSeq;
+    const prevEq = get().config?.equalizer;
+    set((s) => (s.config ? { config: { ...s.config, equalizer: eq } } : {}));
+    try {
+      const saved = await bragiApi.updateEqualizer(eq);
+      if (seq === eqUpdateSeq) {
+        set((s) => (s.config ? { config: { ...s.config, equalizer: saved ?? eq } } : {}));
+      }
+      return true;
+    } catch (err) {
+      if (seq === eqUpdateSeq) {
+        set((s) => ({
+          ...(s.config && prevEq ? { config: { ...s.config, equalizer: prevEq } } : {}),
+          homeSyncError:
+            err instanceof Error
+              ? err.message
+              : typeof err === 'string'
+                ? err
+                : 'Could not save equalizer settings.',
+        }));
+      }
+      return false;
     }
-    await bragiApi.updateEqualizer(eq);
   },
 
   loadLyrics: async (forcedProvider = null) => {
