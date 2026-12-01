@@ -505,6 +505,7 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
                 state_menu.persist_config();
                 state_menu.persist_session();
                 state_menu.discord.clear();
+                cleanup_ephemeral_login_on_quit(app, &state_menu);
                 app.exit(0);
             }
             _ => {}
@@ -597,6 +598,13 @@ async fn unload_main_window_to_tray(
     }
 }
 
+fn cleanup_ephemeral_login_on_quit(app: &AppHandle, state: &SharedAppState) {
+    if let Some(login_win) = app.get_webview_window(crate::commands::YTM_LOGIN_WINDOW_LABEL) {
+        let _ = login_win.destroy();
+    }
+    state.auth.purge_webview_profile_dir_sync();
+}
+
 fn send_main_window_to_tray_inner(app: &AppHandle, state: &SharedAppState, capture_geometry: bool) {
     state.window_visible.store(false, Ordering::Relaxed);
     if let Some(win) = app.get_webview_window("main") {
@@ -605,7 +613,9 @@ fn send_main_window_to_tray_inner(app: &AppHandle, state: &SharedAppState, captu
         }
         let _ = win.hide();
         let should_unload = state.config.lock().general.unload_webview_in_tray
-            && app.get_webview_window("ytm-login").is_none();
+            && app
+                .get_webview_window(crate::commands::YTM_LOGIN_WINDOW_LABEL)
+                .is_none();
         if should_unload && let Some(guard) = MainWindowRecoveryGuard::try_acquire() {
             state.window_parked_in_tray.store(true, Ordering::Release);
             tauri::async_runtime::spawn(unload_main_window_to_tray(
@@ -833,6 +843,7 @@ pub fn attach_main_window_lifecycle(
             } else {
                 state.quitting.store(true, Ordering::Release);
                 state.discord.clear();
+                cleanup_ephemeral_login_on_quit(&app, &state);
             }
         }
         WindowEvent::Resized(_) => {
