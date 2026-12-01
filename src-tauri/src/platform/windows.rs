@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -13,27 +13,107 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 const MAX_WEBVIEW_RECOVERIES: usize = 3;
 const WEBVIEW_RECOVERY_WINDOW: Duration = Duration::from_secs(15);
 
-pub(crate) static RECOVERING_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
+const RECOVERY_IDLE: u8 = 0;
+const RECOVERY_ACTIVE: u8 = 1;
+const RECOVERY_PENDING_SHOW: u8 = 2;
 
-struct MainWindowRecoveryGuard;
+static MAIN_WINDOW_RECOVERY_STATE: AtomicU8 = AtomicU8::new(RECOVERY_IDLE);
 
-impl MainWindowRecoveryGuard {
-    fn try_acquire() -> Option<Self> {
-        RECOVERING_MAIN_WINDOW
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self)
+fn is_recovering_in(state: &AtomicU8) -> bool {
+    state.load(Ordering::Acquire) != RECOVERY_IDLE
+}
+
+pub(crate) fn is_recovering_main_window() -> bool {
+    is_recovering_in(&MAIN_WINDOW_RECOVERY_STATE)
+}
+
+fn queue_show_if_recovering_in(state: &AtomicU8) -> bool {
+    let mut cur = state.load(Ordering::Acquire);
+    loop {
+        match cur {
+            RECOVERY_IDLE => return false,
+            RECOVERY_PENDING_SHOW => return true,
+            RECOVERY_ACTIVE => {
+                match state.compare_exchange_weak(
+                    RECOVERY_ACTIVE,
+                    RECOVERY_PENDING_SHOW,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(next) => cur = next,
+                }
+            }
+            _ => return false,
+        }
     }
 }
 
-impl Drop for MainWindowRecoveryGuard {
+fn queue_show_if_recovering() -> bool {
+    queue_show_if_recovering_in(&MAIN_WINDOW_RECOVERY_STATE)
+}
+
+struct MainWindowRecoveryGuard<'a> {
+    state: &'a AtomicU8,
+}
+
+impl<'a> MainWindowRecoveryGuard<'a> {
+    fn try_acquire_in(state: &'a AtomicU8) -> Option<Self> {
+        state
+            .compare_exchange(
+                RECOVERY_IDLE,
+                RECOVERY_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self { state })
+    }
+
+    fn release_and_take_pending(self) -> bool {
+        let prev = self.state.swap(RECOVERY_IDLE, Ordering::AcqRel);
+        std::mem::forget(self);
+        prev == RECOVERY_PENDING_SHOW
+    }
+
+    fn clear_pending_show(&self) {
+        let _ = self.state.compare_exchange(
+            RECOVERY_PENDING_SHOW,
+            RECOVERY_ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+impl MainWindowRecoveryGuard<'static> {
+    fn try_acquire() -> Option<Self> {
+        Self::try_acquire_in(&MAIN_WINDOW_RECOVERY_STATE)
+    }
+}
+
+impl Drop for MainWindowRecoveryGuard<'_> {
     fn drop(&mut self) {
-        RECOVERING_MAIN_WINDOW.store(false, Ordering::Release);
+        self.state.store(RECOVERY_IDLE, Ordering::Release);
     }
 }
 
 fn should_recreate_window_on_tray_click(has_main_window: bool, is_recovering: bool) -> bool {
     !has_main_window && !is_recovering
+}
+
+fn should_attach_lifecycle_on_startup(
+    started_minimized: bool,
+    unload_webview_in_tray: bool,
+) -> bool {
+    !(started_minimized && unload_webview_in_tray)
+}
+
+pub fn should_attach_main_lifecycle_on_startup(
+    started_minimized: bool,
+    unload_webview_in_tray: bool,
+) -> bool {
+    should_attach_lifecycle_on_startup(started_minimized, unload_webview_in_tray)
 }
 
 struct WebViewRecoveryTracker {
@@ -495,21 +575,54 @@ fn capture_window_geometry(win: &tauri::WebviewWindow, state: &SharedAppState) {
     }
 }
 
-pub fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
-    state.window_visible.store(false, Ordering::Relaxed);
+async fn unload_main_window_to_tray(
+    app: AppHandle,
+    state: SharedAppState,
+    guard: MainWindowRecoveryGuard<'static>,
+) {
     if let Some(win) = app.get_webview_window("main") {
-        capture_window_geometry(&win, state);
-        let should_unload = state.config.lock().general.unload_webview_in_tray
-            && app.get_webview_window("ytm-login").is_none();
-        if should_unload {
-            if let Err(err) = win.destroy() {
-                tracing::warn!("Failed to destroy main window on tray unload: {err}");
-                let _ = win.hide();
-            }
-        } else {
+        state.window_parked_in_tray.store(true, Ordering::Release);
+        if let Err(err) = win.destroy() {
+            tracing::warn!("Failed to destroy main window on tray unload: {err}");
+            state.window_parked_in_tray.store(false, Ordering::Release);
             let _ = win.hide();
+        } else {
+            tokio::time::sleep(Duration::from_millis(180)).await;
         }
     }
+    let should_reopen = guard.release_and_take_pending();
+
+    if should_reopen && !state.quitting.load(Ordering::Acquire) {
+        recreate_main_window(app, state).await;
+    }
+}
+
+fn send_main_window_to_tray_inner(app: &AppHandle, state: &SharedAppState, capture_geometry: bool) {
+    state.window_visible.store(false, Ordering::Relaxed);
+    if let Some(win) = app.get_webview_window("main") {
+        if capture_geometry {
+            capture_window_geometry(&win, state);
+        }
+        let _ = win.hide();
+        let should_unload = state.config.lock().general.unload_webview_in_tray
+            && app.get_webview_window("ytm-login").is_none();
+        if should_unload && let Some(guard) = MainWindowRecoveryGuard::try_acquire() {
+            state.window_parked_in_tray.store(true, Ordering::Release);
+            tauri::async_runtime::spawn(unload_main_window_to_tray(
+                app.clone(),
+                state.clone(),
+                guard,
+            ));
+        }
+    }
+}
+
+pub fn send_main_window_to_tray(app: &AppHandle, state: &SharedAppState) {
+    send_main_window_to_tray_inner(app, state, true);
+}
+
+pub fn send_startup_window_to_tray(app: &AppHandle, state: &SharedAppState) {
+    send_main_window_to_tray_inner(app, state, false);
 }
 
 const MIN_MONITOR_INTERSECTION_PX: i64 = 48;
@@ -572,7 +685,7 @@ fn geometry_intersects_any_monitor(
 }
 
 async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
-    let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
+    let Some(guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
     };
 
@@ -582,12 +695,14 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
         *state.smtc.lock() = None;
     }
     if let Some(old_win) = app.get_webview_window("main") {
+        state.window_parked_in_tray.store(true, Ordering::Release);
         let _ = old_win.destroy();
         tokio::time::sleep(Duration::from_millis(180)).await;
     }
 
     let Some(win_cfg) = app.config().app.windows.first().cloned() else {
         tracing::error!("No main window config found; staying in Tray");
+        state.window_parked_in_tray.store(true, Ordering::Release);
         state.window_visible.store(false, Ordering::Relaxed);
         return;
     };
@@ -632,12 +747,15 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
             if !using_parking_hwnd {
                 rebind_windows_smtc(&app, &state);
             }
+            guard.clear_pending_show();
+            state.window_parked_in_tray.store(false, Ordering::Release);
             state.window_visible.store(true, Ordering::Relaxed);
             let _ = new_win.show();
             let _ = new_win.set_focus();
         }
         Err(err) => {
             tracing::error!("Failed to recreate Bragi main window: {err}");
+            state.window_parked_in_tray.store(true, Ordering::Release);
             state.window_visible.store(false, Ordering::Relaxed);
         }
     }
@@ -647,6 +765,7 @@ async fn park_dead_main_window_in_tray(app: AppHandle, state: SharedAppState) {
     let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
     };
+    state.window_parked_in_tray.store(true, Ordering::Release);
     state.window_visible.store(false, Ordering::Relaxed);
     if parking_smtc_hwnd().is_none() {
         *state.smtc.lock() = None;
@@ -826,17 +945,18 @@ pub fn attach_webview_process_failed_recovery(
 }
 
 pub fn show_or_recreate_main_window(app: &AppHandle) {
+    if queue_show_if_recovering() {
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         if let Some(st) = app.try_state::<SharedAppState>() {
+            st.window_parked_in_tray.store(false, Ordering::Release);
             st.window_visible.store(true, Ordering::Relaxed);
         }
         let _ = win.unminimize();
         let _ = win.set_focus();
-    } else if should_recreate_window_on_tray_click(
-        false,
-        RECOVERING_MAIN_WINDOW.load(Ordering::Acquire),
-    ) {
+    } else if should_recreate_window_on_tray_click(false, is_recovering_main_window()) {
         if let Some(st) = app.try_state::<SharedAppState>() {
             tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
         }
@@ -844,6 +964,9 @@ pub fn show_or_recreate_main_window(app: &AppHandle) {
 }
 
 pub fn toggle_main_window(app: &AppHandle) {
+    if queue_show_if_recovering() {
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
         if visible {
@@ -855,10 +978,7 @@ pub fn toggle_main_window(app: &AppHandle) {
         } else {
             show_or_recreate_main_window(app);
         }
-    } else if should_recreate_window_on_tray_click(
-        false,
-        RECOVERING_MAIN_WINDOW.load(Ordering::Acquire),
-    ) {
+    } else if should_recreate_window_on_tray_click(false, is_recovering_main_window()) {
         if let Some(st) = app.try_state::<SharedAppState>() {
             tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
         }
@@ -994,14 +1114,77 @@ mod tests {
         {
             let guard = super::MainWindowRecoveryGuard::try_acquire()
                 .expect("first recovery guard acquisition should succeed");
-            assert!(super::RECOVERING_MAIN_WINDOW.load(super::Ordering::Acquire));
+            assert!(super::is_recovering_main_window());
             assert!(
                 super::MainWindowRecoveryGuard::try_acquire().is_none(),
                 "concurrent recovery acquisition must be rejected"
             );
             drop(guard);
         }
-        assert!(!super::RECOVERING_MAIN_WINDOW.load(super::Ordering::Acquire));
+        assert!(!super::is_recovering_main_window());
+    }
+
+    #[test]
+    fn startup_lifecycle_predicate_and_pending_show_handoff_flag_behave_cleanly() {
+        assert!(super::should_attach_lifecycle_on_startup(false, false));
+        assert!(super::should_attach_lifecycle_on_startup(false, true));
+        assert!(super::should_attach_lifecycle_on_startup(true, false));
+        assert!(!super::should_attach_lifecycle_on_startup(true, true));
+
+        let recovery = super::AtomicU8::new(super::RECOVERY_IDLE);
+        assert!(!super::is_recovering_in(&recovery));
+        assert!(!super::queue_show_if_recovering_in(&recovery));
+        assert_eq!(
+            recovery.load(super::Ordering::Acquire),
+            super::RECOVERY_IDLE
+        );
+
+        // Acquiring transitions IDLE -> ACTIVE; releasing without queued show returns false.
+        let guard = super::MainWindowRecoveryGuard::try_acquire_in(&recovery)
+            .expect("acquire from IDLE should succeed");
+        assert!(super::is_recovering_in(&recovery));
+        assert!(super::MainWindowRecoveryGuard::try_acquire_in(&recovery).is_none());
+        assert!(!guard.release_and_take_pending());
+        assert!(!super::is_recovering_in(&recovery));
+
+        // Queuing show during recovery transitions ACTIVE -> PENDING_SHOW, cannot be clobbered
+        // by a rejected try_acquire_in, and is atomically consumed on release_and_take_pending.
+        let guard = super::MainWindowRecoveryGuard::try_acquire_in(&recovery)
+            .expect("re-acquire after release should succeed");
+        assert!(super::queue_show_if_recovering_in(&recovery));
+        assert!(super::queue_show_if_recovering_in(&recovery));
+        assert_eq!(
+            recovery.load(super::Ordering::Acquire),
+            super::RECOVERY_PENDING_SHOW
+        );
+        assert!(super::MainWindowRecoveryGuard::try_acquire_in(&recovery).is_none());
+        assert_eq!(
+            recovery.load(super::Ordering::Acquire),
+            super::RECOVERY_PENDING_SHOW
+        );
+        assert!(guard.release_and_take_pending());
+        assert!(!super::is_recovering_in(&recovery));
+        assert!(!super::queue_show_if_recovering_in(&recovery));
+
+        // clear_pending_show resets PENDING_SHOW -> ACTIVE without releasing the guard.
+        let guard = super::MainWindowRecoveryGuard::try_acquire_in(&recovery)
+            .expect("acquire for clear_pending_show test should succeed");
+        assert!(super::queue_show_if_recovering_in(&recovery));
+        guard.clear_pending_show();
+        assert!(super::is_recovering_in(&recovery));
+        assert_eq!(
+            recovery.load(super::Ordering::Acquire),
+            super::RECOVERY_ACTIVE
+        );
+        assert!(!guard.release_and_take_pending());
+        assert!(!super::is_recovering_in(&recovery));
+
+        // Dropping guard from PENDING_SHOW still resets state back to IDLE.
+        let guard = super::MainWindowRecoveryGuard::try_acquire_in(&recovery)
+            .expect("acquire for drop test should succeed");
+        assert!(super::queue_show_if_recovering_in(&recovery));
+        drop(guard);
+        assert!(!super::is_recovering_in(&recovery));
     }
 
     #[test]
