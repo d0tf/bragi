@@ -97,6 +97,20 @@ impl<B: KeyedSecretBackend> ChunkedSecretStore<B> {
             self.backend.delete_key(&self.chunk_key(idx));
         }
     }
+
+    fn rollback_chunk_write(&self, previous_chunks: &[Option<String>], written_count: usize) {
+        let prev_count = previous_chunks.len();
+        for (idx, prev_val) in previous_chunks.iter().enumerate().take(written_count) {
+            if let Some(old_chunk) = prev_val {
+                let _ = self.backend.set_key(&self.chunk_key(idx), old_chunk);
+            } else {
+                self.backend.delete_key(&self.chunk_key(idx));
+            }
+        }
+        if written_count > prev_count {
+            self.clear_chunks_from(prev_count, written_count);
+        }
+    }
 }
 
 impl<B: KeyedSecretBackend> SecretStore for ChunkedSecretStore<B> {
@@ -135,11 +149,23 @@ impl<B: KeyedSecretBackend> SecretStore for ChunkedSecretStore<B> {
             return Err("Session credential is too large to store safely in keyring".into());
         }
 
+        let previous_chunks: Vec<Option<String>> = (0..prev_count)
+            .map(|idx| self.backend.get_key(&self.chunk_key(idx)))
+            .collect();
+
+        let mut written_count = 0usize;
         for (idx, chunk) in chunks.iter().enumerate() {
-            self.backend.set_key(&self.chunk_key(idx), chunk)?;
+            if let Err(err) = self.backend.set_key(&self.chunk_key(idx), chunk) {
+                self.rollback_chunk_write(&previous_chunks, written_count);
+                return Err(err);
+            }
+            written_count += 1;
         }
         let manifest = format!("{CHUNK_MANIFEST_PREFIX}{}", chunks.len());
-        self.backend.set_key(self.base_key, &manifest)?;
+        if let Err(err) = self.backend.set_key(self.base_key, &manifest) {
+            self.rollback_chunk_write(&previous_chunks, written_count);
+            return Err(err);
+        }
 
         if prev_count > chunks.len() {
             self.clear_chunks_from(chunks.len(), prev_count);
@@ -153,7 +179,7 @@ impl<B: KeyedSecretBackend> SecretStore for ChunkedSecretStore<B> {
             .get_key(self.base_key)
             .and_then(|raw| Self::parse_chunk_count(&raw))
             .unwrap_or(0);
-        self.clear_chunks_from(0, prev_count.max(8));
+        self.clear_chunks_from(0, prev_count.max(MAX_KEYRING_CHUNKS));
         self.backend.delete_key(self.base_key);
     }
 }
@@ -675,5 +701,176 @@ pub(super) mod tests {
         store.delete();
         assert!(store.get().is_none());
         assert!(map.lock().unwrap().is_empty());
+    }
+
+    type KeyedMap = Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
+
+    struct FaultyKeyedStore {
+        map: KeyedMap,
+        fail_on_key: Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl FaultyKeyedStore {
+        fn new() -> (Self, KeyedMap, Arc<std::sync::Mutex<Option<String>>>) {
+            let map = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+            let fail_on_key = Arc::new(std::sync::Mutex::new(None));
+            (
+                Self {
+                    map: map.clone(),
+                    fail_on_key: fail_on_key.clone(),
+                },
+                map,
+                fail_on_key,
+            )
+        }
+    }
+
+    impl KeyedSecretBackend for FaultyKeyedStore {
+        fn get_key(&self, key: &str) -> Option<String> {
+            self.map.lock().unwrap().get(key).cloned()
+        }
+
+        fn set_key(&self, key: &str, value: &str) -> Result<(), String> {
+            if self.fail_on_key.lock().unwrap().as_deref() == Some(key) {
+                return Err("simulated keyring failure".into());
+            }
+            let utf16_bytes = value.encode_utf16().count() * 2;
+            if utf16_bytes > 2560 {
+                return Err(format!(
+                    "Attribute 'password encoded as UTF-16' is longer than platform limit of 2560 bytes ({utf16_bytes})"
+                ));
+            }
+            self.map
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn delete_key(&self, key: &str) {
+            self.map.lock().unwrap().remove(key);
+        }
+    }
+
+    #[test]
+    fn chunked_secret_store_delete_cleans_orphaned_chunks_above_8_without_manifest() {
+        let (backend, map, _fail_on_key) = FaultyKeyedStore::new();
+        let store = ChunkedSecretStore {
+            base_key: "ytm-web-cookie",
+            backend,
+        };
+
+        {
+            let mut entries = map.lock().unwrap();
+            entries.insert("ytm-web-cookie#0".to_string(), "chunk0".to_string());
+            entries.insert("ytm-web-cookie#8".to_string(), "chunk8".to_string());
+            entries.insert("ytm-web-cookie#15".to_string(), "chunk15".to_string());
+            entries.insert("ytm-web-cookie#31".to_string(), "chunk31".to_string());
+        }
+        store.delete();
+        assert!(map.lock().unwrap().is_empty());
+        assert!(store.get().is_none());
+
+        {
+            let mut entries = map.lock().unwrap();
+            entries.insert(
+                "ytm-web-cookie".to_string(),
+                "corrupted-non-manifest-value".to_string(),
+            );
+            entries.insert("ytm-web-cookie#0".to_string(), "chunk0".to_string());
+            entries.insert("ytm-web-cookie#8".to_string(), "chunk8".to_string());
+            entries.insert("ytm-web-cookie#15".to_string(), "chunk15".to_string());
+            entries.insert("ytm-web-cookie#31".to_string(), "chunk31".to_string());
+        }
+        store.delete();
+        assert!(map.lock().unwrap().is_empty());
+        assert!(store.get().is_none());
+    }
+
+    #[test]
+    fn chunked_secret_store_set_rolls_back_fresh_write_on_mid_chunk_or_manifest_failure() {
+        let (backend, map, fail_on_key) = FaultyKeyedStore::new();
+        let store = ChunkedSecretStore {
+            base_key: "ytm-web-cookie",
+            backend,
+        };
+
+        let large_cookie_10_chunks = "A".repeat(900 * 9 + 100);
+        assert_eq!(
+            ChunkedSecretStore::<FaultyKeyedStore>::split_by_utf16_limit(
+                &large_cookie_10_chunks,
+                MAX_CHUNK_UTF16_UNITS
+            )
+            .len(),
+            10
+        );
+
+        *fail_on_key.lock().unwrap() = Some("ytm-web-cookie#3".to_string());
+        assert!(store.set(&large_cookie_10_chunks).is_err());
+        assert!(map.lock().unwrap().is_empty());
+        assert!(store.get().is_none());
+
+        *fail_on_key.lock().unwrap() = Some("ytm-web-cookie".to_string());
+        assert!(store.set(&large_cookie_10_chunks).is_err());
+        assert!(map.lock().unwrap().is_empty());
+        assert!(store.get().is_none());
+    }
+
+    #[test]
+    fn chunked_secret_store_set_restores_previous_secret_on_overwrite_failure() {
+        let (backend, map, fail_on_key) = FaultyKeyedStore::new();
+        let store = ChunkedSecretStore {
+            base_key: "ytm-web-cookie",
+            backend,
+        };
+
+        let secret_v1 = format!("v1-{}", "1".repeat(900 * 9 + 100));
+        let secret_v2 = format!("v2-{}", "2".repeat(900 * 13 + 100));
+        let secret_v3 = format!("v3-{}", "3".repeat(900 * 3 + 100));
+        assert_eq!(
+            ChunkedSecretStore::<FaultyKeyedStore>::split_by_utf16_limit(
+                &secret_v1,
+                MAX_CHUNK_UTF16_UNITS
+            )
+            .len(),
+            10
+        );
+        assert_eq!(
+            ChunkedSecretStore::<FaultyKeyedStore>::split_by_utf16_limit(
+                &secret_v2,
+                MAX_CHUNK_UTF16_UNITS
+            )
+            .len(),
+            14
+        );
+        assert_eq!(
+            ChunkedSecretStore::<FaultyKeyedStore>::split_by_utf16_limit(
+                &secret_v3,
+                MAX_CHUNK_UTF16_UNITS
+            )
+            .len(),
+            4
+        );
+
+        store
+            .set(&secret_v1)
+            .expect("initial 10-chunk secret should save");
+        assert_eq!(store.get().as_deref(), Some(secret_v1.as_str()));
+
+        *fail_on_key.lock().unwrap() = Some("ytm-web-cookie#11".to_string());
+        assert!(store.set(&secret_v2).is_err());
+        assert_eq!(store.get().as_deref(), Some(secret_v1.as_str()));
+        {
+            let entries = map.lock().unwrap();
+            assert_eq!(entries.len(), 11);
+            for idx in 10..14 {
+                assert!(!entries.contains_key(&format!("ytm-web-cookie#{idx}")));
+            }
+        }
+
+        *fail_on_key.lock().unwrap() = Some("ytm-web-cookie".to_string());
+        assert!(store.set(&secret_v3).is_err());
+        assert_eq!(store.get().as_deref(), Some(secret_v1.as_str()));
+        assert_eq!(map.lock().unwrap().len(), 11);
     }
 }
