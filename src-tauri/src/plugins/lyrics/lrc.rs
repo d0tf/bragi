@@ -1,11 +1,35 @@
 use crate::models::{LyricLine, LyricWord};
 
+const MAX_TIMESTAMPS_PER_LINE: usize = 32;
+const MAX_LRC_LINES: usize = 2_000;
+const MAX_WORDS_PER_LINE: usize = 256;
+const MAX_LINE_BYTES: usize = 1_024;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn apply_offset_ms(time_ms: u64, offset_ms: i64) -> u64 {
+    let shifted = (time_ms as i128).saturating_add(offset_ms as i128);
+    shifted.clamp(0, u64::MAX as i128) as u64
+}
+
 /// Parse standard LRC and Enhanced LRC (with `<mm:ss.xx>` word timestamps and `[offset:ms]`).
 pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
     let mut offset_ms: i64 = 0;
     let mut lines: Vec<LyricLine> = Vec::new();
 
     for raw_line in raw.lines() {
+        if lines.len() >= MAX_LRC_LINES {
+            break;
+        }
         let mut line = raw_line.trim();
         if !line.starts_with('[') {
             continue;
@@ -13,7 +37,9 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
 
         let mut timestamps: Vec<u64> = Vec::new();
         while let Some((ms, rest)) = strip_leading_bracket_timestamp(line) {
-            timestamps.push(ms);
+            if timestamps.len() < MAX_TIMESTAMPS_PER_LINE {
+                timestamps.push(ms);
+            }
             line = rest;
         }
 
@@ -31,10 +57,13 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
             continue;
         }
 
-        let content = line.trim();
+        let content = truncate_utf8_bytes(line.trim(), MAX_LINE_BYTES);
         let (clean_text, words) = parse_word_timestamps(content);
 
         for ts in timestamps {
+            if lines.len() >= MAX_LRC_LINES {
+                break;
+            }
             lines.push(LyricLine {
                 time_ms: ts,
                 duration_ms: 0,
@@ -49,10 +78,9 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
 
     // Apply offset and compute line durations + word end timestamps
     for line in &mut lines {
-        let shifted = (line.time_ms as i64 + offset_ms).max(0) as u64;
-        line.time_ms = shifted;
+        line.time_ms = apply_offset_ms(line.time_ms, offset_ms);
         for w in &mut line.words {
-            w.time_ms = (w.time_ms as i64 + offset_ms).max(0) as u64;
+            w.time_ms = apply_offset_ms(w.time_ms, offset_ms);
         }
     }
 
@@ -63,7 +91,7 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
         } else {
             song_duration_ms
                 .filter(|&d| d > lines[i].time_ms)
-                .unwrap_or(lines[i].time_ms + 5000)
+                .unwrap_or_else(|| lines[i].time_ms.saturating_add(5000))
         };
         let duration = next_start.saturating_sub(lines[i].time_ms);
         lines[i].duration_ms = duration;
@@ -76,7 +104,7 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
             } else {
                 next_start
             };
-            lines[i].words[wi].end_ms = word_end.max(lines[i].words[wi].time_ms + 80);
+            lines[i].words[wi].end_ms = word_end.max(lines[i].words[wi].time_ms.saturating_add(80));
         }
     }
 
@@ -127,6 +155,9 @@ fn parse_word_timestamps(content: &str) -> (String, Vec<LyricWord>) {
     let mut cursor = content;
 
     while let Some(start) = cursor.find('<') {
+        if words.len() >= MAX_WORDS_PER_LINE {
+            break;
+        }
         let after_lt = &cursor[start + 1..];
         let Some(end) = after_lt.find('>') else {
             break;
@@ -198,5 +229,46 @@ mod tests {
         assert_eq!(lines[0].text, "Four digits");
         assert_eq!(lines[1].time_ms, 12_340);
         assert_eq!(lines[1].text, "Valid line");
+    }
+
+    #[test]
+    fn caps_multi_timestamp_amplification_line_count_and_words() {
+        let multi_ts_line = format!("{}{}", "[00:01.00]".repeat(200), "あ".repeat(700));
+        let lines = parse_lrc(&multi_ts_line, Some(60_000));
+        assert_eq!(lines.len(), MAX_TIMESTAMPS_PER_LINE);
+        for line in &lines {
+            assert!(line.text.len() <= MAX_LINE_BYTES);
+            assert!(!line.text.contains("[00:01.00]"));
+            assert!(line.text.chars().all(|c| c == 'あ'));
+        }
+
+        let many_lines = "[00:01.00]line\n".repeat(MAX_LRC_LINES + 500);
+        let capped_lines = parse_lrc(&many_lines, Some(60_000));
+        assert_eq!(capped_lines.len(), MAX_LRC_LINES);
+
+        let many_words = "<0:0>a ".repeat(300);
+        let (_clean_text, words) = parse_word_timestamps(&many_words);
+        assert_eq!(words.len(), MAX_WORDS_PER_LINE);
+    }
+
+    #[test]
+    fn extreme_timestamps_and_offsets_do_not_overflow() {
+        let pos_raw =
+            "[offset:9223372036854775807]\n[307445734561825:00.00]<307445734561825:00.00>NearMax\n";
+        let pos_lines = parse_lrc(pos_raw, None);
+        assert_eq!(pos_lines.len(), 1);
+        assert_eq!(pos_lines[0].time_ms, u64::MAX);
+        assert_eq!(pos_lines[0].duration_ms, 0);
+        assert_eq!(pos_lines[0].words.len(), 1);
+        assert_eq!(pos_lines[0].words[0].time_ms, u64::MAX);
+        assert_eq!(pos_lines[0].words[0].end_ms, u64::MAX);
+
+        let neg_raw = "[offset:-9223372036854775808]\n[00:01.00]<00:01.00>MinClamp";
+        let neg_lines = parse_lrc(neg_raw, None);
+        assert_eq!(neg_lines.len(), 1);
+        assert_eq!(neg_lines[0].time_ms, 0);
+        assert_eq!(neg_lines[0].words.len(), 1);
+        assert_eq!(neg_lines[0].words[0].time_ms, 0);
+        assert_eq!(neg_lines[0].words[0].end_ms, 5000);
     }
 }

@@ -21,6 +21,9 @@ const REQUIRED_IPADIC_FILES: [&str; 9] = [
     "unk.bin",
 ];
 
+const MAX_ROMANIZE_LINES: usize = 2_000;
+const MAX_ROMANIZE_TOTAL_BYTES: usize = 256 * 1024;
+
 static EXTERNAL_DICT_DIR: OnceLock<PathBuf> = OnceLock::new();
 static JP_SEGMENTER: OnceLock<Option<Segmenter>> = OnceLock::new();
 
@@ -144,11 +147,18 @@ pub fn romanize_lyrics_result(result: &mut LyricsResult) {
 
     if !result.lines.is_empty() {
         let song_is_japanese = result.lines.iter().any(|l| l.text.chars().any(is_kana));
+        let mut processed_bytes: usize = 0;
 
-        for line in &mut result.lines {
+        for line in result.lines.iter_mut().take(MAX_ROMANIZE_LINES) {
             if !needs_romanization(&line.text) {
                 continue;
             }
+            let next_bytes = processed_bytes.saturating_add(line.text.len());
+            if next_bytes > MAX_ROMANIZE_TOTAL_BYTES {
+                break;
+            }
+            processed_bytes = next_bytes;
+
             let rom = romanize_line(&line.text, song_is_japanese);
             let trimmed = rom.trim();
             if !trimmed.is_empty() && trimmed != line.text.trim() {
@@ -162,9 +172,16 @@ pub fn romanize_lyrics_result(result: &mut LyricsResult) {
         let song_is_japanese = plain.chars().any(is_kana);
         let mut out_lines = Vec::new();
         let mut any_changed = false;
+        let mut processed_bytes: usize = 0;
 
-        for raw_line in plain.lines() {
+        for raw_line in plain.lines().take(MAX_ROMANIZE_LINES) {
             if needs_romanization(raw_line) {
+                let next_bytes = processed_bytes.saturating_add(raw_line.len());
+                if next_bytes > MAX_ROMANIZE_TOTAL_BYTES {
+                    break;
+                }
+                processed_bytes = next_bytes;
+
                 let rom = romanize_line(raw_line, song_is_japanese);
                 let trimmed = rom.trim();
                 if !trimmed.is_empty() && trimmed != raw_line.trim() {
@@ -784,6 +801,8 @@ fn greek_romaji(ch: char) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::LyricsProviderId;
+    use crate::models::LyricLine;
 
     #[test]
     fn detects_non_latin_scripts_and_skips_latin() {
@@ -914,5 +933,117 @@ mod tests {
         assert!(try_load_external_segmenter(&partial).is_err());
 
         let _ = std::fs::remove_dir_all(&partial);
+    }
+
+    #[test]
+    fn romanize_lyrics_result_enforces_line_and_byte_caps() {
+        let mut synced_line_cap = LyricsResult {
+            provider: LyricsProviderId::Lrclib,
+            title: "Cap".into(),
+            artist: "Test".into(),
+            synced: true,
+            inexact: false,
+            instrumental: false,
+            lines: (0..(MAX_ROMANIZE_LINES + 50))
+                .map(|i| LyricLine {
+                    time_ms: i as u64 * 1_000,
+                    duration_ms: 1_000,
+                    text: "さくら".into(),
+                    words: Vec::new(),
+                    romanized: None,
+                })
+                .collect(),
+            plain_text: None,
+            romanized_plain_text: None,
+        };
+        romanize_lyrics_result(&mut synced_line_cap);
+        assert!(
+            synced_line_cap.lines[..MAX_ROMANIZE_LINES]
+                .iter()
+                .all(|l| l.romanized.is_some())
+        );
+        assert!(
+            synced_line_cap.lines[MAX_ROMANIZE_LINES..]
+                .iter()
+                .all(|l| l.romanized.is_none())
+        );
+
+        let chunk = "あ".repeat(350); // 1,050 UTF-8 bytes
+        let expected_synced_count = MAX_ROMANIZE_TOTAL_BYTES / chunk.len();
+        let mut synced_byte_cap = LyricsResult {
+            provider: LyricsProviderId::Lrclib,
+            title: "ByteCap".into(),
+            artist: "Test".into(),
+            synced: true,
+            inexact: false,
+            instrumental: false,
+            lines: (0..400)
+                .map(|i| LyricLine {
+                    time_ms: i as u64 * 1_000,
+                    duration_ms: 1_000,
+                    text: chunk.clone(),
+                    words: Vec::new(),
+                    romanized: None,
+                })
+                .collect(),
+            plain_text: None,
+            romanized_plain_text: None,
+        };
+        romanize_lyrics_result(&mut synced_byte_cap);
+        assert_eq!(
+            synced_byte_cap
+                .lines
+                .iter()
+                .filter(|l| l.romanized.is_some())
+                .count(),
+            expected_synced_count
+        );
+        assert!(
+            synced_byte_cap.lines[expected_synced_count..]
+                .iter()
+                .all(|l| l.romanized.is_none())
+        );
+
+        let mut plain_line_cap = LyricsResult {
+            provider: LyricsProviderId::Lrclib,
+            title: "PlainCap".into(),
+            artist: "Test".into(),
+            synced: false,
+            inexact: false,
+            instrumental: false,
+            lines: Vec::new(),
+            plain_text: Some(vec!["さくら"; MAX_ROMANIZE_LINES + 50].join("\n")),
+            romanized_plain_text: None,
+        };
+        romanize_lyrics_result(&mut plain_line_cap);
+        let plain_out = plain_line_cap
+            .romanized_plain_text
+            .as_deref()
+            .expect("plain line cap output should exist");
+        assert_eq!(plain_out.lines().count(), MAX_ROMANIZE_LINES);
+
+        let mut plain_lines = vec!["English".to_string(), "さくら".to_string()];
+        plain_lines.extend(std::iter::repeat_n(chunk, 400));
+        let mut plain_byte_cap = LyricsResult {
+            provider: LyricsProviderId::Lrclib,
+            title: "PlainByteCap".into(),
+            artist: "Test".into(),
+            synced: false,
+            inexact: false,
+            instrumental: false,
+            lines: Vec::new(),
+            plain_text: Some(plain_lines.join("\n")),
+            romanized_plain_text: None,
+        };
+        romanize_lyrics_result(&mut plain_byte_cap);
+        let aligned: Vec<&str> = plain_byte_cap
+            .romanized_plain_text
+            .as_deref()
+            .expect("plain byte cap output should exist")
+            .split('\n')
+            .collect();
+        assert_eq!(aligned[0], "");
+        assert_eq!(aligned[1], "Sakura");
+        assert!(aligned.len() < 402);
     }
 }
