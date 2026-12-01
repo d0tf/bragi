@@ -9,7 +9,10 @@ use tokio::time::timeout;
 
 use super::parsers::{clean_ytm_track_subtitle, normalize_track_key};
 use super::resolver::{InnertubePlayerClient, get_or_fetch_visitor_data};
-use super::{YT_PLAYER_GAPIS_URL, YTM_NEXT_URL, is_valid_https_stream_url, is_valid_youtube_id};
+use super::{
+    MAX_INNERTUBE_JSON_BYTES, YT_PLAYER_GAPIS_URL, YTM_NEXT_URL, is_valid_https_stream_url,
+    is_valid_youtube_id, read_bounded_json_value,
+};
 
 /// Extract lightweight H.264 (`avc1`) MP4 video-only streams (preferring 480p–720p)
 /// for Apple Music-style muted ambient video backdrops in WebView2.
@@ -258,7 +261,7 @@ async fn lookup_ytm_counterpart_mv(http: &Client, video_id: &str) -> (Option<Str
     if !resp.status().is_success() {
         return (None, false);
     }
-    let Ok(val) = resp.json::<Value>().await else {
+    let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await else {
         return (None, false);
     };
     extract_next_counterpart_video_id(&val, video_id)
@@ -404,7 +407,7 @@ pub async fn resolve_ambient_video_stream(
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(val) = resp.json::<Value>().await else {
+        let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await else {
             continue;
         };
 

@@ -10,8 +10,9 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 
 use super::{
-    ANDROID_VR_UA, IOS_UA, VISIONOS_UA, YT_PLAYER_GAPIS_URL, YT_VISITOR_ID_URL,
-    is_valid_https_stream_url, is_valid_youtube_id, validate_yt_dlp_path,
+    ANDROID_VR_UA, IOS_UA, MAX_INNERTUBE_JSON_BYTES, VISIONOS_UA, YT_PLAYER_GAPIS_URL,
+    YT_VISITOR_ID_URL, is_valid_https_stream_url, is_valid_youtube_id, read_bounded_json_value,
+    validate_yt_dlp_path,
 };
 
 static VISITOR_DATA_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
@@ -33,17 +34,18 @@ pub(super) async fn get_or_fetch_visitor_data(http: &Client) -> Option<String> {
         }
     });
 
-    let fetched = http
+    let resp = http
         .post(YT_VISITOR_ID_URL)
         .json(&body)
         .timeout(std::time::Duration::from_secs(8))
         .send()
         .await
         .ok()
-        .filter(|r| r.status().is_success())?
-        .json::<Value>()
+        .filter(|r| r.status().is_success())?;
+    let val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES)
         .await
-        .ok()?
+        .ok()?;
+    let fetched = val
         .pointer("/responseContext/visitorData")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -162,8 +164,7 @@ pub(super) async fn resolve_via_innertube_client(
         return Err(format!("{source_label} HTTP {}", resp.status()));
     }
 
-    let val: Value = resp
-        .json()
+    let val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES)
         .await
         .map_err(|e| format!("{source_label} json error: {e}"))?;
 

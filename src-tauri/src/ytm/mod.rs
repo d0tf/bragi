@@ -170,6 +170,48 @@ pub fn build_safe_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// Maximum JSON payload accepted from YouTube InnerTube and Google Data API endpoints (8 MiB).
+pub(crate) const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INITIAL_JSON_PREALLOC_BYTES: usize = 256 * 1024;
+
+/// Read and deserialize a JSON `Value` from a `reqwest::Response` while enforcing a strict
+/// byte ceiling and bounded initial heap pre-allocation.
+pub(crate) async fn read_bounded_json_value(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(format!("JSON response exceeded {max_bytes} byte limit"));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|len| {
+            usize::try_from(len)
+                .unwrap_or(MAX_INITIAL_JSON_PREALLOC_BYTES)
+                .min(max_bytes)
+                .min(MAX_INITIAL_JSON_PREALLOC_BYTES)
+        })
+        .unwrap_or_else(|| max_bytes.min(16 * 1024));
+    let mut body = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response read error: {e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("JSON response exceeded {max_bytes} byte limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice::<Value>(&body).map_err(|e| format!("JSON parse error: {e}"))
+}
+
 pub fn is_valid_youtube_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -246,8 +288,11 @@ fn parse_duration_text(text: &str) -> u32 {
         .filter_map(|p| p.parse::<u32>().ok())
         .collect();
     match parts.as_slice() {
-        [m, s] => m * 60 + s,
-        [h, m, s] => h * 3600 + m * 60 + s,
+        [m, s] => m.saturating_mul(60).saturating_add(*s),
+        [h, m, s] => h
+            .saturating_mul(3600)
+            .saturating_add(m.saturating_mul(60))
+            .saturating_add(*s),
         _ => 0,
     }
 }
@@ -259,12 +304,12 @@ fn parse_iso8601_duration(iso: &str) -> u32 {
     let mut total = 0u32;
     for ch in s.chars() {
         if let Some(d) = ch.to_digit(10) {
-            num = num * 10 + d;
+            num = num.saturating_mul(10).saturating_add(d);
         } else {
             match ch {
-                'H' => total += num * 3600,
-                'M' => total += num * 60,
-                'S' => total += num,
+                'H' => total = total.saturating_add(num.saturating_mul(3600)),
+                'M' => total = total.saturating_add(num.saturating_mul(60)),
+                'S' => total = total.saturating_add(num),
                 _ => {}
             }
             num = 0;
@@ -545,5 +590,127 @@ mod tests {
 
         assert_eq!(resolved.as_deref(), Some(expected_bin.as_path()));
         assert_eq!(rejected, None);
+    }
+
+    #[test]
+    fn duration_parsers_saturate_on_extreme_inputs_without_panicking() {
+        assert_eq!(parse_duration_text("3:42"), 222);
+        assert_eq!(parse_duration_text("1:02:05"), 3725);
+        assert_eq!(parse_iso8601_duration("PT3M42S"), 222);
+        assert_eq!(parse_iso8601_duration("PT1H2M5S"), 3725);
+
+        assert_eq!(parse_duration_text("4294967295:59"), u32::MAX);
+        assert_eq!(parse_duration_text("4294967295:4294967295:59"), u32::MAX);
+        assert_eq!(parse_iso8601_duration("PT999999999999H999M99S"), u32::MAX);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_json_value_accepts_valid_and_rejects_oversized_or_malformed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind bounded json test listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let oversized_body = format!(r#"{{"pad":"{}"}}"#, "a".repeat(190));
+        assert_eq!(oversized_body.len(), 200);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 4096 {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
+                let resp = if req.starts_with("GET /ok ") {
+                    let body = r#"{"ok":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if req.starts_with("GET /too-large-cl ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oversized_body}",
+                        oversized_body.len()
+                    )
+                } else if req.starts_with("GET /too-large-stream ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{oversized_body}"
+                    )
+                } else {
+                    let body = "not-json";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build loopback client");
+
+        let ok_resp = client
+            .get(format!("http://{addr}/ok"))
+            .send()
+            .await
+            .expect("send /ok");
+        let ok_val = read_bounded_json_value(ok_resp, 64)
+            .await
+            .expect("valid small JSON should succeed");
+        assert_eq!(ok_val["ok"], true);
+
+        let cl_resp = client
+            .get(format!("http://{addr}/too-large-cl"))
+            .send()
+            .await
+            .expect("send /too-large-cl");
+        let cl_err = read_bounded_json_value(cl_resp, 64)
+            .await
+            .expect_err("oversized Content-Length should fail");
+        assert!(cl_err.contains("exceeded"), "unexpected error: {cl_err}");
+
+        let stream_resp = client
+            .get(format!("http://{addr}/too-large-stream"))
+            .send()
+            .await
+            .expect("send /too-large-stream");
+        let stream_err = read_bounded_json_value(stream_resp, 64)
+            .await
+            .expect_err("oversized streamed body should fail");
+        assert!(
+            stream_err.contains("exceeded"),
+            "unexpected error: {stream_err}"
+        );
+
+        let bad_resp = client
+            .get(format!("http://{addr}/bad-json"))
+            .send()
+            .await
+            .expect("send /bad-json");
+        let bad_err = read_bounded_json_value(bad_resp, 64)
+            .await
+            .expect_err("malformed JSON should fail");
+        assert!(
+            bad_err.contains("JSON parse error"),
+            "unexpected error: {bad_err}"
+        );
+
+        server.abort();
     }
 }
