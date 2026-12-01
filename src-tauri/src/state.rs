@@ -152,8 +152,9 @@ pub fn should_prevent_exit_on_window_close(
     quitting: bool,
     recovering_main_window: bool,
     unload_webview_in_tray: bool,
+    window_parked_in_tray: bool,
 ) -> bool {
-    !quitting && (recovering_main_window || unload_webview_in_tray)
+    !quitting && (recovering_main_window || unload_webview_in_tray || window_parked_in_tray)
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +344,7 @@ pub struct AppState {
     pub config_save_seq: AtomicU64,
     pub window_visible: AtomicBool,
     pub quitting: AtomicBool,
+    pub window_parked_in_tray: AtomicBool,
     pub saved_window_geometry: Mutex<Option<SavedWindowGeometry>>,
     pub next_prefetch: Mutex<NextTrackPrefetchState>,
 }
@@ -1011,30 +1013,36 @@ mod tests {
 
     #[test]
     fn exit_prevention_allows_explicit_quit_and_protects_ephemeral_tray_or_recovery() {
-        assert!(!super::should_prevent_exit_on_window_close(
-            true, false, false
-        ));
-        assert!(!super::should_prevent_exit_on_window_close(
-            true, true, false
-        ));
-        assert!(!super::should_prevent_exit_on_window_close(
-            true, false, true
-        ));
-        assert!(!super::should_prevent_exit_on_window_close(
-            true, true, true
-        ));
+        for recovering in [false, true] {
+            for unload_webview_in_tray in [false, true] {
+                for window_parked_in_tray in [false, true] {
+                    assert!(!super::should_prevent_exit_on_window_close(
+                        true,
+                        recovering,
+                        unload_webview_in_tray,
+                        window_parked_in_tray,
+                    ));
+                    let expected_non_quit =
+                        recovering || unload_webview_in_tray || window_parked_in_tray;
+                    assert_eq!(
+                        super::should_prevent_exit_on_window_close(
+                            false,
+                            recovering,
+                            unload_webview_in_tray,
+                            window_parked_in_tray,
+                        ),
+                        expected_non_quit
+                    );
+                }
+            }
+        }
 
+        // Explicitly verify crash-loop parked tray state with unload_webview_in_tray = false
+        assert!(super::should_prevent_exit_on_window_close(
+            false, false, false, true
+        ));
         assert!(!super::should_prevent_exit_on_window_close(
-            false, false, false
-        ));
-        assert!(super::should_prevent_exit_on_window_close(
-            false, false, true
-        ));
-        assert!(super::should_prevent_exit_on_window_close(
-            false, true, false
-        ));
-        assert!(super::should_prevent_exit_on_window_close(
-            false, true, true
+            true, false, false, true
         ));
     }
 
