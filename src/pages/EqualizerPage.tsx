@@ -269,18 +269,17 @@ export function EqualizerPage() {
     const nextProMode = eq.pro_mode || hasParametricOverrides(imported.bands);
 
     setImportError(null);
-    try {
-      await updateEqualizer({
-        ...eq,
-        enabled: true,
-        bypass: false,
-        pro_mode: nextProMode,
-        active_preset: imported.name,
-        preamp_db: imported.preamp_db,
-        bands: imported.bands.map((b) => ({ ...b })),
-        custom_presets: [...filtered, imported],
-      });
-    } catch {
+    const saved = await updateEqualizer({
+      ...eq,
+      enabled: true,
+      bypass: false,
+      pro_mode: nextProMode,
+      active_preset: imported.name,
+      preamp_db: imported.preamp_db,
+      bands: imported.bands.map((b) => ({ ...b })),
+      custom_presets: [...filtered, imported],
+    });
+    if (!saved) {
       setImportError('Failed to save the imported equalizer preset.');
     }
   };
@@ -299,9 +298,12 @@ export function EqualizerPage() {
     link.href = url;
     link.download = `${sanitizePresetFileName(presetName)}.txt`;
     document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
   };
 
   const deleteCustomPreset = (name: string) => {
