@@ -339,6 +339,22 @@ pub async fn purge_dir_with_retry(path: &std::path::Path) {
     }
 }
 
+/// Best-effort synchronous cleanup of an ephemeral WebView2 profile directory for
+/// immediate app-exit paths (`tray_quit` / window close) where async tasks will not run.
+pub fn purge_dir_best_effort_sync(path: &std::path::Path) {
+    if !path.exists() {
+        return;
+    }
+    if let Err(err) = std::fs::remove_dir_all(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::debug!(
+                "Deferred ephemeral WebView profile cleanup for {} until next startup: {err}",
+                path.display()
+            );
+        }
+    }
+}
+
 pub struct AuthManager {
     pending_code: Arc<Mutex<Option<PendingDeviceLogin>>>,
     state: Arc<Mutex<AuthState>>,
@@ -409,6 +425,10 @@ impl AuthManager {
 
     pub async fn purge_webview_profile_dir(&self) {
         purge_dir_with_retry(&self.webview_profile_dir).await;
+    }
+
+    pub fn purge_webview_profile_dir_sync(&self) {
+        purge_dir_best_effort_sync(&self.webview_profile_dir);
     }
 
     /// Check if an existing YouTube Music web session cookie (or legacy OAuth token) is valid on startup.
@@ -784,6 +804,46 @@ mod tests {
             !dir.exists(),
             "ephemeral webview profile dir should be purged"
         );
+    }
+
+    #[test]
+    fn purge_dir_best_effort_sync_removes_temp_profile_and_handles_missing_dir() {
+        struct CleanupGuard(PathBuf);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unique = format!(
+            "bragi-test-webview-sync-purge-{}-{seq}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _guard = CleanupGuard(dir.clone());
+
+        let nested = dir.join("EBWebView").join("Default").join("Network");
+        std::fs::create_dir_all(&nested).expect("create temp webview profile tree");
+        std::fs::write(nested.join("Cookies"), b"dummy-sqlite-cookies")
+            .expect("write dummy cookie file");
+        std::fs::write(dir.join("Local State"), b"{}").expect("write dummy state file");
+        assert!(dir.exists());
+
+        purge_dir_best_effort_sync(&dir);
+        assert!(
+            !dir.exists(),
+            "ephemeral webview profile dir should be removed synchronously"
+        );
+
+        // Calling a second time on a now-missing directory must return cleanly without panicking.
+        purge_dir_best_effort_sync(&dir);
+        assert!(!dir.exists());
     }
 
     #[test]

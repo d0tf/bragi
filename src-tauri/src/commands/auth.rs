@@ -3,7 +3,7 @@ use crate::state::SharedAppState;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
-const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
+pub const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
 const YTM_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
 // --- YouTube Music Authentication (Ephemeral WebView2 Popup + Paste Cookie Fallback) ---
@@ -41,6 +41,12 @@ pub async fn start_ytm_webview_login(
     .inner_size(520.0, 700.0)
     .center()
     .data_directory(profile_dir)
+    .incognito(true)
+    .browser_extensions_enabled(false)
+    .on_download(|_, _| {
+        tracing::warn!("Blocked unexpected file download in ytm-login popup");
+        false
+    })
     .on_navigation(|url| {
         let allowed = crate::auth::is_allowed_login_navigation_url(url);
         if !allowed {
@@ -240,4 +246,32 @@ pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<
     let cleared = state.auth.logout(&state.rustypipe).await;
     let _ = app.emit("auth:state-changed", cleared.clone());
     Ok(cleared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::YTM_LOGIN_WINDOW_LABEL;
+    use serde_json::Value;
+
+    #[test]
+    fn ytm_login_window_label_is_isolated_from_main_capability() {
+        let label = YTM_LOGIN_WINDOW_LABEL;
+        assert_eq!(label, "ytm-login");
+        assert_ne!(label, "main");
+
+        let capability: Value =
+            serde_json::from_str(include_str!("../../capabilities/default.json"))
+                .expect("capabilities/default.json must be valid JSON");
+        let windows = capability["windows"]
+            .as_array()
+            .expect("capabilities/default.json must define a windows array");
+
+        assert!(
+            !windows.iter().any(|w| {
+                w.as_str()
+                    .is_some_and(|w_label| w_label == label || w_label == "*")
+            }),
+            "ytm-login popup must never be granted default IPC capabilities"
+        );
+    }
 }
