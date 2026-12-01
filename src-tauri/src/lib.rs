@@ -570,8 +570,7 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
                 if code.is_none() {
-                    let recovering =
-                        platform::windows::RECOVERING_MAIN_WINDOW.load(Ordering::Acquire);
+                    let recovering = platform::windows::is_recovering_main_window();
                     let (quitting, unload_webview_in_tray, window_parked_in_tray) = app_handle
                         .try_state::<SharedAppState>()
                         .map(|st| {
