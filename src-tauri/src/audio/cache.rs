@@ -416,6 +416,28 @@ impl AudioCache {
         }
     }
 
+    /// Read-only check whether an exact-quality non-empty cached file exists on disk.
+    /// Does not update LRU timestamps or write `index.json`.
+    pub fn has_exact_quality(&self, video_id: &str, quality: &QualityChangerConfig) -> bool {
+        if !is_valid_youtube_id(video_id) {
+            return false;
+        }
+        let file_name = {
+            let index = self.inner.index.lock();
+            let Some(meta) = index.entries.get(video_id) else {
+                return false;
+            };
+            if !is_safe_cache_file_name(video_id, &meta.file_name)
+                || !matches_quality_prefs(meta, quality)
+            {
+                return false;
+            }
+            meta.file_name.clone()
+        };
+        let path = self.inner.cache_dir.join(&file_name);
+        matches!(std::fs::metadata(&path), Ok(meta) if meta.is_file() && meta.len() > 0)
+    }
+
     pub fn put_bytes(
         &self,
         video_id: &str,
@@ -1316,6 +1338,77 @@ mod tests {
             .get("9bZkp7q19f0")
             .expect("legacy cache entry must still resolve");
         assert_eq!(legacy_stream.loudness_db, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_exact_quality_checks_disk_without_mutating_lru_or_index_json() {
+        let dir = make_temp_dir("has-exact-quality");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+
+        let opus_stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+        let payload = vec![0x42u8; 1024];
+        cache
+            .put_bytes_with_prefs(
+                "dQw4w9WgXcQ",
+                &opus_stream,
+                &payload,
+                QualityPreference::High,
+                CodecPreference::Opus,
+            )
+            .expect("store opus high track");
+
+        let index_before = std::fs::read(dir.join("index.json")).expect("read index.json before");
+        let accessed_before = cache
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("entry present")
+            .last_accessed_unix;
+
+        let exact_q = QualityChangerConfig {
+            preference: QualityPreference::High,
+            codec_preference: CodecPreference::Opus,
+            ..Default::default()
+        };
+        let stale_quality = QualityChangerConfig {
+            preference: QualityPreference::Low,
+            codec_preference: CodecPreference::Opus,
+            ..Default::default()
+        };
+        let stale_codec = QualityChangerConfig {
+            preference: QualityPreference::High,
+            codec_preference: CodecPreference::Aac,
+            ..Default::default()
+        };
+
+        assert!(!cache.has_exact_quality("../bad", &exact_q));
+        assert!(!cache.has_exact_quality("9bZkp7q19f0", &exact_q));
+        assert!(!cache.has_exact_quality("dQw4w9WgXcQ", &stale_quality));
+        assert!(!cache.has_exact_quality("dQw4w9WgXcQ", &stale_codec));
+        assert!(cache.has_exact_quality("dQw4w9WgXcQ", &exact_q));
+
+        let index_after = std::fs::read(dir.join("index.json")).expect("read index.json after");
+        let accessed_after = cache
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("entry still present")
+            .last_accessed_unix;
+        assert_eq!(index_before, index_after);
+        assert_eq!(accessed_before, accessed_after);
+
+        // Missing backing file returns false without triggering a self-heal index rewrite.
+        std::fs::remove_file(dir.join("dQw4w9WgXcQ.webm")).expect("remove backing audio file");
+        assert!(!cache.has_exact_quality("dQw4w9WgXcQ", &exact_q));
+        let index_after_delete =
+            std::fs::read(dir.join("index.json")).expect("read index.json after delete");
+        assert_eq!(index_before, index_after_delete);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
