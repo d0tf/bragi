@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bragi — Lightweight YouTube Music App for Windows</title>
+<meta name="description" content="Free, open-source YouTube Music player for Windows, built in Rust instead of Electron. Synced lyrics, 10-band EQ, SponsorBlock, Discord status, no tracking.">
+<link rel="canonical" href="https://bragi.teamtom.club/">
+<meta name="theme-color" content="#0a0a0c">
+<meta name="color-scheme" content="dark">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Bragi">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="Bragi — Lightweight YouTube Music App for Windows">
+<meta property="og:description" content="Free, open-source YouTube Music player for Windows, built in Rust instead of Electron. Synced lyrics, 10-band EQ, SponsorBlock, Discord status, no tracking.">
+<meta property="og:url" content="https://bragi.teamtom.club/">
+<meta property="og:image" content="https://bragi.teamtom.club/assets/images/og-image.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Bragi on Windows: the Home screen with Listen again and Song mixes">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Bragi — Lightweight YouTube Music App for Windows">
+<meta name="twitter:description" content="Free, open-source YouTube Music player for Windows, built in Rust instead of Electron. Synced lyrics, 10-band EQ, SponsorBlock, Discord status, no tracking.">
+<meta name="twitter:image" content="https://bragi.teamtom.club/assets/images/og-image.jpg">
+
+<link rel="icon" href="assets/icons/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="assets/icons/apple-touch-icon.png">
+<link rel="manifest" href="site.webmanifest">
+
+<link rel="preload" href="assets/fonts/clash-display.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/satoshi.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/main.css">
+<script>(function(d){d.classList.add('js');var o=/[?&]os=(windows|mac|linux)/.exec(location.search),n=navigator,p=(n.userAgentData&&n.userAgentData.platform)||n.userAgent;d.dataset.os=o?o[1]:/Android|iPhone|iPad|iPod/i.test(p)?'other':/Windows|Win32|Win64/i.test(p)?'windows':/Mac/i.test(p)?(n.maxTouchPoints>1?'other':'mac'):/Linux|X11|CrOS/i.test(p)?'linux':'other'})(document.documentElement)</script>
+<script src="js/main.js" defer></script>
+
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Bragi","operatingSystem":"Windows 10, Windows 11","applicationCategory":"MultimediaApplication","applicationSubCategory":"Music player","description":"A free, open-source and lightweight YouTube Music desktop app for Windows, built with Rust and Tauri instead of Electron, with line-synced lyrics, a 10-band equalizer, SponsorBlock and no tracking.","url":"https://bragi.teamtom.club/","downloadUrl":"https://github.com/d0tf/bragi/releases/latest","softwareVersion":"0.1.0","fileSize":"11 MB","softwareRequirements":"Microsoft Edge WebView2 (included with Windows 10 and 11)","featureList":["Native Rust audio engine (Opus and AAC)","Line-synced karaoke lyrics from LRCLIB and YouTube Music","Lyric romanization for Japanese, Chinese, Korean, Cyrillic and Greek","10-band equalizer with Parametric mode, presets, AutoEQ import and soft limiter","SponsorBlock: skip non-music sections","Discord Rich Presence","Windows media keys, media overlay and system tray","Precise volume with optional global hotkeys","Customizable keyboard shortcuts","Audio quality switcher (Opus or AAC)","Offline cache for recently played songs","Clean share links without tracking parameters","Guest Mode without sign-in","No analytics and no YouTube web telemetry"],"image":"https://bragi.teamtom.club/assets/images/og-image.jpg","screenshot":"https://bragi.teamtom.club/assets/images/app/home-1600.webp","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"isAccessibleForFree":true,"license":"https://github.com/d0tf/bragi/blob/main/LICENSE","codeRepository":"https://github.com/d0tf/bragi","author":{"@type":"Organization","name":"Bragi Contributors","url":"https://github.com/d0tf/bragi"}}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"Bragi","url":"https://bragi.teamtom.club/"}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Is Bragi free?","acceptedAnswer":{"@type":"Answer","text":"Yes. Bragi is free and open source under the MIT license, and the code lives on GitHub. No subscription, no trial, no paywall."}},{"@type":"Question","name":"Do I need YouTube Music Premium?","acceptedAnswer":{"@type":"Answer","text":"No. A regular YouTube account is enough. Sign in once and your playlists, liked songs and history come with you."}},{"@type":"Question","name":"Is Bragi an Electron app?","acceptedAnswer":{"@type":"Answer","text":"No. Bragi is built with Tauri and Rust, and plays music through its own native audio engine instead of running the YouTube Music website in a hidden browser. That keeps the download small and the app light while it plays."}},{"@type":"Question","name":"Where do the synced lyrics come from?","acceptedAnswer":{"@type":"Answer","text":"Bragi pulls line-synced lyrics from LRCLIB or YouTube Music and shows them karaoke-style. Japanese, Chinese, Korean, Cyrillic and Greek lyrics can be romanized right on your PC. You can switch between LRCLIB and YouTube Music, toggle romanization, or enable an ambient music video backdrop."}},{"@type":"Question","name":"Can Bragi skip the non-music parts of a song?","acceptedAnswer":{"@type":"Answer","text":"Yes. The built-in SponsorBlock plugin skips intros, outros, sponsor segments and other non-music sections of music videos, and marks them on the seek bar. One click undoes a skip, and lookups only send a short hash prefix of the video ID."}},{"@type":"Question","name":"Can I show what I’m listening to on Discord?","acceptedAnswer":{"@type":"Answer","text":"Yes. Turn on Discord Rich Presence and your profile shows what you're listening to, with album art, a live timer and a Listen with Bragi button. It clears itself after 10 minutes paused."}},{"@type":"Question","name":"Is it safe to sign in with my Google account?","acceptedAnswer":{"@type":"Answer","text":"Bragi never sees your password. You sign in on Google's own page in a separate, isolated window that is closed and wiped as soon as you're in. Your session is kept in Windows Credential Manager, not in a plain file. You can also skip signing in and use Guest Mode."}},{"@type":"Question","name":"Does Bragi track me or collect my data?","acceptedAnswer":{"@type":"Answer","text":"No. Bragi has no servers, no analytics and no accounts of its own, and nothing is ever sent to us. It never sends YouTube's web telemetry, strips tracking parameters from links and sends Do Not Track and Global Privacy Control signals."}},{"@type":"Question","name":"Which systems does Bragi run on?","acceptedAnswer":{"@type":"Answer","text":"Windows 10 and 11, with an .exe or .msi installer. It uses Microsoft Edge WebView2, which comes with Windows. Mac and Linux versions are coming soon."}},{"@type":"Question","name":"Is Bragi made by YouTube or Google?","acceptedAnswer":{"@type":"Answer","text":"No. Bragi is an independent app and is not affiliated with YouTube or Google."}}]}</script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<!-- ================= NAV ================= -->
+<header class="site-header">
+  <nav class="nav" aria-label="Main">
+    <a href="#top" class="logo" aria-label="Bragi home">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f43f5e" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8.5 3.5V20.5M8.5 3.5L15.5 7.75L8.5 12L15.5 16.25L8.5 20.5"/></svg>
+      <span class="logo-word">Bragi</span>
+    </a>
+    <a href="#features" class="nav-link">Features</a>
+    <a href="#lyrics" class="nav-link">The app</a>
+    <a href="#why-native" class="nav-link">Why native</a>
+    <a href="#story" class="nav-link">Why Bragi</a>
+    <a href="#download" class="btn btn-primary nav-cta">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
+      Download
+    </a>
+  </nav>
+</header>
+
+<main id="main">
+
+<!-- ================= HERO ================= -->
+<section id="top" class="hero">
+  <div class="hero-ascii" aria-hidden="true">
+    <div class="hero-glow"></div>
+    <pre class="ascii ascii-base">                                                                                                                                                                                                                                                 ...................
+                                                                                                                                                                                                                                          .......,,,,,,,,,,,,,,,,,,,
+                                                                                                                                                                                                                                     ......,,,,:::::------------::::
+                                                                                                                                                                                                                                ......,,,::::---====++++++++=====---
+...                                                                                                                                                                                                                    ..........,,,,:::--===++               ++====
+,,,........                                                                                                                                                                                         .......................,,,,,::::--==++                     ++===
+:::::,,,,,.....                                                                                                          ...............                                               ...............,,,,,,,,,,,,,,,,,,,,,,::::--===+                         ++===
+=====---:::,,,.....                                                            ..............               ..............,,,,,,,,,,,,...............                      ............,,,,,,,,,,::::::::::::::::::::::::::----===+                          ++==---
+     ++===--::,,,,.............................                     .............,,,,,,,......................,,,,,,,,:::::::::::::::::::,,,,,,,,,..........................,,,,,,,,:::::::---------------------------------===++                         ++==---:::
+         ++==--::,,,,,,,,,,,,,,,,,,,,,,,,,,,,,.......................,,,,,,,::::::::::::::,,,,,,,,,,,,,,,,,,,:::::-----================-----::::::,,,,,,,,,,,,,,,,,,,,,,,::::::-----======+++++++++++++++++=======------=====+++                      ++==---::::,,,
+           ++==--::::::::::::-------------:::::,,,,,..........,,,,,::::------========------::::::::::::::::----====+++                 +++====-----::::::::::::::::::-----====+++                           ++++============+++                   +++==---:::,,,,,,,
+            ++==----------====+++++++++++===----::::,,,,,,,,,::::---===++++         ++++====--------------===++                              +++====-------------====+++                                       +++=======+++++                   ++===---::::,,,,,,,
+            ++===-----===++                 ++==----::::::::---===++                     ++=====----=====++                                       ++++======++++                                                +++++++++++                       +++==---:::::,,,,,
+           ++===----===++                      +===--------===+                            +++=======+++                                                                                                        +++++++++++                         ++===---::::::::
++++++++++====-------===+                        ++========++                                 ++++++++                                                                                                       +++===========++++                   +++===----:::::::::
+-========-----------===+                          +++++++                                     +++++                                                                                                    ++===-----::::::-------==================-----:::::,,,,,,,,,,
+======-------::::---==+                            +++                                      ++++++++                                         +++===========+++                                 ++===---::::,,,,,,,,,,,,,,,,,,,,,,::::::::::::,,,,,,,,,..............
+++++====------:----==++                           ++++                                  ++============+++                         +++====-----:::::::::::::------=====++++++++++++++++====----::::,,,,,...........................................                  
+   +++===----::----==++                       +++=====+++                         ++==----::::::::::::--------===========-------::::::,,,,,,,,,,......,,,,,,,,,,,::::::::::::::::::::::,,,,,,,........                                                              
++++===----:::::::::--===+                ++==-----::-----====+++        ++++===---:::,,,,,,.........,,,,,,,,,,,,,,,,,,,,,,,,,.................       .....................,,,................                                                                       
+----::::,,,,,,,,,,,,::::----========----::::,,,,,,,,,,,,,,:::::::::::::::::,,,,,,........                .............                                                                                                                                              
+,,,,...................,,,,,,,,,,,,,,,,.......................................                                                                                                                                                                                      
+.                                                                                                                                                                                                                                                                   
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+</pre>
+    <pre class="ascii ascii-dense">                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                               ****######****+      
+                                                                                                                                                                                                                                          ***##%%%%%%%%%%%##***     
+                                                                                                                                                                                                                                      +**##%%%@@ @@@@@@%%%##**+     
+                                                                                                                                                                                                                                   +**##%%%@@@@@@ @@@@%%##**+       
+*****                                                                                                                                                                                                                            +**###% %@@@@@  @%%%##**+          
+%%%%%##**                                                                                                                                                                                                                       ***####% %%%%% ####***              
+@@@@@@%%#**                                                                                                           +***************+                                          +****######%%%%%#######****                   +****##########****                  
+@@@@@@ %%#**                                                               +*******+                           +***###% %%%@@@@@@%%%%%###****                           ***###%%%@@@@@@@@@@@@@@@@@@@@@%%%##***+               *****#########****+                   
+%%@@%%%%##**               +**###########**+                        ***###%%%%%%%####***+                  +**###%%@@@@@ @@@@@@@@@@@@ @@@%%###***+              +***##%%%@@@@@@@ @@@@@@@@@ @@ @@@@@@@@@@%%###***           +*****#############****                  
+*######***+              **##%%%@ @@@@@%%%##**+                +**##%%@@@@@@@@@ @@@ % ##***             +**##%%@@@@@@@ @@@@@@@@@@@@@@@@@ @ @%%%###************###%%@@@@@@@@@@@ @@@@@@@ @@@@@@@@ @@ @@@@@%%##***+           *****######%%%%######***+                
+                        +*##%%@@@@@@@@@@@@%%##**            **##%% @@@ @@@@@ @@ @@@@@%%###**+        +**##%%@@@@@ @@@@@@@@@@@@@@@ @@@@@@@@@@ %% ###********###%%%@@@@@@@@@@@ @@@ @@@@@@@@@@@ @@@@@@@@@%%##**                  +******######******                   
+                        **#%%@@@@@@@@  @@@@% ##**+       ***#%%@@@@ @@ @@@@@@@@@@@ @@  %##***+     +***## %@@@@@@@@@ @@@@@@ @@@@@@@@@@@@ @%%%###*************###%%@@@@@@@@@ @@@@@@@@@ @@@@@ @@@@@%%#***                                                             
+                       +*#%%@  @@@@@@@@@@@@@ %##**+   +***#%%@@@@@@@@ @@@@@@@@@@@@@@@%%##**+        +***##%%@@@ @@@ @@ @@@@@ @@@@@@@%%%##***+                 +***####%% %@@@ @ @@@@ @%%%%##***                                                                     
+                       *##%@@ @@@@@@@@ @@@@%%##**+    +**##%% @@@@@@@@@@@@@@@@@@ @%%##*+                 +***#######%%%#######****                                                                                                                                  
+**+                    **#%%@@@@@@@@@@@@%%##**           **###%%@@  @@@@@ @@ %##**                                                                                                                                                                                  
+                         +**##########**+                       +******+                                                                                                                                                                                            
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+</pre>
+    <pre class="ascii ascii-accent">                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                @                   
+                                                                                                                                                                                                                                                 @                  
+                                                                                                                                                                                                                                        %      @@                   
+                                                                                                                                                                                                                                        %     %                     
+                                                                                                                                                                                                                                                                    
+      @                                                                                                                %                                                                                                                                            
+                                                                                                                        @            @                                          @         @  @                                                                      
+                                 @                                             @   % %                                @                 @ @                                   @       @        @  @                                                                 
+                                                                  @   @     @  @                                 @               @          @  %                            @   @           @                                                                       
+                                     @@     %                      @  @           @  @%                  %          @      @            @                                  @         @     @                                                                        
+                             @@             %                        @                                         @   @  @     @                                           %    @ @    @                                                                               
+                             @        @                      @                  @                                                                                                                                                                                   
+                                                                  @@     @  %                                                                                                                                                                                       
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+                                                                                                                                                                                                                                                                    
+</pre>
+  </div>
+
+  <div class="wrap hero-inner">
+    <div class="hero-copy">
+      <h1 class="hero-kicker">Bragi · Lightweight YouTube Music app for Windows</h1>
+      <p class="display hero-title"><span class="line-mask"><span class="line">Listen like</span></span><span class="line-mask"><span class="line">a skald.</span></span></p>
+      <p class="hero-lede hero-fade">Your YouTube Music library in a native desktop player, not a browser in a box. Line‑synced lyrics, a 10‑band equalizer, SponsorBlock, and nothing watching you listen.</p>
+      <div class="hero-ctas hero-fade">
+        <div class="dl dl-hero" data-dl>
+          <a href="https://github.com/d0tf/bragi/releases/latest" class="btn btn-primary dl-main dl-win" rel="noopener">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
+            Download for Windows
+          </a>
+          <button type="button" class="btn dl-main dl-soon" disabled>
+            <span class="os-mac"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.03-1.5-2.62-1.7-3.19-1.73-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.1 8.79.73 1.06 1.6 2.25 2.74 2.2 1.1-.04 1.51-.71 2.84-.71 1.32 0 1.7.71 2.86.69 1.18-.02 1.93-1.08 2.65-2.14.84-1.23 1.18-2.42 1.2-2.48-.03-.01-2.3-.88-2.33-3.5zM14.18 6.13c.6-.73 1.01-1.75.9-2.76-.87.04-1.92.58-2.54 1.31-.56.64-1.05 1.68-.92 2.67.97.08 1.96-.49 2.56-1.22z"/></svg></span><span class="os-linux"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m7 9 2.5 2L7 13M12 13h4M8 21h8"/></svg></span>
+            <span>Coming soon for <span class="os-mac">macOS</span><span class="os-linux">Linux</span></span>
+          </button>
+          <button type="button" class="btn dl-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="dl-menu-hero" aria-label="More download options"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></button>
+          <ul class="dl-menu" id="dl-menu-hero" role="menu" aria-label="Download options" hidden>
+            <li role="none"><a role="menuitem" href="https://github.com/d0tf/bragi/releases/latest" rel="noopener"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg><span>Windows<small>x64 installer · 11 MB</small></span></a></li>
+            <li role="none"><span role="menuitem" aria-disabled="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.03-1.5-2.62-1.7-3.19-1.73-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.1 8.79.73 1.06 1.6 2.25 2.74 2.2 1.1-.04 1.51-.71 2.84-.71 1.32 0 1.7.71 2.86.69 1.18-.02 1.93-1.08 2.65-2.14.84-1.23 1.18-2.42 1.2-2.48-.03-.01-2.3-.88-2.33-3.5zM14.18 6.13c.6-.73 1.01-1.75.9-2.76-.87.04-1.92.58-2.54 1.31-.56.64-1.05 1.68-.92 2.67.97.08 1.96-.49 2.56-1.22z"/></svg><span>macOS<small>Apple silicon &amp; Intel</small></span><em>Soon</em></span></li>
+            <li role="none"><span role="menuitem" aria-disabled="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m7 9 2.5 2L7 13M12 13h4M8 21h8"/></svg><span>Linux<small>AppImage · deb</small></span><em>Soon</em></span></li>
+            <li role="none" class="dl-sep"><a role="menuitem" href="https://github.com/d0tf/bragi/releases" rel="noopener"><span>All releases<small>Changelog &amp; older versions</small></span></a></li>
+          </ul>
+        </div>
+        <a href="https://github.com/d0tf/bragi" class="btn btn-ghost btn-lg" rel="noopener">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.08.63-1.33-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.65 0 0 .84-.27 2.75 1.02a9.5 9.5 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.38.2 2.4.1 2.65.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2z"/></svg>
+          View on GitHub
+        </a>
+      </div>
+      <p class="hero-note hero-fade">Free and open source · Windows · Mac and Linux coming soon</p>
+    </div>
+
+    <dl class="stats">
+      <div class="stat"><dt class="stat-v">10‑band</dt><dd>Studio equalizer</dd></div>
+      <div class="stat"><dt class="stat-v">Synced</dt><dd>Lyrics, line by line</dd></div>
+      <div class="stat"><dt class="stat-v">Low</dt><dd>CPU &amp; RAM use</dd></div>
+    </dl>
+  </div>
+</section>
+
+<!-- ================= APP SHOT ================= -->
+<section id="lyrics" class="section app">
+  <div class="wrap">
+    <div class="section-head">
+      <div>
+        <p class="eyebrow">The app</p>
+        <h2 class="display h2" data-reveal>A quiet room for loud music.</h2>
+      </div>
+      <p>Obsidian surfaces, one crimson voice. Your playlists, liked songs and history sync straight from YouTube Music.</p>
+    </div>
+    <div class="shot">
+      <img src="assets/images/app/home-1600.webp"
+           srcset="assets/images/app/home-640.webp 640w, assets/images/app/home-800.webp 800w, assets/images/app/home-1024.webp 1024w, assets/images/app/home-1600.webp 1600w, assets/images/app/home-2048.webp 2048w"
+           sizes="(min-width: 1344px) 1280px, calc(100vw - 40px)"
+           width="2048" height="1152" loading="lazy" decoding="async"
+           alt="Bragi on Windows: the Home screen with Listen again and Song mixes, and the Up Next queue on the right">
+    </div>
+    <div class="shots">
+      <figure class="shot-card" data-reveal="card">
+        <div class="shot-frame"><img src="assets/images/app/now-playing-800.webp" srcset="assets/images/app/now-playing-480.webp 480w, assets/images/app/now-playing-800.webp 800w, assets/images/app/now-playing-1200.webp 1200w" sizes="(min-width: 1344px) 411px, (min-width: 1000px) 31vw, (min-width: 700px) 46vw, calc(100vw - 40px)" width="1200" height="900" loading="lazy" decoding="async" alt="Bragi Now Playing view with large album art, progress and controls"></div>
+        <figcaption><strong>Now Playing</strong><span>Big artwork, quiet controls, lyrics one tap away.</span></figcaption>
+      </figure>
+      <figure class="shot-card" data-reveal="card">
+        <div class="shot-frame"><img src="assets/images/app/search-800.webp" srcset="assets/images/app/search-480.webp 480w, assets/images/app/search-800.webp 800w, assets/images/app/search-1200.webp 1200w" sizes="(min-width: 1344px) 411px, (min-width: 1000px) 31vw, (min-width: 700px) 46vw, calc(100vw - 40px)" width="1200" height="900" loading="lazy" decoding="async" alt="Bragi search results for a song, with a top result and a list of songs"></div>
+        <figcaption><strong>Search as you type</strong><span>Songs, albums and artists from YouTube Music.</span></figcaption>
+      </figure>
+      <figure class="shot-card" data-reveal="card">
+        <div class="shot-frame"><img src="assets/images/app/equalizer-800.webp" srcset="assets/images/app/equalizer-480.webp 480w, assets/images/app/equalizer-800.webp 800w, assets/images/app/equalizer-1200.webp 1200w" sizes="(min-width: 1344px) 411px, (min-width: 1000px) 31vw, (min-width: 700px) 46vw, calc(100vw - 40px)" width="1200" height="900" loading="lazy" decoding="async" alt="Bragi 10-band equalizer with presets, preamp and soft limiter"></div>
+        <figcaption><strong>10‑band equalizer</strong><span>Presets, a soft limiter and auto headroom built in.</span></figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ================= FEATURES ================= -->
+<section id="features" class="section features">
+  <div class="wrap">
+    <p class="eyebrow">Features</p>
+    <h2 class="display h2" data-reveal>Built like an instrument, not a feed.</h2>
+
+    <div class="feature-grid">
+      <article class="feature" data-reveal="card">
+        <div class="visual v-eq" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div>
+          <h3>10‑band equalizer</h3>
+          <p>Shape YouTube Music the way your headphones like it. Ten presets, a Parametric mode for exact Hz and Q, and a soft limiter with auto headroom to keep boosts from clipping.</p>
+        </div>
+      </article>
+
+      <article class="feature" data-reveal="card">
+        <div class="visual v-lyrics" aria-hidden="true">
+          <div class="l1">Too many things we did together</div>
+          <div class="l2">You promised it would be forever</div>
+          <div class="l3">Feeling like the end, baby</div>
+        </div>
+        <div>
+          <h3>Synced lyrics</h3>
+          <p>Karaoke-style lyrics from LRCLIB or YouTube Music, romanized for Japanese, Chinese, Korean, Cyrillic and Greek. Switch providers or toggle romanization right from the lyrics stage.</p>
+        </div>
+      </article>
+
+      <article class="feature" data-reveal="card">
+        <div class="visual v-center" aria-hidden="true">
+          <span class="chip-private">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M12 3 5 6v6c0 4.2 3 7.6 7 9 4-1.4 7-4.8 7-9V6z"/><path d="m9 12 2 2 4-4"/></svg>
+            Private
+          </span>
+        </div>
+        <div>
+          <h3>Private by default</h3>
+          <p>No Bragi servers, no analytics, no tracking. Besides YouTube Music, it only talks to the services you use, like LRCLIB for lyrics and SponsorBlock.</p>
+        </div>
+      </article>
+
+      <article class="feature" data-reveal="card">
+        <div class="visual v-center v-col" aria-hidden="true">
+          <span class="chip-codec">OPUS 148k</span>
+          <span class="codec-meta">148 kbps · 48.0 kHz</span>
+        </div>
+        <div>
+          <h3>Audio quality you can see</h3>
+          <p>Codec and bitrate always in view. Pick your stream quality from the player bar.</p>
+        </div>
+      </article>
+
+      <article class="feature" data-reveal="card">
+        <div class="visual v-stats" aria-hidden="true">
+          <div><b>~150 MB</b><small>RAM playing</small></div>
+          <div><b>11 MB</b><small>Installer</small></div>
+          <div><b class="accent">Idle</b><small>CPU, near</small></div>
+        </div>
+        <div>
+          <h3>Light on your PC</h3>
+          <p>Near‑idle CPU and a small memory footprint, even with lyrics and the equalizer running. A small download that opens fast.</p>
+          <p class="footnote">Measured with Bragi v0.1.0 on a Ryzen 9 9900X, 64 GB RAM, Windows 11, while playing a song. RAM includes WebView2.</p>
+        </div>
+      </article>
+
+      <article class="feature" data-reveal="card">
+        <div class="visual v-queue" aria-hidden="true">
+          <div class="q-row is-playing"><span class="q-art a1"></span>Blah Blah · Joji</div>
+          <div class="q-row"><span class="q-art a2"></span>Superpowers · Daniel Caesar</div>
+          <div class="q-radio"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#f43f5e" stroke-width="2" stroke-linecap="round" focusable="false"><circle cx="12" cy="12" r="1.5"/><path d="M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7"/></svg>Radio keeps it going</div>
+        </div>
+        <div>
+          <h3>Music that never stops</h3>
+          <p>When your queue runs out, Bragi keeps playing songs like the ones you love. Reorder Up Next any time.</p>
+        </div>
+      </article>
+    </div>
+
+    <h3 class="more-title">And everything else you’d expect</h3>
+    <ul class="more-list">
+      <li><h3>SponsorBlock built in</h3><p>Skips intros, outros and sponsor talk in music videos.</p></li>
+      <li><h3>Discord Rich Presence</h3><p>Shows what you’re listening to, with album art and a timer.</p></li>
+      <li><h3>Media keys &amp; tray</h3><p>Works with keyboard media keys, the Windows media overlay and the tray.</p></li>
+      <li><h3>Precise volume</h3><p>Fine volume steps, mouse wheel and arrow keys, and optional global hotkeys.</p></li>
+      <li><h3>Your shortcuts</h3><p>Rebind playback keys. Ctrl+K jumps straight to search.</p></li>
+      <li><h3>Quality switcher</h3><p>Opus or AAC, Auto to Low, without losing your place.</p></li>
+      <li><h3>Offline cache</h3><p>Songs you’ve played load from a local cache and still play without a connection.</p></li>
+      <li><h3>Resume where you left off</h3><p>Same song, same spot, same queue next time you open Bragi.</p></li>
+      <li><h3>Guest Mode</h3><p>Browse and play without signing in.</p></li>
+      <li><h3>Dark or light</h3><p>Pitch-black by default, with a clean light theme.</p></li>
+      <li><h3>Share links</h3><p>Share songs, albums and playlists as clean links with no tracking parameters.</p></li>
+      <li><h3>AutoEQ presets</h3><p>Import AutoEQ or EqualizerAPO presets, and export your own.</p></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ================= WHY NATIVE ================= -->
+<section id="why-native" class="section compare">
+  <div class="compare-inner">
+    <p class="eyebrow">Why native</p>
+    <h2 class="display h2" data-reveal>A player, not a browser tab.</h2>
+    <p class="compare-lede">Most YouTube Music desktop apps wrap the website in a bundled browser. Bragi plays your library through its own engine instead.</p>
+    <table class="compare-table">
+      <caption class="sr-only">Bragi compared with typical YouTube Music desktop wrappers</caption>
+      <thead><tr><td></td><th scope="col">Bragi</th><th scope="col">Typical desktop wrappers</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Playback</th><td>Native Rust audio engine decodes the stream</td><td>Plays the YouTube Music website in a hidden browser</td></tr>
+        <tr><th scope="row">Download</th><td>About 11 MB installer</td><td>Often bundles a full Chromium browser</td></tr>
+        <tr><th scope="row">Memory</th><td>About 150 MB while playing, WebView2 included</td><td>A full web app running in the background</td></tr>
+        <tr><th scope="row">Sign-in</th><td>Isolated window; session kept in Windows Credential Manager</td><td>Web session saved in the browser profile on disk</td></tr>
+        <tr><th scope="row">Tracking</th><td>No analytics and no YouTube web telemetry</td><td>The website’s own tracking runs as usual</td></tr>
+        <tr><th scope="row">Non-music parts</th><td>Skipped automatically with SponsorBlock</td><td>Depends on plugins</td></tr>
+      </tbody>
+    </table>
+    <p class="compare-note">Bragi figures measured with v0.1.0 on Windows 11 (see “Light on your PC” above). Wrapper behaviour varies by app.</p>
+  </div>
+</section>
+
+
+<!-- ================= STORY ================= -->
+<section id="story" class="section story">
+  <div class="story-inner">
+    <div class="rune-tile" aria-hidden="true" data-reveal="rune">
+      <svg width="96" height="150" viewBox="0 0 24 36" fill="none" stroke="#f43f5e" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path pathLength="1" d="M7 3V33M7 3L17 10.5L7 18L17 25.5L7 33"/></svg>
+    </div>
+    <div class="story-copy">
+      <p class="eyebrow">Why Bragi</p>
+      <h2 class="display h2" data-reveal>Runes on the poet’s tongue.</h2>
+      <p class="story-text">In Norse myth, Bragi is the long‑bearded god of poetry. One old poem says runes were carved on his tongue. We carved one into the icon: ᛒ Berkanan, the rune for B.</p>
+      <p class="story-cite">Sigrdrífumál, stanza 16 · Snorri’s Skáldskaparmál</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= FAQ ================= -->
+<section id="faq" class="section faq">
+  <div class="faq-inner">
+    <p class="eyebrow">FAQ</p>
+    <h2 class="display h2" data-reveal>Questions, answered.</h2>
+    <div class="faq-list">
+      <details id="faq-free">
+        <summary><span>Is Bragi free?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>Yes. Bragi is free and open source under the MIT license, and the code lives on GitHub. No subscription, no trial, no paywall.</p>
+      </details>
+      <details id="faq-premium">
+        <summary><span>Do I need YouTube Music Premium?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>No. A regular YouTube account is enough. Sign in once and your playlists, liked songs and history come with you.</p>
+      </details>
+      <details id="faq-electron">
+        <summary><span>Is Bragi an Electron app?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>No. Bragi is built with Tauri and Rust, and plays music through its own native audio engine instead of running the YouTube Music website in a hidden browser. That keeps the download small and the app light while it plays.</p>
+      </details>
+      <details id="faq-lyrics">
+        <summary><span>Where do the synced lyrics come from?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>Bragi pulls line-synced lyrics from LRCLIB or YouTube Music and shows them karaoke-style. Japanese, Chinese, Korean, Cyrillic and Greek lyrics can be romanized right on your PC. You can switch between LRCLIB and YouTube Music, toggle romanization, or enable an ambient music video backdrop.</p>
+      </details>
+      <details id="faq-sponsorblock">
+        <summary><span>Can Bragi skip the non-music parts of a song?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>Yes. The built-in SponsorBlock plugin skips intros, outros, sponsor segments and other non-music sections of music videos, and marks them on the seek bar. One click undoes a skip, and lookups only send a short hash prefix of the video ID.</p>
+      </details>
+      <details id="faq-discord">
+        <summary><span>Can I show what I’m listening to on Discord?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>Yes. Turn on Discord Rich Presence and your profile shows what you’re listening to, with album art, a live timer and a Listen with Bragi button. It clears itself after 10 minutes paused.</p>
+      </details>
+      <details id="faq-signin">
+        <summary><span>Is it safe to sign in with my Google account?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>Bragi never sees your password. You sign in on Google’s own page in a separate, isolated window that is closed and wiped as soon as you’re in. Your session is kept in Windows Credential Manager, not in a plain file. You can also skip signing in and use Guest Mode.</p>
+      </details>
+      <details id="faq-privacy">
+        <summary><span>Does Bragi track me or collect my data?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>No. Bragi has no servers, no analytics and no accounts of its own, and nothing is ever sent to us. It never sends YouTube’s web telemetry, strips tracking parameters from links and sends Do Not Track and Global Privacy Control signals.</p>
+      </details>
+      <details id="faq-platforms">
+        <summary><span>Which systems does Bragi run on?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>Windows 10 and 11, with an .exe or .msi installer. It uses Microsoft Edge WebView2, which comes with Windows. Mac and Linux versions are coming soon.</p>
+      </details>
+      <details id="faq-google">
+        <summary><span>Is Bragi made by YouTube or Google?</span><svg class="faq-ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg></summary>
+        <p>No. Bragi is an independent app and is not affiliated with YouTube or Google.</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<!-- ================= DOWNLOAD ================= -->
+<section id="download" class="section download">
+  <div class="download-inner" data-reveal="stagger">
+    <h2 class="display">Bring your<br>library home.</h2>
+    <p class="download-lede">Sign in with YouTube Music once. Bragi does the rest, quietly.</p>
+    <div class="dl dl-lg" data-dl>
+      <a href="https://github.com/d0tf/bragi/releases/latest" class="btn btn-primary dl-main dl-win" rel="noopener">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg>
+        Download for Windows
+      </a>
+      <button type="button" class="btn dl-main dl-soon" disabled>
+        <span class="os-mac"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.03-1.5-2.62-1.7-3.19-1.73-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.1 8.79.73 1.06 1.6 2.25 2.74 2.2 1.1-.04 1.51-.71 2.84-.71 1.32 0 1.7.71 2.86.69 1.18-.02 1.93-1.08 2.65-2.14.84-1.23 1.18-2.42 1.2-2.48-.03-.01-2.3-.88-2.33-3.5zM14.18 6.13c.6-.73 1.01-1.75.9-2.76-.87.04-1.92.58-2.54 1.31-.56.64-1.05 1.68-.92 2.67.97.08 1.96-.49 2.56-1.22z"/></svg></span><span class="os-linux"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m7 9 2.5 2L7 13M12 13h4M8 21h8"/></svg></span>
+        <span>Coming soon for <span class="os-mac">macOS</span><span class="os-linux">Linux</span></span>
+      </button>
+      <button type="button" class="btn dl-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="dl-menu-download" aria-label="More download options"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></button>
+      <ul class="dl-menu" id="dl-menu-download" role="menu" aria-label="Download options" hidden>
+        <li role="none"><a role="menuitem" href="https://github.com/d0tf/bragi/releases/latest" rel="noopener"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.3 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg><span>Windows<small>x64 installer · 11 MB</small></span></a></li>
+        <li role="none"><span role="menuitem" aria-disabled="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.03-1.5-2.62-1.7-3.19-1.73-1.36-.14-2.65.8-3.34.8-.69 0-1.75-.78-2.88-.76-1.48.02-2.85.86-3.61 2.19-1.54 2.67-.39 6.62 1.1 8.79.73 1.06 1.6 2.25 2.74 2.2 1.1-.04 1.51-.71 2.84-.71 1.32 0 1.7.71 2.86.69 1.18-.02 1.93-1.08 2.65-2.14.84-1.23 1.18-2.42 1.2-2.48-.03-.01-2.3-.88-2.33-3.5zM14.18 6.13c.6-.73 1.01-1.75.9-2.76-.87.04-1.92.58-2.54 1.31-.56.64-1.05 1.68-.92 2.67.97.08 1.96-.49 2.56-1.22z"/></svg><span>macOS<small>Apple silicon &amp; Intel</small></span><em>Soon</em></span></li>
+        <li role="none"><span role="menuitem" aria-disabled="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m7 9 2.5 2L7 13M12 13h4M8 21h8"/></svg><span>Linux<small>AppImage · deb</small></span><em>Soon</em></span></li>
+        <li role="none" class="dl-sep"><a role="menuitem" href="https://github.com/d0tf/bragi/releases" rel="noopener"><span>All releases<small>Changelog &amp; older versions</small></span></a></li>
+      </ul>
+    </div>
+    <p class="download-meta">Free and open source · v0.1.0 · 11 MB · Windows · Mac and Linux soon</p>
+  </div>
+</section>
+
+</main>
+
+<!-- ================= FOOTER ================= -->
+<footer class="section site-footer">
+  <div class="plx-layers" aria-hidden="true">
+    <img class="plx plx-fjord" src="assets/images/footer/fjord-1280.webp" srcset="assets/images/footer/fjord-768.webp 768w, assets/images/footer/fjord-1280.webp 1280w, assets/images/footer/fjord-1672.webp 1672w" sizes="(max-width: 760px) 1200px, 100vw" width="1672" height="941" loading="lazy" decoding="async" alt="">
+  </div>
+  <div class="footer-fade" aria-hidden="true"></div>
+  <div class="wrap footer-top">
+    <div class="footer-brand">
+      <a href="#top" class="logo" aria-label="Bragi, back to top">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#f43f5e" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8.5 3.5V20.5M8.5 3.5L15.5 7.75L8.5 12L15.5 16.25L8.5 20.5"/></svg>
+        <span class="logo-word">Bragi</span>
+      </a>
+      <p>A free, open‑source YouTube Music desktop player for Windows.</p>
+    </div>
+    <div class="footer-nav">
+      <nav aria-label="Product">
+        <span class="title">Product</span>
+        <a href="#features">Features</a>
+        <a href="#why-native">Why native</a>
+        <a href="#download">Download</a>
+        <a href="https://github.com/d0tf/bragi/releases" rel="noopener">Changelog</a>
+      </nav>
+      <nav aria-label="Resources">
+        <span class="title">Resources</span>
+        <a href="#faq">FAQ</a>
+        <a href="#faq-privacy">Privacy</a>
+        <a href="https://github.com/d0tf/bragi" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </div>
+  <div class="wrap footer-bottom">
+    <span>© 2026 Bragi · MIT licensed</span>
+    <span>Not affiliated with YouTube or Google.</span>
+  </div>
+</footer>
+</body>
+</html>

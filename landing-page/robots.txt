@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+# /listen is kept out of search with noindex (X-Robots-Tag + meta), not Disallow:
+# a Disallow would stop crawlers from ever seeing that noindex.
+
+Sitemap: https://bragi.teamtom.club/sitemap.xml
