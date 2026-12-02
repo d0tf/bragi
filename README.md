@@ -27,7 +27,7 @@ Bragi plays YouTube Music in a native window instead of a browser tab. Audio is 
 - Import AutoEQ / EqualizerAPO `.txt` or `.json` presets. Export to AutoEQ `.txt`.
 
 ### Lyrics
-- Synced lyrics from **LRClib** and **YouTube Music**. If one has nothing, Bragi tries the other.
+- Synced lyrics from **LRCLIB** and **YouTube Music**. If one has nothing, Bragi tries the other.
 - Word-by-word or line-by-line highlighting, depending on what the source provides.
 - Offline romanization for Japanese (Hepburn), Chinese (Pinyin), Korean (Revised Romanization), Cyrillic and Greek.
 - Auto-scroll that pauses while you scroll yourself. Instrumental breaks show animated dots.
@@ -51,7 +51,7 @@ Bragi plays YouTube Music in a native window instead of a browser tab. Audio is 
 
 ### Optional extras
 - **SponsorBlock**: skips non-music sections, intros, outros, sponsor segments and similar segments. Segments are shown on the seekbar, and an **Undo** button appears after each skip. Lookups send only a 4-character hash prefix of the video ID.
-- **Discord Rich Presence** (off by default): shows the track as "Listening to", with artwork, timestamps and a **Listen with Bragi** button. It clears after 10 minutes paused.
+- **Discord Rich Presence** (off by default): shows the track as "Listening to", with artwork, timestamps and a **Listen on Bragi** button. It clears after 10 minutes paused.
 - **Precise volume**: adjustable volume step, mouse wheel over the player bar, arrow keys, and optional global hotkeys.
 
 ### Windows integration
@@ -75,7 +75,7 @@ Each release includes `SHA256SUMS.txt`. To verify a download:
 Get-FileHash .\Bragi_0.1.0_x64-setup.exe -Algorithm SHA256
 ```
 
-Compare the hash with the matching line in `SHA256SUMS.txt`. Bragi doesn't update itself yet, so check Releases for new versions.
+Compare the hash with the matching line in `SHA256SUMS.txt`. Installed builds check GitHub Releases for signed updates automatically on startup, or manually from **Settings → About → Updates**.
 
 ## Development
 
