@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { formatCompactCount, formatTime, upgradeArtworkUrl } from '@/lib/tauri';
+import {
+  formatCompactCount,
+  formatTime,
+  trackThumbnailFallbackUrl,
+  upgradeArtworkUrl,
+} from '@/lib/tauri';
 
 describe('formatTime', () => {
   it('formats zero, negative, non-finite, minute, and hour-plus durations', () => {
@@ -24,6 +29,19 @@ describe('artwork & formatting helpers', () => {
       'https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg',
     );
     expect(upgradeArtworkUrl('', 1200)).toBe('');
+  });
+
+  it('builds cross-CDN i.ytimg.com fallback URLs for valid video IDs only', () => {
+    expect(trackThumbnailFallbackUrl('HBuKgYt4aeM')).toBe(
+      'https://i.ytimg.com/vi/HBuKgYt4aeM/hqdefault.jpg',
+    );
+    expect(trackThumbnailFallbackUrl('  dQw4w9WgXcQ  ')).toBe(
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+    );
+    expect(trackThumbnailFallbackUrl('')).toBe('');
+    expect(trackThumbnailFallbackUrl(null)).toBe('');
+    expect(trackThumbnailFallbackUrl('../evil')).toBe('');
+    expect(trackThumbnailFallbackUrl('bad&id=1')).toBe('');
   });
 
   it('formats compact subscriber counts cleanly', () => {

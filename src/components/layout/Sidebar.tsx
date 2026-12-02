@@ -1,14 +1,18 @@
 import { useRef } from 'react';
 import {
   Compass,
+  Heart,
   Library,
   SlidersHorizontal,
   Settings,
-  Disc3,
 } from 'lucide-react';
-import { Badge, Mono, NavItem, Text } from '@/components/ui';
+import { MediaCover, Mono, NavItem, Text } from '@/components/ui';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { useAppStore, type NavTab } from '@/stores/appStore';
+
+function normalizeCollectionId(id: string): string {
+  return id.replace(/^VL/, '');
+}
 
 export function Sidebar() {
   const activeTab = useAppStore((s) => s.activeTab);
@@ -16,8 +20,12 @@ export function Sidebar() {
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
   const config = useAppStore((s) => s.config);
-  const activeStream = useAppStore((s) => s.player.active_stream);
-  const isPlaying = useAppStore((s) => s.player.is_playing);
+  const auth = useAppStore((s) => s.auth);
+  const libraryData = useAppStore((s) => s.libraryData);
+  const libraryFilter = useAppStore((s) => s.libraryFilter);
+  const setLibraryFilter = useAppStore((s) => s.setLibraryFilter);
+  const openCollection = useAppStore((s) => s.openCollection);
+  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const navRef = useRef<HTMLElement>(null);
   const indicatorRef = useRef<HTMLDivElement>(null);
@@ -62,6 +70,12 @@ export function Sidebar() {
   if (sidebarCollapsed) return null;
 
   const eqActive = Boolean(config?.equalizer.enabled && !config?.equalizer.bypass);
+  const likedCount = libraryData?.liked_tracks.length ?? 0;
+  const playlists = libraryData?.playlists ?? [];
+  const showQuickPlaylists = auth.is_logged_in && (likedCount > 0 || playlists.length > 0);
+  const activePlaylistId =
+    activeCollection?.kind === 'playlist' ? normalizeCollectionId(activeCollection.id) : null;
+  const likedActive = activeTab === 'library' && !activeCollection && libraryFilter === 'liked';
 
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: string }[] = [
     { id: 'home', label: 'Home', icon: <Compass size={18} strokeWidth={1.75} /> },
@@ -76,13 +90,12 @@ export function Sidebar() {
       id: 'settings',
       label: 'Settings',
       icon: <Settings size={18} strokeWidth={1.75} />,
-      badge: 'Ctrl ,',
     },
   ];
 
   return (
-    <aside className="w-[232px] shrink-0 bg-bg-deep flex flex-col justify-between p-3">
-      <nav ref={navRef} aria-label="Main navigation" className="relative space-y-1">
+    <aside className="w-[232px] shrink-0 bg-bg-deep flex flex-col gap-3 p-3 overflow-hidden">
+      <nav ref={navRef} aria-label="Main navigation" className="relative space-y-1 shrink-0">
         <div
           ref={indicatorRef}
           aria-hidden="true"
@@ -112,27 +125,89 @@ export function Sidebar() {
         })}
       </nav>
 
-      {/* Compact Audio engine status card (DESIGN.md §8) */}
-      <div className="rounded-lg bg-bg-card bragi-surface p-4 space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <Text as="span" size="xs" tone="muted" weight="medium">
-            Audio engine
+      {showQuickPlaylists && (
+        <div className="flex-1 min-h-0 flex flex-col gap-2 pt-3 border-t border-hairline">
+          <Text as="div" size="xs" tone="muted" weight="medium" className="px-3 shrink-0">
+            Playlists
           </Text>
-          <Badge variant={activeStream ? 'accent' : 'neutral'} mono>
-            <Disc3
-              size={11}
-              strokeWidth={1.75}
-              className={isPlaying ? 'animate-spin' : ''}
-            />
-            {activeStream ? activeStream.codec : 'Idle'}
-          </Badge>
+          <div
+            aria-label="Quick playlists"
+            className="flex-1 min-h-0 overflow-y-auto space-y-0.5 pr-0.5"
+          >
+            {likedCount > 0 && (
+              <button
+                type="button"
+                aria-current={likedActive ? 'page' : undefined}
+                onClick={() => {
+                  setLibraryFilter('liked');
+                  setActiveTab('library');
+                }}
+                className={`bragi-pressable w-full h-9 px-2.5 rounded-md flex items-center gap-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                  likedActive
+                    ? 'bg-bg-raised text-ink-primary'
+                    : 'text-ink-secondary hover:bg-bg-card hover:text-ink-primary'
+                }`}
+              >
+                <span className="h-6 w-6 rounded-sm shrink-0 bg-accent-soft text-accent flex items-center justify-center">
+                  <Heart size={13} strokeWidth={2} />
+                </span>
+                <Text
+                  as="span"
+                  size="sm"
+                  weight={likedActive ? 'medium' : 'normal'}
+                  tone={likedActive ? 'primary' : 'secondary'}
+                  className="flex-1 min-w-0 truncate"
+                >
+                  Liked songs
+                </Text>
+                <Mono tone="muted" className="shrink-0">
+                  {likedCount}
+                </Mono>
+              </button>
+            )}
+
+            {playlists.map((pl) => {
+              const isPlaylistActive = activePlaylistId === normalizeCollectionId(pl.id);
+              return (
+                <button
+                  key={pl.id}
+                  type="button"
+                  aria-current={isPlaylistActive ? 'page' : undefined}
+                  onClick={() => void openCollection(pl.id, 'playlist')}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setContextMenuTarget({
+                      collection: { id: pl.id, kind: 'playlist', title: pl.title },
+                    });
+                  }}
+                  title={pl.title}
+                  className={`bragi-pressable w-full h-9 px-2.5 rounded-md flex items-center gap-2.5 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                    isPlaylistActive
+                      ? 'bg-bg-raised text-ink-primary'
+                      : 'text-ink-secondary hover:bg-bg-card hover:text-ink-primary'
+                  }`}
+                >
+                  <MediaCover
+                    src={pl.thumbnail_url}
+                    alt={pl.title}
+                    className="h-6 w-6 rounded-sm shrink-0"
+                    iconSize={12}
+                  />
+                  <Text
+                    as="span"
+                    size="sm"
+                    weight={isPlaylistActive ? 'medium' : 'normal'}
+                    tone={isPlaylistActive ? 'primary' : 'secondary'}
+                    className="flex-1 min-w-0 truncate"
+                  >
+                    {pl.title}
+                  </Text>
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <Mono as="div" tone="secondary" className="truncate">
-          {activeStream
-            ? `${activeStream.bitrate_kbps} kbps · ${(activeStream.sample_rate / 1000).toFixed(1)} kHz`
-            : 'Ready'}
-        </Mono>
-      </div>
+      )}
     </aside>
   );
 }

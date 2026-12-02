@@ -3,8 +3,9 @@ use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
 use crate::config::{AppConfig, CodecPreference, QualityPreference};
 use crate::models::{
-    AudioStreamInfo, CollectionDetail, LastSessionSnapshot, LibraryData, PlayerStateSnapshot,
-    ResolvedAudioStream, ResolvedVideoStream, ShelfItem, SponsorSegment, TrackItem,
+    AudioStreamInfo, CollectionDetail, DeepLinkTarget, LastSessionSnapshot, LibraryData,
+    PlayerStateSnapshot, ResolvedAudioStream, ResolvedVideoStream, ShelfItem, SponsorSegment,
+    TrackItem,
 };
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
@@ -347,6 +348,7 @@ pub struct AppState {
     pub window_parked_in_tray: AtomicBool,
     pub saved_window_geometry: Mutex<Option<SavedWindowGeometry>>,
     pub next_prefetch: Mutex<NextTrackPrefetchState>,
+    pub pending_deep_link: Mutex<Option<DeepLinkTarget>>,
 }
 
 impl AppState {

@@ -6,6 +6,7 @@ import type {
   AudioOutputDevice,
   AuthState,
   CollectionDetail,
+  DeepLinkTarget,
   DeviceLoginPrompt,
   EqPreset,
   EqualizerConfig,
@@ -17,6 +18,7 @@ import type {
   QualityPreference,
   ShelfItem,
   TrackItem,
+  UpdateCheckResult,
 } from '@/types/bragi';
 
 export interface LibraryData {
@@ -115,6 +117,11 @@ export const bragiApi = {
   getAudioCacheStats: () => invoke<AudioCacheStats>('get_audio_cache_stats'),
   clearAudioCache: () => invoke<AudioCacheStats>('clear_audio_cache'),
   listAudioOutputDevices: () => invoke<AudioOutputDevice[]>('list_audio_output_devices'),
+  takePendingDeepLink: () => invoke<DeepLinkTarget | null>('take_pending_deep_link'),
+  resolveTrackMetadata: (videoId: string) =>
+    invoke<TrackItem>('resolve_track_metadata', { videoId }),
+  checkForUpdate: () => invoke<UpdateCheckResult>('check_for_update'),
+  installUpdate: () => invoke<void>('install_update'),
 };
 
 export function formatTime(seconds: number): string {
@@ -187,6 +194,18 @@ export function upgradeArtworkUrl(url: string | null | undefined, size = 1200): 
   }
 
   return clean;
+}
+
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Cross-CDN fallback thumbnail on `i.ytimg.com` for any YouTube Music track.
+ * Used when Google's `googleusercontent.com` cover CDN transiently rate-limits (HTTP 429).
+ */
+export function trackThumbnailFallbackUrl(videoId: string | null | undefined): string {
+  const id = (videoId ?? '').trim();
+  if (!YOUTUBE_VIDEO_ID_RE.test(id)) return '';
+  return `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
 }
 
 /**

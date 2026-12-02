@@ -2,7 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_PLAYBACK_SHORTCUTS } from '@/lib/shortcuts';
-import type { AppConfig, AudioCacheStats, AudioOutputDevice } from '@/types/bragi';
+import type {
+  AppConfig,
+  AudioCacheStats,
+  AudioOutputDevice,
+  UpdateCheckResult,
+} from '@/types/bragi';
 
 const DEFAULT_CACHE_STATS: AudioCacheStats = {
   entry_count: 2,
@@ -22,6 +27,13 @@ const mockGetAudioCacheStats = vi.fn<() => Promise<AudioCacheStats>>();
 const mockListAudioOutputDevices = vi.fn<() => Promise<AudioOutputDevice[]>>();
 const mockClearAudioCache = vi.fn<() => Promise<AudioCacheStats>>();
 const mockUpdateConfig = vi.fn<(cfg: AppConfig) => Promise<AppConfig>>();
+const mockCheckForUpdate = vi.fn<() => Promise<UpdateCheckResult>>();
+const mockInstallUpdate = vi.fn<() => Promise<void>>();
+const mockOpenUrl = vi.fn<(url: string) => Promise<void>>();
+
+vi.mock('@tauri-apps/plugin-opener', () => ({
+  openUrl: mockOpenUrl,
+}));
 
 vi.mock('@/lib/tauri', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/tauri')>();
@@ -33,6 +45,8 @@ vi.mock('@/lib/tauri', async (importOriginal) => {
       listAudioOutputDevices: mockListAudioOutputDevices,
       clearAudioCache: mockClearAudioCache,
       updateConfig: mockUpdateConfig,
+      checkForUpdate: mockCheckForUpdate,
+      installUpdate: mockInstallUpdate,
     },
   };
 });
@@ -130,6 +144,7 @@ describe('SettingsPage', () => {
     mockListAudioOutputDevices.mockResolvedValue([]);
     mockClearAudioCache.mockResolvedValue(EMPTY_CACHE_STATS);
     mockUpdateConfig.mockImplementation(async (cfg: AppConfig) => cfg);
+    mockOpenUrl.mockResolvedValue(undefined);
     useAppStore.setState({
       config: makeConfig(),
       uiZoom: 1,
@@ -269,5 +284,108 @@ describe('SettingsPage', () => {
 
     expect(screen.queryByText('Press keys...')).toBeNull();
     expect(mockUpdateConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides removed always-on toggles, renders GitHub Star CTA and clean zoom badges', async () => {
+    render(<SettingsPage />);
+    await waitFor(() => expect(mockListAudioOutputDevices).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByText('Auto-discover similar songs')).toBeNull();
+    expect(screen.queryByText('Arrow key volume')).toBeNull();
+    expect(screen.queryByText('yt-dlp fallback')).toBeNull();
+    expect(screen.queryByText('Show romanized lyrics (Romaji)')).toBeNull();
+    expect(screen.queryByText('Auto-reconnect to Discord')).toBeNull();
+    expect(screen.queryByText('Privacy protection')).toBeNull();
+
+    expect(screen.queryByText('Ctrl +/-/0')).toBeNull();
+    expect(screen.getByText('Ctrl =')).toBeTruthy();
+    expect(screen.getByText('Ctrl -')).toBeTruthy();
+    expect(screen.getByText('Ctrl 0')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Website/i }));
+    await waitFor(() => expect(mockOpenUrl).toHaveBeenCalledWith('https://bragi.teamtom.club'));
+
+    fireEvent.click(screen.getByRole('button', { name: /Star on GitHub/i }));
+    await waitFor(() => expect(mockOpenUrl).toHaveBeenCalledWith('https://github.com/d0tf/bragi'));
+  });
+
+  it('records global volume shortcuts via capture button, validates modifiers, clears, and resets', async () => {
+    render(<SettingsPage />);
+    await waitFor(() => expect(mockListAudioOutputDevices).toHaveBeenCalledTimes(1));
+
+    const globalUpBtn = screen.getByRole('button', {
+      name: /Change Global volume up shortcut/i,
+    });
+    fireEvent.click(globalUpBtn);
+    expect(screen.getByText('Press keys...')).toBeTruthy();
+
+    // Bare letter should be rejected for global hotkeys
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'a',
+          code: 'KeyA',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(screen.getByRole('status').textContent).toContain('Global shortcuts require');
+    expect(mockUpdateConfig).not.toHaveBeenCalled();
+
+    // Valid modifier chord persists to precise_volume.global_volume_up
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowUp',
+          code: 'ArrowUp',
+          ctrlKey: true,
+          altKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+
+    await waitFor(() => expect(mockUpdateConfig).toHaveBeenCalledTimes(1));
+    expect(mockUpdateConfig.mock.calls[0][0].precise_volume.global_volume_up).toBe(
+      'Ctrl+Alt+ArrowUp',
+    );
+    expect(screen.queryByText('Press keys...')).toBeNull();
+
+    // Clear button clears the global volume shortcut
+    const clearBtn = screen.getByRole('button', { name: 'Clear Global volume up shortcut' });
+    fireEvent.click(clearBtn);
+    await waitFor(() => expect(mockUpdateConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateConfig.mock.calls[1][0].precise_volume.global_volume_up).toBe('');
+  });
+
+  it('checks for updates and triggers signed installation when an update is available', async () => {
+    useAppStore.setState({
+      updateStatus: 'idle',
+      availableUpdate: null,
+      updateProgress: null,
+      updateError: null,
+    });
+    mockCheckForUpdate.mockResolvedValueOnce({
+      available: true,
+      current_version: '0.1.0',
+      version: '0.2.0',
+      notes: 'Bug fixes',
+      pub_date: null,
+    });
+    mockInstallUpdate.mockResolvedValueOnce(undefined);
+
+    render(<SettingsPage />);
+    await waitFor(() => expect(mockListAudioOutputDevices).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole('button', { name: /Check for updates/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Install v0\.2\.0/i })).toBeTruthy(),
+    );
+    expect(screen.getByText(/Version v0\.2\.0 is available and verified\./i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Install v0\.2\.0/i }));
+    await waitFor(() => expect(mockInstallUpdate).toHaveBeenCalledTimes(1));
   });
 });

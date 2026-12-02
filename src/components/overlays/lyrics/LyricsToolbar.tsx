@@ -57,6 +57,17 @@ export function LyricsToolbar({
         <Film size={15} strokeWidth={1.75} />
       </IconButton>
 
+      {!isCover && hasRomanization && (
+        <IconButton
+          label={showRomanization ? 'Hide romanized lyrics (Romaji)' : 'Show romanized lyrics (Romaji)'}
+          variant="raised"
+          pressed={showRomanization}
+          onClick={onToggleRomanization}
+        >
+          <Languages size={15} strokeWidth={1.75} />
+        </IconButton>
+      )}
+
       {!isCover && (
         <>
           <SegmentedControl
@@ -68,22 +79,6 @@ export function LyricsToolbar({
             ]}
             onChange={onSelectProvider}
           />
-
-          {hasRomanization && (
-            <button
-              type="button"
-              aria-pressed={showRomanization}
-              onClick={onToggleRomanization}
-              className={`bragi-pressable inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-md text-[12px] leading-none font-medium whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
-                showRomanization
-                  ? 'bg-bg-hover text-ink-primary bragi-inset-strong'
-                  : 'bg-bg-card text-ink-secondary bragi-surface hover:text-ink-primary'
-              }`}
-            >
-              <Languages size={14} strokeWidth={1.75} />
-              <span>Romaji</span>
-            </button>
-          )}
 
           <IconButton label="Reload lyrics" variant="raised" onClick={onReloadLyrics}>
             <RefreshCw

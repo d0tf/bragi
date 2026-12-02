@@ -407,6 +407,23 @@ const SUPPRESSED_BROWSER_CTRL_SHIFT_KEYS = new Set([
 ]);
 
 /**
+ * Returns true when a shortcut combo is safe to register as a system-wide global hotkey
+ * (requires at least one modifier key — Ctrl, Alt, or Shift — or a function key F1–F24).
+ */
+export function isValidGlobalShortcut(raw: string): boolean {
+  const normalized = normalizeShortcut(raw);
+  if (!normalized) return false;
+  const tokens = splitShortcutTokens(normalized);
+  if (tokens.length === 0) return false;
+
+  const hasModifier = tokens.some((t) => t === 'Ctrl' || t === 'Alt' || t === 'Shift');
+  if (hasModifier) return true;
+
+  const primary = tokens[tokens.length - 1];
+  return /^F([1-9]|1[0-9]|2[0-4])$/.test(primary);
+}
+
+/**
  * Returns true when a normalized shortcut combo is reserved by Bragi app chrome
  * or suppressed at the WebView2 browser layer (preventing dead-letter bindings).
  */

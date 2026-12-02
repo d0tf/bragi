@@ -20,6 +20,8 @@
       "identifier": "opener:allow-open-url",
       "allow": [
         { "url": "https://music.youtube.com" },
+        { "url": "https://bragi.teamtom.club" },
+        { "url": "https://github.com/d0tf/bragi" },
         {
           "url": "https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc"
         },

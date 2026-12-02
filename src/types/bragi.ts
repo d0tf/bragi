@@ -62,6 +62,7 @@ export interface SyncedLyricsConfig {
   show_inexact: boolean;
   ambient_backdrop: boolean;
   show_romanization: boolean;
+  romanization_default_applied?: boolean;
 }
 
 export interface DiscordConfig {
@@ -275,4 +276,24 @@ export interface SponsorSkipEvent {
   from_secs: number;
   to_secs: number;
   uuid: string;
+}
+
+export type DeepLinkKind = 'track' | 'playlist' | 'album' | 'artist';
+
+export interface DeepLinkTarget {
+  kind: DeepLinkKind;
+  id: string;
+}
+
+export interface UpdateCheckResult {
+  available: boolean;
+  current_version: string;
+  version: string | null;
+  notes: string | null;
+  pub_date: string | null;
+}
+
+export interface UpdateProgressEvent {
+  downloaded: number;
+  total: number | null;
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Minus, Plus, X } from 'lucide-react';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { Download, Globe, Minus, Plus, RefreshCw, Star, X } from 'lucide-react';
 import {
   Button,
   Card,
@@ -18,6 +19,8 @@ import {
   PLAYBACK_SHORTCUT_META,
   findShortcutConflict,
   formatShortcutLabel,
+  isReservedShortcut,
+  isValidGlobalShortcut,
   keyboardEventToShortcut,
   normalizeShortcut,
   resolvePlaybackShortcuts,
@@ -65,6 +68,35 @@ const SPONSOR_CATEGORIES = [
   { id: 'selfpromo', label: 'Self-promo' },
 ];
 
+const BRAGI_GITHUB_URL = 'https://github.com/d0tf/bragi';
+const BRAGI_WEBSITE_URL = 'https://bragi.teamtom.club';
+
+type GlobalVolumeShortcutAction = 'global_volume_up' | 'global_volume_down';
+type ShortcutRecorderTarget = PlaybackShortcutAction | GlobalVolumeShortcutAction;
+
+const GLOBAL_VOLUME_SHORTCUT_META: {
+  action: GlobalVolumeShortcutAction;
+  label: string;
+  description: string;
+}[] = [
+  {
+    action: 'global_volume_up',
+    label: 'Global volume up',
+    description: 'Increase volume from any app (requires Ctrl, Alt, Shift, or F1–F24).',
+  },
+  {
+    action: 'global_volume_down',
+    label: 'Global volume down',
+    description: 'Decrease volume from any app (requires Ctrl, Alt, Shift, or F1–F24).',
+  },
+];
+
+function isGlobalVolumeTarget(
+  target: ShortcutRecorderTarget,
+): target is GlobalVolumeShortcutAction {
+  return target === 'global_volume_up' || target === 'global_volume_down';
+}
+
 const DEFAULT_AUDIO_CACHE: AudioCacheConfig = {
   enabled: true,
   max_size_mb: 512,
@@ -82,9 +114,15 @@ export function SettingsPage() {
   const uiZoom = useAppStore((s) => s.uiZoom);
   const stepUiZoom = useAppStore((s) => s.stepUiZoom);
   const resetUiZoom = useAppStore((s) => s.resetUiZoom);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const availableUpdate = useAppStore((s) => s.availableUpdate);
+  const updateProgress = useAppStore((s) => s.updateProgress);
+  const updateError = useAppStore((s) => s.updateError);
+  const checkForAppUpdate = useAppStore((s) => s.checkForAppUpdate);
+  const installAppUpdate = useAppStore((s) => s.installAppUpdate);
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('appearance');
-  const [recordingAction, setRecordingAction] = useState<PlaybackShortcutAction | null>(null);
+  const [recordingAction, setRecordingAction] = useState<ShortcutRecorderTarget | null>(null);
   const [shortcutNotice, setShortcutNotice] = useState<{
     tone: 'ember' | 'secondary';
     text: string;
@@ -153,7 +191,11 @@ export function SettingsPage() {
         !e.shiftKey
       ) {
         const next = structuredClone(config);
-        next.shortcuts = { ...currentShortcuts, [recordingAction]: '' };
+        if (isGlobalVolumeTarget(recordingAction)) {
+          next.precise_volume[recordingAction] = '';
+        } else {
+          next.shortcuts = { ...currentShortcuts, [recordingAction]: '' };
+        }
         void updateConfig(next);
         setRecordingAction(null);
         setShortcutNotice(null);
@@ -162,6 +204,47 @@ export function SettingsPage() {
 
       const combo = keyboardEventToShortcut(e);
       if (!combo) return;
+
+      if (isGlobalVolumeTarget(recordingAction)) {
+        if (!isValidGlobalShortcut(combo)) {
+          showNotice(
+            'ember',
+            'Global shortcuts require Ctrl, Alt, Shift, or a function key (F1–F24).',
+          );
+          return;
+        }
+        if (isReservedShortcut(combo)) {
+          showNotice(
+            'ember',
+            `${formatShortcutLabel(combo)} is reserved by Bragi and cannot be reassigned.`,
+          );
+          return;
+        }
+
+        const next = structuredClone(config);
+        const otherAction: GlobalVolumeShortcutAction =
+          recordingAction === 'global_volume_up' ? 'global_volume_down' : 'global_volume_up';
+        if (normalizeShortcut(next.precise_volume[otherAction]) === combo) {
+          next.precise_volume[otherAction] = '';
+          const otherLabel =
+            GLOBAL_VOLUME_SHORTCUT_META.find((m) => m.action === otherAction)?.label ??
+            otherAction;
+          const targetLabel =
+            GLOBAL_VOLUME_SHORTCUT_META.find((m) => m.action === recordingAction)?.label ??
+            recordingAction;
+          showNotice(
+            'secondary',
+            `${formatShortcutLabel(combo)} reassigned from ${otherLabel} to ${targetLabel}.`,
+          );
+        } else {
+          setShortcutNotice(null);
+        }
+
+        next.precise_volume[recordingAction] = combo;
+        void updateConfig(next);
+        setRecordingAction(null);
+        return;
+      }
 
       const conflict = findShortcutConflict(currentShortcuts, recordingAction, combo);
       if (conflict?.kind === 'reserved') {
@@ -237,17 +320,24 @@ export function SettingsPage() {
   };
 
   const shortcuts = resolvePlaybackShortcuts(config.shortcuts);
-  const shortcutsAreDefault = PLAYBACK_SHORTCUT_META.every(
-    ({ action }) =>
-      normalizeShortcut(shortcuts[action]) ===
-      normalizeShortcut(DEFAULT_PLAYBACK_SHORTCUTS[action]),
-  );
+  const shortcutsAreDefault =
+    PLAYBACK_SHORTCUT_META.every(
+      ({ action }) =>
+        normalizeShortcut(shortcuts[action]) ===
+        normalizeShortcut(DEFAULT_PLAYBACK_SHORTCUTS[action]),
+    ) &&
+    normalizeShortcut(config.precise_volume.global_volume_up) === '' &&
+    normalizeShortcut(config.precise_volume.global_volume_down) === '';
 
-  const clearShortcut = (action: PlaybackShortcutAction) => {
+  const clearShortcut = (action: ShortcutRecorderTarget) => {
     setRecordingAction((cur) => (cur === action ? null : cur));
     setShortcutNotice(null);
     patch((d) => {
-      d.shortcuts = { ...resolvePlaybackShortcuts(d.shortcuts), [action]: '' };
+      if (isGlobalVolumeTarget(action)) {
+        d.precise_volume[action] = '';
+      } else {
+        d.shortcuts = { ...resolvePlaybackShortcuts(d.shortcuts), [action]: '' };
+      }
       return d;
     });
   };
@@ -257,6 +347,8 @@ export function SettingsPage() {
     setShortcutNotice(null);
     patch((d) => {
       d.shortcuts = { ...DEFAULT_PLAYBACK_SHORTCUTS };
+      d.precise_volume.global_volume_up = '';
+      d.precise_volume.global_volume_down = '';
       return d;
     });
   };
@@ -419,8 +511,8 @@ export function SettingsPage() {
                     </button>
                     <button
                       type="button"
-                      aria-label="Zoom in (Ctrl +)"
-                      title="Zoom in (Ctrl +)"
+                      aria-label="Zoom in (Ctrl =)"
+                      title="Zoom in (Ctrl =)"
                       disabled={uiZoom >= 1.5}
                       onClick={() => stepUiZoom(0.1)}
                       className="bragi-pressable inline-flex items-center justify-center h-7 w-7 rounded-sm text-ink-secondary hover:bg-bg-hover hover:text-ink-primary disabled:opacity-40 disabled:pointer-events-none cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
@@ -447,23 +539,6 @@ export function SettingsPage() {
                     onChange={(v) =>
                       patch((d) => {
                         d.general.resume_last_session = v;
-                        return d;
-                      })
-                    }
-                  />
-                }
-              />
-
-              <SettingRow
-                title="Auto-discover similar songs"
-                description="When the queue ends, keep playing similar songs."
-                control={
-                  <Toggle
-                    label="Auto-discover similar songs"
-                    checked={config.general.auto_discover_radio}
-                    onChange={(v) =>
-                      patch((d) => {
-                        d.general.auto_discover_radio = v;
                         return d;
                       })
                     }
@@ -549,56 +624,6 @@ export function SettingsPage() {
                   />
                 }
               />
-
-              <SettingRow
-                title="Arrow key volume"
-                description="Use Up and Down arrows to adjust volume while focused."
-                control={
-                  <Toggle
-                    label="Arrow key volume"
-                    checked={config.precise_volume.arrows_shortcut}
-                    onChange={(v) =>
-                      patch((d) => {
-                        d.precise_volume.arrows_shortcut = v;
-                        return d;
-                      })
-                    }
-                  />
-                }
-              />
-
-              <SettingRow
-                title="Global volume shortcuts"
-                description="Optional system-wide shortcuts (for example, Ctrl+Alt+Up)."
-                control={
-                  <div className="flex items-center gap-2">
-                    <Input
-                      mono
-                      placeholder="Ctrl+Alt+Up"
-                      value={config.precise_volume.global_volume_up}
-                      onChange={(e) =>
-                        patch((d) => {
-                          d.precise_volume.global_volume_up = e.target.value;
-                          return d;
-                        })
-                      }
-                      className="w-36"
-                    />
-                    <Input
-                      mono
-                      placeholder="Ctrl+Alt+Down"
-                      value={config.precise_volume.global_volume_down}
-                      onChange={(e) =>
-                        patch((d) => {
-                          d.precise_volume.global_volume_down = e.target.value;
-                          return d;
-                        })
-                      }
-                      className="w-36"
-                    />
-                  </div>
-                }
-              />
             </Card>
           </section>
 
@@ -629,6 +654,78 @@ export function SettingsPage() {
             <Card padding="none">
               {PLAYBACK_SHORTCUT_META.map((meta) => {
                 const binding = shortcuts[meta.action];
+                const isRecording = recordingAction === meta.action;
+                const hasBinding = binding.trim().length > 0;
+                return (
+                  <SettingRow
+                    key={meta.action}
+                    title={meta.label}
+                    description={meta.description}
+                    control={
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-shortcut-capture="true"
+                          aria-label={
+                            isRecording
+                              ? `Recording shortcut for ${meta.label}. Press keys, Backspace to clear, or Escape to cancel.`
+                              : `Change ${meta.label} shortcut (current: ${formatShortcutLabel(binding)})`
+                          }
+                          aria-pressed={isRecording}
+                          onClick={() => {
+                            setShortcutNotice(null);
+                            setRecordingAction((cur) => (cur === meta.action ? null : meta.action));
+                          }}
+                          onBlur={() => {
+                            setRecordingAction((cur) => (cur === meta.action ? null : cur));
+                          }}
+                          className={`bragi-pressable inline-flex items-center justify-center min-w-[104px] h-8 px-2.5 rounded-md cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent ${
+                            isRecording
+                              ? 'bg-accent-soft text-accent ring-1 ring-accent'
+                              : 'bg-bg-raised hover:bg-bg-hover bragi-inset-strong'
+                          }`}
+                        >
+                          {isRecording ? (
+                            <Text
+                              as="span"
+                              size="xs"
+                              tone="accent"
+                              weight="medium"
+                              className="animate-pulse"
+                            >
+                              Press keys...
+                            </Text>
+                          ) : (
+                            <Kbd
+                              className={
+                                hasBinding ? 'text-ink-primary' : 'text-ink-muted opacity-70'
+                              }
+                            >
+                              {formatShortcutLabel(binding)}
+                            </Kbd>
+                          )}
+                        </button>
+                        {hasBinding && (
+                          <button
+                            type="button"
+                            aria-label={`Clear ${meta.label} shortcut`}
+                            title="Clear shortcut"
+                            onClick={() => clearShortcut(meta.action)}
+                            className="bragi-pressable inline-flex items-center justify-center h-8 w-8 rounded-md text-ink-muted hover:bg-bg-hover hover:text-ink-primary cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                          >
+                            <X size={14} strokeWidth={1.75} />
+                          </button>
+                        )}
+                      </div>
+                    }
+                  />
+                );
+              })}
+            </Card>
+
+            <Card padding="none">
+              {GLOBAL_VOLUME_SHORTCUT_META.map((meta) => {
+                const binding = config.precise_volume[meta.action];
                 const isRecording = recordingAction === meta.action;
                 const hasBinding = binding.trim().length > 0;
                 return (
@@ -785,23 +882,6 @@ export function SettingsPage() {
                     <option value="opus">Opus</option>
                     <option value="aac">AAC</option>
                   </Select>
-                }
-              />
-
-              <SettingRow
-                title="yt-dlp fallback"
-                description="Use a local yt-dlp binary if direct stream resolution fails."
-                control={
-                  <Toggle
-                    label="yt-dlp fallback"
-                    checked={config.quality_changer.yt_dlp_fallback}
-                    onChange={(v) =>
-                      patch((d) => {
-                        d.quality_changer.yt_dlp_fallback = v;
-                        return d;
-                      })
-                    }
-                  />
                 }
               />
             </Card>
@@ -1005,23 +1085,6 @@ export function SettingsPage() {
                   />
                 }
               />
-
-              <SettingRow
-                title="Show romanized lyrics (Romaji)"
-                description="Display Latin pronunciation beneath Japanese, Korean, Chinese, and other non-Latin lyrics."
-                control={
-                  <Toggle
-                    label="Show romanized lyrics"
-                    checked={config.synced_lyrics.show_romanization}
-                    onChange={(v) =>
-                      patch((d) => {
-                        d.synced_lyrics.show_romanization = v;
-                        return d;
-                      })
-                    }
-                  />
-                }
-              />
             </Card>
 
             {/* SponsorBlock */}
@@ -1099,23 +1162,6 @@ export function SettingsPage() {
               />
 
               <SettingRow
-                title="Auto-reconnect to Discord"
-                description="Retry connecting every 5 seconds when Discord restarts."
-                control={
-                  <Toggle
-                    label="Auto-reconnect to Discord"
-                    checked={config.discord.auto_reconnect}
-                    onChange={(v) =>
-                      patch((d) => {
-                        d.discord.auto_reconnect = v;
-                        return d;
-                      })
-                    }
-                  />
-                }
-              />
-
-              <SettingRow
                 title="Status display text"
                 description="Choose what appears in your Discord member list status."
                 control={
@@ -1155,7 +1201,7 @@ export function SettingsPage() {
 
               <SettingRow
                 title="Show listen button"
-                description="Include a YouTube Music link button on your activity (visible to others viewing your profile)."
+                description="Include a Listen on Bragi link button on your activity (visible to others viewing your profile)."
                 control={
                   <Toggle
                     label="Show listen button"
@@ -1224,9 +1270,91 @@ export function SettingsPage() {
                 control={<Mono tone="secondary">v0.1.0</Mono>}
               />
               <SettingRow
-                title="Privacy protection"
-                description="Blocks tracking requests, strips share parameters, and hides SponsorBlock queries with hash prefixes."
-                control={<Mono tone="secondary">Always on</Mono>}
+                title="Updates"
+                description={
+                  updateStatus === 'checking'
+                    ? 'Checking GitHub Releases for updates...'
+                    : updateStatus === 'available' && availableUpdate?.version
+                      ? `Version v${availableUpdate.version} is available and verified.`
+                      : updateStatus === 'downloading'
+                        ? updateProgress?.total && updateProgress.total > 0
+                          ? `Downloading update (${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}%)...`
+                          : 'Downloading and installing update...'
+                        : updateStatus === 'up-to-date'
+                          ? 'Bragi is up to date.'
+                          : updateStatus === 'error' && updateError
+                            ? updateError
+                            : 'Signed automatic updates via GitHub Releases.'
+                }
+                control={
+                  <div className="flex items-center gap-2">
+                    {updateStatus === 'available' && availableUpdate?.version ? (
+                      <>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void installAppUpdate()}
+                        >
+                          <Download size={14} strokeWidth={1.75} />
+                          Install v{availableUpdate.version}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => void checkForAppUpdate()}
+                        >
+                          Recheck
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={updateStatus === 'checking' || updateStatus === 'downloading'}
+                        onClick={() => void checkForAppUpdate()}
+                      >
+                        <RefreshCw
+                          size={14}
+                          strokeWidth={1.75}
+                          className={
+                            updateStatus === 'checking' || updateStatus === 'downloading'
+                              ? 'animate-spin'
+                              : ''
+                          }
+                        />
+                        {updateStatus === 'checking'
+                          ? 'Checking...'
+                          : updateStatus === 'downloading'
+                            ? 'Installing...'
+                            : 'Check for updates'}
+                      </Button>
+                    )}
+                  </div>
+                }
+              />
+              <SettingRow
+                title="Support Bragi"
+                description="Open source on GitHub — star the repository to support development."
+                control={
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void openUrl(BRAGI_WEBSITE_URL).catch(() => {})}
+                    >
+                      <Globe size={14} strokeWidth={1.75} />
+                      Website
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void openUrl(BRAGI_GITHUB_URL).catch(() => {})}
+                    >
+                      <Star size={14} strokeWidth={1.75} />
+                      Star on GitHub
+                    </Button>
+                  </div>
+                }
               />
               <SettingRow
                 title="Keyboard shortcuts"
@@ -1236,7 +1364,9 @@ export function SettingsPage() {
                     <Kbd>Ctrl K</Kbd>
                     <Kbd>Ctrl ,</Kbd>
                     <Kbd>Ctrl B</Kbd>
-                    <Kbd>Ctrl +/-/0</Kbd>
+                    <Kbd>Ctrl =</Kbd>
+                    <Kbd>Ctrl -</Kbd>
+                    <Kbd>Ctrl 0</Kbd>
                   </div>
                 }
               />

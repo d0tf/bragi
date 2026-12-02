@@ -9,7 +9,7 @@ pub use ambient::{
 };
 pub use browse::{
     build_like_request_body, fetch_home_shelves, fetch_library, fetch_radio_up_next,
-    get_collection, search_collections, search_tracks, set_track_like,
+    fetch_track_metadata, get_collection, search_collections, search_tracks, set_track_like,
 };
 pub use parsers::{
     clean_ytm_track_subtitle, dedupe_artist_tracks, extract_next_radio_tracks,

@@ -28,7 +28,7 @@ import {
   matchesShortcut,
   resolvePlaybackShortcuts,
 } from '@/lib/shortcuts';
-import { cleanArtistName, formatTime } from '@/lib/tauri';
+import { cleanArtistName, formatTime, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import { useSeekScrubber } from '@/lib/useSeekScrubber';
 import { useAppStore } from '@/stores/appStore';
 import type { QualityPreference } from '@/types/bragi';
@@ -359,6 +359,7 @@ export function PlayerBar() {
             <div className="min-w-0 flex items-center gap-3 text-left">
               <MediaCover
                 src={track.thumbnail_url}
+                fallbackSrc={trackThumbnailFallbackUrl(track.video_id)}
                 alt={track.title}
                 iconSize={18}
                 loading="eager"

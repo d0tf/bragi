@@ -244,3 +244,10 @@ pub struct LibraryData {
     pub local_recent: Vec<TrackItem>,
     pub sync_notice: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeepLinkTarget {
+    /// One of `"track"`, `"playlist"`, `"album"`, `"artist"`.
+    pub kind: String,
+    pub id: String,
+}

@@ -26,7 +26,12 @@ import {
 import { AsciiField } from '@/components/ui/AsciiField';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { buildCleanTrackShareUrl } from '@/lib/share';
-import { cleanArtistName, formatTime, upgradeArtworkUrl } from '@/lib/tauri';
+import {
+  cleanArtistName,
+  formatTime,
+  trackThumbnailFallbackUrl,
+  upgradeArtworkUrl,
+} from '@/lib/tauri';
 import { useSeekScrubber } from '@/lib/useSeekScrubber';
 import { useAppStore, type StageMode } from '@/stores/appStore';
 import type { LyricsProviderId } from '@/types/bragi';
@@ -559,7 +564,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
           >
             <MediaCover
               src={highResCover}
-              fallbackSrc={track.thumbnail_url}
+              fallbackSrc={[track.thumbnail_url, trackThumbnailFallbackUrl(track.video_id)]}
               alt={track.title}
               iconSize={isCover ? 64 : 48}
               loading="eager"

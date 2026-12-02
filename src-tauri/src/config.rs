@@ -298,6 +298,10 @@ impl Default for SponsorBlockConfig {
     }
 }
 
+fn default_false() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncedLyricsConfig {
@@ -307,6 +311,8 @@ pub struct SyncedLyricsConfig {
     pub show_inexact: bool,
     pub ambient_backdrop: bool,
     pub show_romanization: bool,
+    #[serde(default = "default_false")]
+    pub romanization_default_applied: bool,
 }
 
 impl Default for SyncedLyricsConfig {
@@ -318,6 +324,7 @@ impl Default for SyncedLyricsConfig {
             show_inexact: true,
             ambient_backdrop: false,
             show_romanization: true,
+            romanization_default_applied: true,
         }
     }
 }
@@ -493,12 +500,25 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn load_from_file(path: &Path) -> Self {
+        let mut migrated_romanization = false;
         let mut cfg = match std::fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
             Err(_) => Self::default(),
         };
         // Do Not Track privacy protections are always active by default and cannot be disabled.
         cfg.do_not_track = DoNotTrackConfig::default();
+        // Sensible defaults removed from Settings UI are always active.
+        cfg.general.auto_discover_radio = true;
+        cfg.precise_volume.arrows_shortcut = true;
+        cfg.quality_changer.yt_dlp_fallback = true;
+        cfg.discord.auto_reconnect = true;
+        // One-time upgrade for pre-existing configs saved when Romaji defaulted to off in Settings.
+        // Once migrated, toggling Romaji in LyricsToolbar still persists cleanly across restarts.
+        if !cfg.synced_lyrics.romanization_default_applied {
+            cfg.synced_lyrics.show_romanization = true;
+            cfg.synced_lyrics.romanization_default_applied = true;
+            migrated_romanization = true;
+        }
         cfg.general.audio_output_device =
             normalize_audio_output_device(cfg.general.audio_output_device);
         if crate::ytm::validate_yt_dlp_path(&cfg.quality_changer.yt_dlp_path).is_err() {
@@ -514,6 +534,9 @@ impl AppConfig {
                 "Ignoring invalid persisted SponsorBlock URL in config; resetting to default"
             );
             cfg.sponsorblock.api_url = SponsorBlockConfig::default().api_url;
+        }
+        if migrated_romanization && path.exists() {
+            let _ = cfg.save_to_file(path);
         }
         cfg
     }
@@ -725,6 +748,43 @@ mod tests {
             loaded_padded.general.audio_output_device.as_deref(),
             Some("Speakers (USB DAC)")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_file_enforces_always_on_defaults_and_migrates_legacy_romanization_once() {
+        let dir = make_temp_dir("always-on-defaults");
+        let cfg_path = dir.join("config.json");
+
+        // Legacy config saved before Romaji defaulted to on (missing `romanization_default_applied`)
+        let legacy_json = r#"{
+            "general": { "auto_discover_radio": false },
+            "precise_volume": { "arrows_shortcut": false },
+            "quality_changer": { "yt_dlp_fallback": false },
+            "discord": { "auto_reconnect": false },
+            "synced_lyrics": { "show_romanization": false }
+        }"#;
+        atomic_write_file(&cfg_path, legacy_json.as_bytes()).expect("write legacy config");
+
+        let loaded = AppConfig::load_from_file(&cfg_path);
+        assert!(loaded.general.auto_discover_radio);
+        assert!(loaded.precise_volume.arrows_shortcut);
+        assert!(loaded.quality_changer.yt_dlp_fallback);
+        assert!(loaded.discord.auto_reconnect);
+        assert!(loaded.synced_lyrics.show_romanization);
+        assert!(loaded.synced_lyrics.romanization_default_applied);
+
+        // Once migrated, explicitly turning Romaji off in LyricsToolbar persists across reloads.
+        let mut user_disabled = loaded;
+        user_disabled.synced_lyrics.show_romanization = false;
+        user_disabled
+            .save_to_file(&cfg_path)
+            .expect("save user-disabled romanization");
+
+        let reloaded = AppConfig::load_from_file(&cfg_path);
+        assert!(!reloaded.synced_lyrics.show_romanization);
+        assert!(reloaded.synced_lyrics.romanization_default_applied);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

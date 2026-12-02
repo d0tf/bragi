@@ -12,7 +12,7 @@ use crate::audio::cache::AudioCache;
 use crate::audio::engine::{AudioEngineHandle, AudioEvent};
 use crate::auth::{AuthManager, SecureCacheStorage};
 use crate::config::AppConfig;
-use crate::models::{PlayerStateSnapshot, TrackItem};
+use crate::models::{DeepLinkTarget, PlayerStateSnapshot, TrackItem};
 use crate::plugins::discord::DiscordHandle;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::LyricsService;
@@ -27,6 +27,82 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_deep_link::DeepLinkExt;
+
+/// Parse and strictly validate a `bragi://play?...` deep-link URI matching `landing-page/js/listen.js`.
+/// Accepted query keys (priority order, first present key decides): `v`, `list`, `browse`, `channel`.
+/// Rejects any other scheme, host, or invalid YouTube ID and ignores all extra tracking parameters.
+pub fn parse_bragi_deep_link(raw: &str) -> Option<DeepLinkTarget> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("bragi") {
+        return None;
+    }
+    let host_ok = parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("play"));
+    let path_ok =
+        parsed.host_str().is_none() && parsed.path().trim_matches('/').eq_ignore_ascii_case("play");
+    if !host_ok && !path_ok {
+        return None;
+    }
+
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    for key in ["v", "list", "browse", "channel"] {
+        let Some((_, raw_val)) = pairs.iter().find(|(k, _)| k == key) else {
+            continue;
+        };
+        let id = raw_val.trim();
+        if !ytm::is_valid_youtube_id(id) {
+            return None;
+        }
+        return match key {
+            "v" => Some(DeepLinkTarget {
+                kind: "track".into(),
+                id: id.to_string(),
+            }),
+            "list" => {
+                if id.starts_with("OLAK5uy_") {
+                    Some(DeepLinkTarget {
+                        kind: "album".into(),
+                        id: id.to_string(),
+                    })
+                } else {
+                    let clean_id = id
+                        .strip_prefix("VL")
+                        .filter(|rest| !rest.is_empty())
+                        .unwrap_or(id);
+                    Some(DeepLinkTarget {
+                        kind: "playlist".into(),
+                        id: clean_id.to_string(),
+                    })
+                }
+            }
+            "browse" => Some(DeepLinkTarget {
+                kind: "album".into(),
+                id: id.to_string(),
+            }),
+            "channel" => Some(DeepLinkTarget {
+                kind: "artist".into(),
+                id: id.to_string(),
+            }),
+            _ => None,
+        };
+    }
+
+    None
+}
+
+fn dispatch_deep_link_target(app: &tauri::AppHandle, target: DeepLinkTarget) {
+    if let Some(state) = app.try_state::<SharedAppState>() {
+        *state.pending_deep_link.lock() = Some(target);
+    }
+    platform::windows::show_or_recreate_main_window(app);
+    let _ = app.emit("bragi:deep-link", ());
+}
 
 fn parse_byte_range(header: Option<&str>, total_len: u64) -> (u64, u64) {
     const MAX_CHUNK: u64 = 2_097_152; // 2 MiB per HTTP range slice (fewer upstream round-trips)
@@ -250,6 +326,8 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             platform::windows::show_or_recreate_main_window(app);
         }))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -475,6 +553,7 @@ pub fn run() {
                 window_parked_in_tray: AtomicBool::new(false),
                 saved_window_geometry: Mutex::new(None),
                 next_prefetch: Mutex::new(NextTrackPrefetchState::default()),
+                pending_deep_link: Mutex::new(None),
             });
 
             *shared_state_cell.lock() = Some(state.clone());
@@ -508,6 +587,43 @@ pub fn run() {
             }
             if started_minimized {
                 platform::windows::send_startup_window_to_tray(app.handle(), &state);
+            }
+
+            // Register `bragi://` deep-link scheme & wire cold-start + running-instance handling.
+            #[cfg(desktop)]
+            {
+                if let Err(err) = app.deep_link().register_all() {
+                    tracing::warn!("Could not register bragi:// deep-link scheme at runtime: {err}");
+                }
+
+                let initial_target = app
+                    .deep_link()
+                    .get_current()
+                    .ok()
+                    .flatten()
+                    .and_then(|urls| {
+                        urls.into_iter()
+                            .find_map(|u| parse_bragi_deep_link(u.as_str()))
+                    })
+                    .or_else(|| {
+                        std::env::args()
+                            .skip(1)
+                            .find_map(|arg| parse_bragi_deep_link(&arg))
+                    });
+                if let Some(target) = initial_target {
+                    *state.pending_deep_link.lock() = Some(target);
+                }
+
+                let app_deep_link = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    if let Some(target) = event
+                        .urls()
+                        .into_iter()
+                        .find_map(|u| parse_bragi_deep_link(u.as_str()))
+                    {
+                        dispatch_deep_link_target(&app_deep_link, target);
+                    }
+                });
             }
 
             // Silently check cached Google OAuth session on startup & resolve real profile
@@ -564,6 +680,10 @@ pub fn run() {
             commands::sanitize_share_url,
             commands::get_audio_cache_stats,
             commands::clear_audio_cache,
+            commands::take_pending_deep_link,
+            commands::resolve_track_metadata,
+            commands::check_for_update,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Bragi")
@@ -733,5 +853,70 @@ mod tests {
         assert!(err.contains("exceeded"), "unexpected error: {err}");
 
         server.abort();
+    }
+
+    #[test]
+    fn parse_bragi_deep_link_validates_all_listen_targets_and_rejects_malformed_uris() {
+        use super::{DeepLinkTarget, parse_bragi_deep_link};
+
+        assert_eq!(
+            parse_bragi_deep_link("bragi://play?v=HBuKgYt4aeM&si=tracker&utm_source=x"),
+            Some(DeepLinkTarget {
+                kind: "track".into(),
+                id: "HBuKgYt4aeM".into(),
+            })
+        );
+        assert_eq!(
+            parse_bragi_deep_link("bragi://play?list=VLPLabc123_XYZ"),
+            Some(DeepLinkTarget {
+                kind: "playlist".into(),
+                id: "PLabc123_XYZ".into(),
+            })
+        );
+        assert_eq!(
+            parse_bragi_deep_link("bragi://play?list=OLAK5uy_n8cQcZ6OIsB"),
+            Some(DeepLinkTarget {
+                kind: "album".into(),
+                id: "OLAK5uy_n8cQcZ6OIsB".into(),
+            })
+        );
+        assert_eq!(
+            parse_bragi_deep_link("bragi://play?browse=MPREb_n8cQcZ6OIsB"),
+            Some(DeepLinkTarget {
+                kind: "album".into(),
+                id: "MPREb_n8cQcZ6OIsB".into(),
+            })
+        );
+        assert_eq!(
+            parse_bragi_deep_link("bragi://play?channel=UCC_OGcKdYY-aWFvVMFVGbzw"),
+            Some(DeepLinkTarget {
+                kind: "artist".into(),
+                id: "UCC_OGcKdYY-aWFvVMFVGbzw".into(),
+            })
+        );
+
+        // Priority key present with invalid ID must fail rather than falling through
+        assert_eq!(
+            parse_bragi_deep_link("bragi://play?v=../evil&list=PLabc123"),
+            None
+        );
+
+        // Disallowed schemes, hosts, and empty/malformed IDs
+        let rejected = [
+            "https://bragi.teamtom.club/listen?v=HBuKgYt4aeM",
+            "javascript:alert(1)",
+            "bragi://settings?v=HBuKgYt4aeM",
+            "bragi://play",
+            "bragi://play?v=",
+            "bragi://play?v=bad/id",
+            "bragi://play?unknown=HBuKgYt4aeM",
+        ];
+        for raw in rejected {
+            assert_eq!(
+                parse_bragi_deep_link(raw),
+                None,
+                "expected deep link to be rejected: {raw}"
+            );
+        }
     }
 }

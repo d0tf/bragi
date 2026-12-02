@@ -913,6 +913,35 @@ pub async fn search_tracks(rp: &RustyPipe, query: &str) -> Result<Vec<TrackItem>
     Ok(res.items.items.iter().map(map_rp_track).collect())
 }
 
+/// Resolve full track metadata (`title`, `artist`, `album`, `duration`, `thumbnail_url`)
+/// for a validated YouTube video ID (used by `bragi://play?v={id}` deep links).
+/// Falls back to a minimal playable `TrackItem` if upstream metadata times out or fails.
+pub async fn fetch_track_metadata(rp: &RustyPipe, video_id: &str) -> Result<TrackItem, String> {
+    if !is_valid_youtube_id(video_id) {
+        return Err("Invalid YouTube video ID".into());
+    }
+    let q = rp.query();
+    if let Ok(Ok(details)) = timeout(Duration::from_secs(6), q.music_details(video_id)).await {
+        let mut item = map_rp_track(&details.track);
+        if item.video_id.is_empty() {
+            item.video_id = video_id.to_string();
+        }
+        if !item.title.trim().is_empty() {
+            return Ok(item);
+        }
+    }
+    Ok(TrackItem {
+        video_id: video_id.to_string(),
+        title: "YouTube Music Track".into(),
+        artist: "YouTube Music".into(),
+        artist_id: None,
+        album: None,
+        album_id: None,
+        duration_secs: 0,
+        thumbnail_url: format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"),
+    })
+}
+
 pub async fn search_collections(rp: &RustyPipe, query: &str) -> Result<Vec<ShelfItem>, String> {
     let q = rp.query();
     let (artists_res, albums_res, playlists_res) = tokio::join!(

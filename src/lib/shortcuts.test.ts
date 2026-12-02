@@ -8,6 +8,7 @@ import {
   isEditableEventTarget,
   isReservedShortcut,
   isShortcutCaptureActive,
+  isValidGlobalShortcut,
   keyboardEventToShortcut,
   matchesShortcut,
   normalizeShortcut,
@@ -186,6 +187,24 @@ describe('shortcuts', () => {
       expect(formatShortcutLabel('Space')).toBe('Space');
       expect(formatShortcutLabel('')).toBe('Unassigned');
       expect(formatShortcutLabel('   ')).toBe('Unassigned');
+    });
+  });
+
+  describe('isValidGlobalShortcut', () => {
+    it('requires a modifier key or function key for system-wide global hotkeys', () => {
+      expect(isValidGlobalShortcut('Ctrl+Alt+ArrowUp')).toBe(true);
+      expect(isValidGlobalShortcut('Ctrl+Alt+ArrowDown')).toBe(true);
+      expect(isValidGlobalShortcut('Alt+F9')).toBe(true);
+      expect(isValidGlobalShortcut('Shift+M')).toBe(true);
+      expect(isValidGlobalShortcut('F8')).toBe(true);
+      expect(isValidGlobalShortcut('F12')).toBe(true);
+
+      expect(isValidGlobalShortcut('')).toBe(false);
+      expect(isValidGlobalShortcut('   ')).toBe(false);
+      expect(isValidGlobalShortcut('A')).toBe(false);
+      expect(isValidGlobalShortcut('Space')).toBe(false);
+      expect(isValidGlobalShortcut('ArrowUp')).toBe(false);
+      expect(isValidGlobalShortcut('Escape')).toBe(false);
     });
   });
 

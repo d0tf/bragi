@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { bragiApi, buildAmbientVideoUrl } from '@/lib/tauri';
+import { bragiApi, buildAmbientVideoUrl, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import type { AmbientVideoInfo } from '@/types/bragi';
 
 export interface AmbientBackdropProps {
@@ -26,6 +26,7 @@ export function AmbientBackdrop({
   const videoRef = useRef<HTMLVideoElement>(null);
   const [ambientVideo, setAmbientVideo] = useState<AmbientVideoInfo | null>(null);
   const [ambientVideoReady, setAmbientVideoReady] = useState(false);
+  const [coverFailed, setCoverFailed] = useState(false);
   const videoReqSeq = useRef(0);
   const latestPosRef = useRef(0);
   const prevAudioPosRef = useRef(0);
@@ -33,6 +34,10 @@ export function AmbientBackdrop({
   const initialSeekDoneRef = useRef(false);
 
   latestPosRef.current = positionSecs;
+
+  useEffect(() => {
+    setCoverFailed(false);
+  }, [highResCover]);
 
   // Resolve lightweight muted ambient music video while stage is rendered & backdrop toggle is ON
   useEffect(() => {
@@ -140,10 +145,19 @@ export function AmbientBackdrop({
     >
       {ambientEnabled && (
         <>
-          {highResCover && (
+          {(highResCover || trackThumbnailFallbackUrl(track.video_id)) && !coverFailed && (
             <img
-              src={highResCover}
+              src={highResCover || trackThumbnailFallbackUrl(track.video_id)}
               alt=""
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                const fallback = trackThumbnailFallbackUrl(track.video_id);
+                if (fallback && e.currentTarget.src !== fallback) {
+                  e.currentTarget.src = fallback;
+                } else {
+                  setCoverFailed(true);
+                }
+              }}
               className={`absolute inset-0 w-full h-full object-cover scale-110 blur-3xl transition-opacity duration-500 ${
                 isCover ? 'bragi-stage-art-glow' : 'bragi-stage-art-glow-lyrics'
               }`}

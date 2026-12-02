@@ -312,6 +312,7 @@ export function TitleBar() {
               <img
                 src={auth.avatar_url}
                 alt={auth.account_name ?? 'Account'}
+                referrerPolicy="no-referrer"
                 className="h-5 w-5 rounded-full object-cover shrink-0"
               />
             ) : (
