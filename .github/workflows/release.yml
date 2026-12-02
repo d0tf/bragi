@@ -133,7 +133,7 @@ jobs:
           releaseDraft: false
           prerelease: false
 
-      - name: Generate & upload SHA256SUMS.txt
+      - name: Upload stable Bragi-setup.exe alias & SHA256SUMS.txt
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -164,6 +164,14 @@ jobs:
           if ($files.Count -eq 0) {
             Write-Error "No built Windows installer artifacts found for SHA256SUMS.txt."
             exit 1
+          }
+          $nsisExe = $files | Where-Object { $_.Extension -ieq '.exe' } | Select-Object -First 1
+          if ($nsisExe) {
+            $aliasPath = Join-Path (Get-Location) "Bragi-setup.exe"
+            Copy-Item -LiteralPath $nsisExe.FullName -Destination $aliasPath -Force
+            gh release upload $env:RELEASE_TAG $aliasPath --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $files = @($files) + @(Get-Item -LiteralPath $aliasPath) | Sort-Object -Property Name -Unique
           }
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

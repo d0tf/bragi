@@ -1583,3 +1583,11 @@ test('main.js auto-opens targeted <details> on initial hash, hashchange, and rep
     assert.equal(page.getEl('faq-privacy').open, true, 'repeat click on #faq-privacy link should re-open');
   }
 });
+
+test('index.html Windows download CTAs point directly to the stable latest Bragi-setup.exe asset', () => {
+  const indexHtml = readFileSync(join(ROOT, 'index.html'), 'utf8');
+  const directUrl = 'https://github.com/d0tf/bragi/releases/latest/download/Bragi-setup.exe';
+  const matches = indexHtml.split(directUrl).length - 1;
+  assert.equal(matches, 5, `Expected 5 direct Bragi-setup.exe links (JSON-LD + 2 primary CTAs + 2 Windows menu items), found ${matches}`);
+  assert.match(indexHtml, /href="https:\/\/github\.com\/d0tf\/bragi\/releases"/);
+});
