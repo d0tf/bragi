@@ -19,9 +19,10 @@ landing-page/
 ├── vercel.json           # clean URLs, cache + security headers (CSP)
 ├── .vercelignore         # keeps README.md and scripts/ out of the deploy
 └── scripts/
-    ├── set-domain.mjs    # point every absolute URL at your domain
+    ├── set-domain.mjs      # point every absolute URL at your domain
     ├── prerender-ascii.mjs # write the aurora's first frame into index, 404 and listen pages
-    └── check-csp.mjs     # keep the CSP hash in sync with the inline <head> script
+    ├── check-csp.mjs       # keep the CSP hash in sync with the inline <head> script
+    └── verify.test.mjs     # zero-dependency node:test suite (run via `node --test`)
 ```
 
 ## Run locally
@@ -69,8 +70,8 @@ The absolute URLs (canonical, Open Graph, JSON-LD, robots, sitemap) point at `ht
   - **Clean links**: every other param (`si`, `feature`, `pp`, `utm_*`, …) is dropped, including from the address bar (`history.replaceState`). It is never forwarded.
   - **Share button**: matches the app's Share action. It shares the clean, tracker-free `/listen` link (falling back to `https://bragi.teamtom.club/listen` on non-HTTP origins): on touch devices through the native share sheet, otherwise by copying it to the clipboard, with a "Link copied" confirmation.
   - **Rendering**: nothing from the URL or from oEmbed is written as HTML. Only `textContent`, `href` and `src` are used.
-  - **Track data**: the title and artist come from YouTube oEmbed with a 2.5 s timeout. If it fails or times out, the title falls back to "YouTube Music Track".
-  - **Artwork**: from `i.ytimg.com`, with a rune placeholder when the image is missing.
+  - **Track data**: the title and artist come from YouTube oEmbed with a 2.5 s timeout. If it fails, times out, or looks unsafe, the title falls back to "YouTube Music Track" and the thumbnail stays hidden (fail-closed).
+  - **Artwork**: from `i.ytimg.com`, revealed only after oEmbed passes validation, with a rune placeholder when missing or blocked.
   - **CSP**: these two hosts are why the CSP allows `img-src https://i.ytimg.com` and `connect-src https://www.youtube.com`.
   - **Not indexed**: `X-Robots-Tag: noindex, nofollow, noarchive` (vercel.json) plus the matching robots meta tag. It is not in the sitemap. Never add `Disallow: /listen` to robots.txt, or crawlers can't see the noindex. Open Graph previews (Discord, WhatsApp, X) still work.
   - **Abuse model**: anyone can craft a `/listen` link, so the page is built so it can't be turned into a scam or redirect.
@@ -82,6 +83,6 @@ The absolute URLs (canonical, Open Graph, JSON-LD, robots, sitemap) point at `ht
 - **Images**: every `<img>` has `width`/`height`, `srcset` and `loading="lazy"`. New variants were made with ffmpeg, for example:
   `ffmpeg -i src.webp -vf "scale=800:-2:flags=lanczos" -c:v libwebp -quality 78 -compression_level 6 out-800.webp`
   (add `,format=yuva420p` to the filter for layers that need transparency).
-- **Footer art**: `images/footer/fjord-{768,1280,1672}.webp` come from the master `bragi-design/images/Crimson Cloak Over the Silent Fjord.png` (1672×941). They are encoded with [sharp](https://sharp.pixelplumbing.com/) at WebP quality 90 with `smartSubsample` (sharp YUV), so the saturated reds stay crisp. Avoid plain ffmpeg 4:2:0 at low quality for this image, because it smears the reds. For example:
+- **Footer art**: `images/footer/fjord-{768,1280,1672}.webp` are encoded from the 1672×941 master artwork with [sharp](https://sharp.pixelplumbing.com/) at WebP quality 90 with `smartSubsample` (sharp YUV), so the saturated reds stay crisp. Avoid plain ffmpeg 4:2:0 at low quality for this image, because it smears the reds. For example:
   `sharp(src).resize({ width: 1280, kernel: 'lanczos3' }).webp({ quality: 90, smartSubsample: true, effort: 6, preset: 'photo' })`
 - **Performance budget**: Lighthouse 12 scored 99–100 in every category on mobile and desktop. Keep new scripts `defer`red and new images lazy with explicit dimensions.

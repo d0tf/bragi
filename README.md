@@ -49,8 +49,8 @@ Bragi plays YouTube Music in a native window instead of a browser tab. Audio is 
 - Session cookies are stored in **Windows Credential Manager**, not in plain files.
 - Bragi sends no YouTube telemetry pings. It removes ad data from responses, strips tracking parameters from links, and sends `DNT` / `Sec-GPC` headers.
 
-### Optional extras
-- **SponsorBlock**: skips non-music sections, intros, outros, sponsor segments and similar segments. Segments are shown on the seekbar, and an **Undo** button appears after each skip. Lookups send only a 4-character hash prefix of the video ID.
+### Extras and integrations
+- **SponsorBlock** (on by default): skips non-music sections, intros, outros, sponsor segments and similar segments. Segments are shown on the seekbar, and an **Undo** button appears after each skip. Lookups send only a 4-character hash prefix of the video ID.
 - **Discord Rich Presence** (off by default): shows the track as "Listening to", with artwork, timestamps and a **Listen on Bragi** button. It clears after 10 minutes paused.
 - **Precise volume**: adjustable volume step, mouse wheel over the player bar, arrow keys, and optional global hotkeys.
 
@@ -92,8 +92,11 @@ pnpm tauri dev
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
+pnpm typecheck
 pnpm test
 pnpm build
+node landing-page/scripts/check-csp.mjs
+node --test landing-page/scripts/verify.test.mjs
 pnpm tauri build
 ```
 
@@ -103,6 +106,7 @@ pnpm tauri build
 - [DESIGN.md](DESIGN.md): colors, typography and motion guidelines
 - [AGENTS.md](AGENTS.md): quick reference for contributors and AI coding agents
 - [CONTRIBUTING.md](CONTRIBUTING.md): local setup, checks and release process
+- [landing-page/README.md](landing-page/README.md): static marketing site, `/listen` share page, CSP and Vercel deploy notes
 
 ## License
 
