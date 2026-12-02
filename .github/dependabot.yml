@@ -4,17 +4,51 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 2
     commit-message:
       prefix: "chore(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    ignore:
+      - dependency-name: "tauri-apps/tauri-action"
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:
       interval: weekly
+    open-pull-requests-limit: 2
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      rust-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: "sha1"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "sha2"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "parking_lot"
+        update-types: ["version-update:semver-major"]
+
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 2
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      frontend-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "lucide-react"
+        update-types: ["version-update:semver-major"]
