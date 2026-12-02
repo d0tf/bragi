@@ -232,6 +232,7 @@ export function AuthModal() {
                   <img
                     src={auth.avatar_url}
                     alt={auth.account_name ?? 'Account'}
+                    referrerPolicy="no-referrer"
                     className="h-10 w-10 rounded-full object-cover shrink-0 bragi-surface"
                   />
                 ) : (

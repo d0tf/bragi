@@ -609,10 +609,6 @@ fn open_active_decoder(
         hint.with_extension("webm");
     } else if stream.mime_type.contains("mp4") {
         hint.with_extension("m4a");
-    } else if stream.mime_type.contains("ogg") {
-        hint.with_extension("ogg");
-    } else if stream.mime_type.contains("mpeg") || stream.mime_type.contains("mp3") {
-        hint.with_extension("mp3");
     }
 
     let mut format = match symphonia::default::get_probe().probe(

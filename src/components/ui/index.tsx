@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import { ChevronDown, GripVertical, Music, Pause, Play, Search, X } from 'lucide-react';
 import { formatTime } from '@/lib/tauri';
@@ -910,12 +910,43 @@ NowPlayingBars.displayName = 'NowPlayingBars';
 
 export interface MediaCoverProps {
   src?: string | null;
-  fallbackSrc?: string | null;
+  fallbackSrc?: string | readonly (string | null | undefined)[] | null;
   alt: string;
   className?: string;
   imgClassName?: string;
   iconSize?: number;
   loading?: 'lazy' | 'eager';
+}
+
+const GOOGLE_ARTWORK_CDN_RE = /^https:\/\/[^/]*(?:googleusercontent\.com|ggpht\.com)\//i;
+
+function extractHostname(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function buildMediaCandidates(
+  src?: string | null,
+  fallbackSrc?: string | readonly (string | null | undefined)[] | null,
+): string[] {
+  const rawList: (string | null | undefined)[] = [src];
+  if (Array.isArray(fallbackSrc)) {
+    rawList.push(...fallbackSrc);
+  } else if (typeof fallbackSrc === 'string') {
+    rawList.push(fallbackSrc);
+  }
+
+  const out: string[] = [];
+  for (const item of rawList) {
+    const clean = item?.trim() ?? '';
+    if (clean && !out.includes(clean)) {
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 export function MediaCover({
@@ -927,22 +958,36 @@ export function MediaCover({
   iconSize = 18,
   loading = 'lazy',
 }: MediaCoverProps) {
-  const [stage, setStage] = useState<'primary' | 'fallback' | 'failed'>('primary');
+  const candidates = buildMediaCandidates(src, fallbackSrc);
+  const candidatesKey = candidates.join('\n');
+
+  const [candidateIdx, setCandidateIdx] = useState(0);
+  const [retryAttempt, setRetryAttempt] = useState(0);
+  const [waitingRetry, setWaitingRetry] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    setStage('primary');
-  }, [src, fallbackSrc]);
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setCandidateIdx(0);
+    setRetryAttempt(0);
+    setWaitingRetry(false);
+    setFailed(false);
 
-  const primarySrc = src?.trim() ?? '';
-  const altSrc = fallbackSrc?.trim() ?? '';
-  const activeSrc =
-    stage === 'primary'
-      ? primarySrc || altSrc
-      : stage === 'fallback'
-        ? altSrc
-        : '';
+    return () => {
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [candidatesKey]);
 
-  if (!activeSrc || stage === 'failed') {
+  const activeSrc = candidates[candidateIdx] ?? '';
+
+  if (!activeSrc || failed) {
     return (
       <div
         aria-label={alt}
@@ -956,18 +1001,59 @@ export function MediaCover({
     );
   }
 
+  if (waitingRetry) {
+    return (
+      <div
+        aria-label={alt}
+        className={clsx('bg-bg-raised', className)}
+      />
+    );
+  }
+
+  const handleError = () => {
+    const isGoogleCdn = GOOGLE_ARTWORK_CDN_RE.test(activeSrc);
+    const activeHost = extractHostname(activeSrc);
+    const hasCrossHostFallback = candidates
+      .slice(candidateIdx + 1)
+      .some((u) => extractHostname(u) !== activeHost);
+
+    // Google's artwork CDN occasionally returns transient HTTP 429 on bursts.
+    // Retry with jittered backoff before falling back (1 fast retry when a cross-CDN
+    // fallback like i.ytimg.com exists, 2 retries for albums/artists/playlists).
+    const maxRetries = isGoogleCdn ? (hasCrossHostFallback ? 1 : 2) : 0;
+
+    if (retryAttempt < maxRetries) {
+      const baseMs = retryAttempt === 0 ? 450 : 1400;
+      const jitterMs = Math.floor(Math.random() * 350);
+      setWaitingRetry(true);
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+      }
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        setRetryAttempt((n) => n + 1);
+        setWaitingRetry(false);
+      }, baseMs + jitterMs);
+      return;
+    }
+
+    if (candidateIdx + 1 < candidates.length) {
+      setCandidateIdx((idx) => idx + 1);
+      setRetryAttempt(0);
+    } else {
+      setFailed(true);
+    }
+  };
+
   return (
     <img
+      key={`${candidateIdx}-${retryAttempt}`}
       src={activeSrc}
       alt={alt}
       loading={loading}
-      onError={() => {
-        if (stage === 'primary' && altSrc && altSrc !== activeSrc) {
-          setStage('fallback');
-        } else {
-          setStage('failed');
-        }
-      }}
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={handleError}
       className={clsx('object-cover bg-bg-raised', className, imgClassName)}
     />
   );
@@ -978,6 +1064,7 @@ export interface MediaCardProps {
   title: string;
   subtitle?: string;
   thumbnailUrl?: string | null;
+  fallbackThumbnailUrl?: string | null;
   playing?: boolean;
   paused?: boolean;
   rounded?: 'square' | 'circle';
@@ -990,6 +1077,7 @@ export function MediaCard({
   title,
   subtitle,
   thumbnailUrl,
+  fallbackThumbnailUrl,
   playing = false,
   paused = false,
   rounded = 'square',
@@ -1007,6 +1095,7 @@ export function MediaCard({
       >
         <MediaCover
           src={thumbnailUrl}
+          fallbackSrc={fallbackThumbnailUrl}
           alt={title}
           iconSize={28}
           className="h-full w-full"
@@ -1107,6 +1196,7 @@ export interface TrackRowProps {
   album?: string | null;
   durationSecs?: number;
   thumbnailUrl?: string | null;
+  fallbackThumbnailUrl?: string | null;
   playing?: boolean;
   paused?: boolean;
   compact?: boolean;
@@ -1125,6 +1215,7 @@ export function TrackRow({
   album,
   durationSecs = 0,
   thumbnailUrl,
+  fallbackThumbnailUrl,
   playing = false,
   paused = false,
   compact = false,
@@ -1171,6 +1262,7 @@ export function TrackRow({
         <div className="relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
           <MediaCover
             src={thumbnailUrl}
+            fallbackSrc={fallbackThumbnailUrl}
             alt={title}
             iconSize={16}
             className="h-full w-full"
@@ -1256,6 +1348,7 @@ export function TrackRow({
       </div>
       <MediaCover
         src={thumbnailUrl}
+        fallbackSrc={fallbackThumbnailUrl}
         alt={title}
         iconSize={15}
         className="h-10 w-10 rounded-sm shrink-0"
@@ -1320,6 +1413,7 @@ export interface QueueItemProps {
   artist: string;
   durationSecs?: number;
   thumbnailUrl?: string | null;
+  fallbackThumbnailUrl?: string | null;
   current?: boolean;
   played?: boolean;
   paused?: boolean;
@@ -1343,6 +1437,7 @@ export function QueueItem({
   artist,
   durationSecs = 0,
   thumbnailUrl,
+  fallbackThumbnailUrl,
   current = false,
   played = false,
   paused = false,
@@ -1410,7 +1505,13 @@ export function QueueItem({
         </span>
       )}
       <div className="pointer-events-none relative h-10 w-10 rounded-sm overflow-hidden bg-bg-raised shrink-0">
-        <MediaCover src={thumbnailUrl} alt={title} iconSize={15} className="h-full w-full" />
+        <MediaCover
+          src={thumbnailUrl}
+          fallbackSrc={fallbackThumbnailUrl}
+          alt={title}
+          iconSize={15}
+          className="h-full w-full"
+        />
         {current && (
           <span className="absolute inset-0 bg-bg-deep/70 flex items-center justify-center">
             <NowPlayingBars paused={paused} />

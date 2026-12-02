@@ -20,7 +20,7 @@ import {
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
 import { filterShelfItems, filterTracksWithIndex, type IndexedTrack } from '@/lib/filter';
-import { cleanArtistName } from '@/lib/tauri';
+import { cleanArtistName, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import {
   useAppStore,
   type LibraryFilter,
@@ -418,6 +418,7 @@ function TrackTableCard({
             album={t.album}
             durationSecs={t.duration_secs}
             thumbnailUrl={t.thumbnail_url}
+            fallbackThumbnailUrl={trackThumbnailFallbackUrl(t.video_id)}
             playing={isCurrent}
             paused={!isPlaying}
             style={{ contentVisibility: 'auto', containIntrinsicSize: '56px' }}

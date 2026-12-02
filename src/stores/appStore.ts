@@ -1,11 +1,18 @@
 import { create } from 'zustand';
 import { listen } from '@tauri-apps/api/event';
-import { bragiApi, cleanArtistName, primaryArtistName, type LibraryData } from '@/lib/tauri';
+import {
+  bragiApi,
+  cleanArtistName,
+  primaryArtistName,
+  trackThumbnailFallbackUrl,
+  type LibraryData,
+} from '@/lib/tauri';
 import type { ShareCollectionKind } from '@/lib/share';
 import type {
   AppConfig,
   AuthState,
   CollectionDetail,
+  DeepLinkTarget,
   EqPreset,
   EqualizerConfig,
   HomeShelf,
@@ -17,7 +24,17 @@ import type {
   ShelfItem,
   SponsorSkipEvent,
   TrackItem,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from '@/types/bragi';
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'error';
 
 export type NavTab = 'home' | 'search' | 'library' | 'equalizer' | 'settings';
 export type StageMode = 'cover' | 'lyrics';
@@ -76,7 +93,14 @@ interface AppStore {
   seekPreviewSecs: number | null;
   contextMenuTarget: ContextMenuTarget | null;
 
+  updateStatus: AppUpdateStatus;
+  availableUpdate: UpdateCheckResult | null;
+  updateProgress: UpdateProgressEvent | null;
+  updateError: string | null;
+
   init: () => Promise<void>;
+  checkForAppUpdate: (opts?: { silent?: boolean }) => Promise<void>;
+  installAppUpdate: () => Promise<void>;
   setSeekPreviewSecs: (secs: number | null) => void;
   setContextMenuTarget: (target: ContextMenuTarget | null) => void;
   copyShareLink: (url: string, label?: string) => Promise<void>;
@@ -108,6 +132,7 @@ interface AppStore {
   openCollection: (id: string, kind: string, force?: boolean) => Promise<void>;
   openArtist: (artistName: string, artistId?: string | null) => Promise<void>;
   closeCollection: () => void;
+  handleDeepLink: (target: DeepLinkTarget) => Promise<void>;
 
   playTrack: (track: TrackItem, queue?: TrackItem[], queueIndex?: number) => Promise<void>;
   loadMoreRadio: () => Promise<void>;
@@ -253,6 +278,7 @@ let shareToastTimer: ReturnType<typeof setTimeout> | null = null;
 let zoomHudTimer: ReturnType<typeof setTimeout> | null = null;
 let sponsorTimer: ReturnType<typeof setTimeout> | null = null;
 let collectionRequestSeq = 0;
+let deepLinkRequestSeq = 0;
 let lyricsRequestSeq = 0;
 let eqUpdateSeq = 0;
 let lastAutoLyricsVideoId: string | null = null;
@@ -336,6 +362,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   sponsorToast: null,
   seekPreviewSecs: null,
   contextMenuTarget: null,
+
+  updateStatus: 'idle',
+  availableUpdate: null,
+  updateProgress: null,
+  updateError: null,
 
   setSeekPreviewSecs: (secs) => set({ seekPreviewSecs: secs }),
   setContextMenuTarget: (target) => set({ contextMenuTarget: target }),
@@ -443,8 +474,128 @@ export const useAppStore = create<AppStore>((set, get) => ({
       sponsorTimer = setTimeout(() => set({ sponsorToast: null }), 5500);
     });
 
+    const drainPendingDeepLink = async () => {
+      if (typeof bragiApi.takePendingDeepLink !== 'function') return;
+      try {
+        const target = await bragiApi.takePendingDeepLink();
+        if (target) {
+          await get().handleDeepLink(target);
+        }
+      } catch {
+        // ignore deep-link drain failures
+      }
+    };
+
+    await listen('bragi:deep-link', () => {
+      void drainPendingDeepLink();
+    });
+
+    await listen<UpdateProgressEvent>('updater:progress', (ev) => {
+      set({ updateProgress: ev.payload });
+    });
+
     void get().loadHome();
     void get().loadLibrary();
+    void drainPendingDeepLink();
+
+    // Non-blocking silent check for signed GitHub Releases updates after startup settles
+    setTimeout(() => {
+      void get().checkForAppUpdate({ silent: true });
+    }, 4000);
+  },
+
+  checkForAppUpdate: async (opts) => {
+    const silent = opts?.silent === true;
+    const currentStatus = get().updateStatus;
+    if (currentStatus === 'checking' || currentStatus === 'downloading') return;
+    if (typeof bragiApi.checkForUpdate !== 'function') return;
+
+    if (!silent) {
+      set({ updateStatus: 'checking', updateError: null });
+    }
+    try {
+      const result = await bragiApi.checkForUpdate();
+      if (result.available && result.version) {
+        set({
+          updateStatus: 'available',
+          availableUpdate: result,
+          updateError: null,
+        });
+      } else if (!silent) {
+        set({
+          updateStatus: 'up-to-date',
+          availableUpdate: null,
+          updateError: null,
+        });
+      }
+    } catch (err) {
+      if (silent) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Could not check for updates.';
+      set({
+        updateStatus: 'error',
+        updateError: msg,
+      });
+    }
+  },
+
+  installAppUpdate: async () => {
+    if (get().updateStatus === 'downloading') return;
+    if (typeof bragiApi.installUpdate !== 'function') return;
+    set({
+      updateStatus: 'downloading',
+      updateProgress: { downloaded: 0, total: null },
+      updateError: null,
+    });
+    try {
+      await bragiApi.installUpdate();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Update installation failed.';
+      set({
+        updateStatus: 'error',
+        updateProgress: null,
+        updateError: msg,
+      });
+    }
+  },
+
+  handleDeepLink: async (target) => {
+    const seq = ++deepLinkRequestSeq;
+    const id = target.id.trim();
+    if (!id) return;
+
+    if (target.kind === 'track') {
+      let track: TrackItem;
+      try {
+        track = await bragiApi.resolveTrackMetadata(id);
+      } catch {
+        track = {
+          video_id: id,
+          title: 'YouTube Music Track',
+          artist: 'YouTube Music',
+          artist_id: null,
+          album: null,
+          album_id: null,
+          duration_secs: 0,
+          thumbnail_url: trackThumbnailFallbackUrl(id),
+        };
+      }
+      if (deepLinkRequestSeq !== seq) return;
+      await get().playTrack(track, [track], 0);
+      return;
+    }
+
+    set({ lyricsOpen: false });
+    await get().openCollection(id, target.kind);
   },
 
   setActiveTab: (tab) => {

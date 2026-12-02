@@ -373,7 +373,7 @@ fn pad_discord_text(text: &str) -> String {
 
 fn build_discord_watch_url(video_id: &str) -> Option<String> {
     if crate::ytm::is_valid_youtube_id(video_id) {
-        Some(format!("https://music.youtube.com/watch?v={video_id}"))
+        Some(format!("https://bragi.teamtom.club/listen?v={video_id}"))
     } else {
         None
     }
@@ -452,7 +452,7 @@ fn send_presence(
 
     if cfg.show_listen_button {
         if let Some(ref url) = watch_url {
-            let buttons = vec![activity::Button::new("Listen on YouTube Music", url)];
+            let buttons = vec![activity::Button::new("Listen on Bragi", url)];
             payload = payload.buttons(buttons);
         }
     }
@@ -504,7 +504,7 @@ mod tests {
     fn discord_url_helpers_reject_invalid_ids_and_non_https_artwork() {
         assert_eq!(
             build_discord_watch_url("dQw4w9WgXcQ").as_deref(),
-            Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+            Some("https://bragi.teamtom.club/listen?v=dQw4w9WgXcQ")
         );
         assert_eq!(build_discord_watch_url("bad&id=1"), None);
         assert_eq!(build_discord_watch_url("../x"), None);

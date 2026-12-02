@@ -17,7 +17,12 @@ import { AsciiField } from '@/components/ui/AsciiField';
 import { filterTracksWithIndex } from '@/lib/filter';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
 import { buildCleanCollectionShareUrl, type ShareCollectionKind } from '@/lib/share';
-import { cleanArtistName, formatCompactCount, upgradeArtworkUrl } from '@/lib/tauri';
+import {
+  cleanArtistName,
+  formatCompactCount,
+  trackThumbnailFallbackUrl,
+  upgradeArtworkUrl,
+} from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { ShelfItem, TrackItem } from '@/types/bragi';
 
@@ -167,7 +172,10 @@ export function CollectionPage() {
         <div className="relative z-10 flex flex-col sm:flex-row items-start sm:items-end gap-6">
           <MediaCover
             src={upgradeArtworkUrl(activeCollection.thumbnail_url, 600)}
-            fallbackSrc={activeCollection.thumbnail_url}
+            fallbackSrc={[
+              activeCollection.thumbnail_url,
+              trackThumbnailFallbackUrl(activeCollection.tracks[0]?.video_id),
+            ]}
             alt={activeCollection.title}
             iconSize={40}
             loading="eager"
@@ -317,6 +325,7 @@ export function CollectionPage() {
                       album={track.album}
                       durationSecs={track.duration_secs}
                       thumbnailUrl={track.thumbnail_url}
+                      fallbackThumbnailUrl={trackThumbnailFallbackUrl(track.video_id)}
                       playing={isCurrent}
                       paused={!isPlaying}
                       showAlbum={hasAlbumsColumn}

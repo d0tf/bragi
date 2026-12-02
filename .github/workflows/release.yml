@@ -85,6 +85,16 @@ jobs:
       - name: Audit Rust dependencies (RustSec)
         run: cargo audit --file src-tauri/Cargo.lock
 
+      - name: Verify landing page CSP and tests
+        shell: pwsh
+        run: |
+          if (Test-Path "landing-page/scripts/check-csp.mjs") {
+            node landing-page/scripts/check-csp.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node --test landing-page/scripts/verify.test.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Run verification tests before bundling
         shell: pwsh
         run: |
@@ -105,18 +115,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRAGI_DISCORD_CLIENT_ID: ${{ vars.BRAGI_DISCORD_CLIENT_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           releaseName: "Bragi ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           releaseBody: |
             ## Bragi Desktop YouTube Music Client (Windows)
 
-            Download either the **NSIS `.exe`** installer or **`.msi`** package below.
+            Download either the **NSIS `.exe`** installer or **`.msi`** package below. Existing installations receive signed automatic updates directly from GitHub Releases.
 
             ### Highlights
             - Pure-Rust VISIONOS-first adaptive Opus & AAC-LC audio engine with 64-bit 10-band parametric Biquad EQ
             - Isolated Ephemeral Sign-In + Cookie Fallback stored securely in Windows Credential Manager (zero full web-wrapper)
             - Synced Karaoke Lyrics (LRClib & YouTube Music, with offline CJK romanization & optional muted ambient MV backdrop), SponsorBlock, Precise Volume, Quality Changer, Discord Rich Presence, and Do Not Track
+          includeUpdaterJson: true
           releaseDraft: false
           prerelease: false
 
@@ -133,7 +146,7 @@ jobs:
             try {
               $parsed = $env:ARTIFACT_PATHS | ConvertFrom-Json
               foreach ($p in @($parsed)) {
-                if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+                if ($p -and (Test-Path -LiteralPath $p -PathType Leaf) -and ($p -match '\.(exe|msi)$')) {
                   $files += Get-Item -LiteralPath $p
                 }
               }

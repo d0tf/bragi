@@ -10,7 +10,7 @@ import {
 } from '@/components/ui';
 import { prefersReducedMotion } from '@/lib/motion';
 import { computeQueueDropIndex, type QueueDropEdge } from '@/lib/queue';
-import { cleanArtistName } from '@/lib/tauri';
+import { cleanArtistName, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 
 /**
@@ -184,6 +184,7 @@ export function QueueDrawer() {
                 artist={cleanArtistName(track.artist) || track.artist}
                 durationSecs={track.duration_secs}
                 thumbnailUrl={track.thumbnail_url}
+                fallbackThumbnailUrl={trackThumbnailFallbackUrl(track.video_id)}
                 current={isCurrent}
                 played={isPlayed}
                 paused={!isPlaying}

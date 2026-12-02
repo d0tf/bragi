@@ -14,7 +14,7 @@ import {
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
-import { cleanArtistName } from '@/lib/tauri';
+import { cleanArtistName, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { HomeShelf, ShelfItem, TrackItem } from '@/types/bragi';
 
@@ -169,6 +169,7 @@ export function HomePage() {
               >
                 <MediaCover
                   src={resumeTrack.thumbnail_url}
+                  fallbackSrc={trackThumbnailFallbackUrl(resumeTrack.video_id)}
                   alt={resumeTrack.title}
                   iconSize={18}
                   loading="eager"
@@ -307,6 +308,7 @@ function ShelfSection({
                 artist={track.artist}
                 durationSecs={track.duration_secs}
                 thumbnailUrl={track.thumbnail_url}
+                fallbackThumbnailUrl={trackThumbnailFallbackUrl(track.video_id)}
                 playing={isCurrent}
                 paused={!isPlaying}
                 onClick={() => onSelect(item)}
@@ -352,6 +354,7 @@ function ShelfSection({
               title={item.title}
               subtitle={displaySubtitle}
               thumbnailUrl={item.thumbnail_url}
+              fallbackThumbnailUrl={trackThumbnailFallbackUrl(item.video_id)}
               playing={isCurrent}
               paused={!isPlaying}
               rounded={item.kind === 'artist' ? 'circle' : 'square'}

@@ -1,7 +1,7 @@
 use crate::config::LyricsProviderId;
 use crate::models::{
-    AmbientVideoInfo, AudioCacheStats, CollectionDetail, HomeShelf, LibraryData, LyricsResult,
-    PrivacyStats, ShelfItem, TrackItem,
+    AmbientVideoInfo, AudioCacheStats, CollectionDetail, DeepLinkTarget, HomeShelf, LibraryData,
+    LyricsResult, PrivacyStats, ShelfItem, TrackItem,
 };
 use crate::state::SharedAppState;
 use crate::ytm;
@@ -219,4 +219,19 @@ pub fn clear_audio_cache(state: State<'_, SharedAppState>) -> AudioCacheStats {
     let stats = state.audio_cache.clear();
     state.next_prefetch.lock().clear();
     stats
+}
+
+// --- Deep Links (`bragi://play?v|list|browse|channel=...`) ---
+
+#[tauri::command]
+pub fn take_pending_deep_link(state: State<'_, SharedAppState>) -> Option<DeepLinkTarget> {
+    state.pending_deep_link.lock().take()
+}
+
+#[tauri::command]
+pub async fn resolve_track_metadata(
+    state: State<'_, SharedAppState>,
+    video_id: String,
+) -> Result<TrackItem, String> {
+    ytm::fetch_track_metadata(&state.rustypipe, &video_id).await
 }

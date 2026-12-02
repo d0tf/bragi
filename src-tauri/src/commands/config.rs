@@ -48,6 +48,12 @@ fn merge_config_update(
 ) -> (AppConfig, ConfigUpdateEffects) {
     // Do Not Track privacy protection is always enabled by default and cannot be disabled.
     incoming.do_not_track = crate::config::DoNotTrackConfig::default();
+    // Sensible defaults removed from Settings UI are always active.
+    incoming.general.auto_discover_radio = true;
+    incoming.precise_volume.arrows_shortcut = true;
+    incoming.quality_changer.yt_dlp_fallback = true;
+    incoming.discord.auto_reconnect = true;
+    incoming.synced_lyrics.romanization_default_applied = true;
     // Runtime playback volume is owned exclusively by `set_volume` / `step_precise_volume` /
     // global volume shortcuts; never let a stale frontend `AppConfig` snapshot clobber it.
     incoming.precise_volume.saved_volume = prev.precise_volume.saved_volume;
@@ -358,5 +364,24 @@ mod tests {
         let (merged_cleared, effects_cleared) = merge_config_update(&merged_same, cleared);
         assert_eq!(merged_cleared.general.audio_output_device, None);
         assert!(effects_cleared.output_device_changed);
+    }
+
+    #[test]
+    fn merge_config_update_enforces_always_on_defaults_while_preserving_romanization_toggle() {
+        let base = AppConfig::default();
+        let mut incoming = base.clone();
+        incoming.general.auto_discover_radio = false;
+        incoming.precise_volume.arrows_shortcut = false;
+        incoming.quality_changer.yt_dlp_fallback = false;
+        incoming.discord.auto_reconnect = false;
+        incoming.synced_lyrics.show_romanization = false;
+
+        let (merged, _effects) = merge_config_update(&base, incoming);
+        assert!(merged.general.auto_discover_radio);
+        assert!(merged.precise_volume.arrows_shortcut);
+        assert!(merged.quality_changer.yt_dlp_fallback);
+        assert!(merged.discord.auto_reconnect);
+        assert!(!merged.synced_lyrics.show_romanization);
+        assert!(merged.synced_lyrics.romanization_default_applied);
     }
 }

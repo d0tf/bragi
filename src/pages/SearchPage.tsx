@@ -11,7 +11,7 @@ import {
   TrackRow,
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
-import { bragiApi, cleanArtistName } from '@/lib/tauri';
+import { bragiApi, cleanArtistName, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
 import type { ShelfItem, TrackItem } from '@/types/bragi';
 
@@ -169,6 +169,7 @@ export function SearchPage() {
                   >
                     <MediaCover
                       src={topTrack.thumbnail_url}
+                      fallbackSrc={trackThumbnailFallbackUrl(topTrack.video_id)}
                       alt={topTrack.title}
                       iconSize={32}
                       loading="eager"
@@ -259,6 +260,7 @@ export function SearchPage() {
                         album={track.album}
                         durationSecs={track.duration_secs}
                         thumbnailUrl={track.thumbnail_url}
+                        fallbackThumbnailUrl={trackThumbnailFallbackUrl(track.video_id)}
                         playing={isCurrent}
                         paused={!isPlaying}
                         onClick={() => void playTrack(track, tracks, idx)}
@@ -332,6 +334,7 @@ export function SearchPage() {
                     title={item.title}
                     subtitle={item.subtitle}
                     thumbnailUrl={item.thumbnail_url}
+                    fallbackThumbnailUrl={trackThumbnailFallbackUrl(item.video_id)}
                     onClick={() => void openCollection(item.id, item.kind)}
                     onContextMenu={() =>
                       setContextMenuTarget(
