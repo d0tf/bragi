@@ -34,6 +34,16 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Verify landing page CSP and tests
+        shell: pwsh
+        run: |
+          if (Test-Path "landing-page/scripts/check-csp.mjs") {
+            node landing-page/scripts/check-csp.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            node --test landing-page/scripts/verify.test.mjs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
