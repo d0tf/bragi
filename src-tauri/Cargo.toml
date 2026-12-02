@@ -47,7 +47,7 @@ strsim = "0.11"
 lindera = { version = "7.1", default-features = false, features = [] }
 pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 sha1 = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
