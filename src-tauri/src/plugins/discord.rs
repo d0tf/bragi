@@ -6,10 +6,11 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BRAGI_DISCORD_CLIENT_ID: &str = match option_env!("BRAGI_DISCORD_CLIENT_ID") {
-    Some(id) => id,
-    None => "",
-};
+const BRAGI_DISCORD_CLIENT_ID: Option<&str> = option_env!("BRAGI_DISCORD_CLIENT_ID");
+
+fn resolve_discord_client_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
 const TRACK_UPDATE_DEBOUNCE: Duration = Duration::from_millis(600);
 const MIN_SEND_SPACING: Duration = Duration::from_secs(3);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
@@ -341,10 +342,9 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
 }
 
 fn try_connect(client: &mut Option<DiscordIpcClient>, connected: &mut bool) {
-    let cid = BRAGI_DISCORD_CLIENT_ID.trim();
-    if cid.is_empty() {
+    let Some(cid) = resolve_discord_client_id(BRAGI_DISCORD_CLIENT_ID) else {
         return;
-    }
+    };
     let mut ipc = DiscordIpcClient::new(cid);
     if ipc.connect().is_ok() {
         *client = Some(ipc);
@@ -463,6 +463,17 @@ fn send_presence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_discord_client_id_ignores_empty_and_trims_valid_values() {
+        assert_eq!(resolve_discord_client_id(None), None);
+        assert_eq!(resolve_discord_client_id(Some("")), None);
+        assert_eq!(resolve_discord_client_id(Some("   \t\n ")), None);
+        assert_eq!(
+            resolve_discord_client_id(Some(" 123456789012345678 ")),
+            Some("123456789012345678")
+        );
+    }
 
     #[test]
     fn pad_discord_text_handles_short_ascii_and_multibyte_utf8() {
