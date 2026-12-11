@@ -7,7 +7,6 @@ import type {
   AuthState,
   CollectionDetail,
   DeepLinkTarget,
-  DeviceLoginPrompt,
   EqPreset,
   EqualizerConfig,
   HomeShelf,
@@ -15,7 +14,6 @@ import type {
   LyricsResult,
   PlayerControlsPatch,
   PlayerStateSnapshot,
-  PrivacyStats,
   QualityPreference,
   ShelfItem,
   TrackItem,
@@ -43,9 +41,6 @@ export const bragiApi = {
   cancelYtmLogin: () => invoke<void>('cancel_ytm_login'),
   loginWithCookie: (cookieInput: string) =>
     invoke<AuthState>('login_with_cookie', { cookieInput }),
-  startBrowserLogin: () => invoke<DeviceLoginPrompt>('start_browser_login'),
-  pollBrowserLogin: () => invoke<AuthState | null>('poll_browser_login'),
-  cancelBrowserLogin: () => invoke<void>('cancel_browser_login'),
   logout: () => invoke<AuthState>('logout'),
 
   getHomeFeed: (force = false) => invoke<HomeShelf[]>('get_home_feed', { force }),
@@ -111,9 +106,6 @@ export const bragiApi = {
       durationSecs: params.durationSecs,
       forcedProvider: params.forcedProvider ?? null,
     }),
-
-  getPrivacyStats: () => invoke<PrivacyStats>('get_privacy_stats'),
-  sanitizeShareUrl: (url: string) => invoke<string>('sanitize_share_url', { url }),
 
   getAudioCacheStats: () => invoke<AudioCacheStats>('get_audio_cache_stats'),
   clearAudioCache: () => invoke<AudioCacheStats>('clear_audio_cache'),

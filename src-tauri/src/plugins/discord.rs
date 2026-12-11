@@ -343,6 +343,13 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
 
 fn try_connect(client: &mut Option<DiscordIpcClient>, connected: &mut bool) {
     let Some(cid) = resolve_discord_client_id(BRAGI_DISCORD_CLIENT_ID) else {
+        static LOGGED_MISSING_CLIENT_ID: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_MISSING_CLIENT_ID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!(
+                "Discord Rich Presence skipped: BRAGI_DISCORD_CLIENT_ID was unset at compile time"
+            );
+        }
         return;
     };
     let mut ipc = DiscordIpcClient::new(cid);

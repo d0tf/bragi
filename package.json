@@ -12,7 +12,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:landing": "node landing-page/scripts/check-csp.mjs && node --test landing-page/scripts/verify.test.mjs",
     "lint:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "version:bump": "node scripts/bump-version.mjs",
+    "verify": "pnpm lint:rust && cargo test --manifest-path src-tauri/Cargo.toml && pnpm test && pnpm build && pnpm test:landing",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"
@@ -20,7 +23,7 @@
   "dependencies": {
     "@fontsource-variable/geist-mono": "^5.2.5",
     "@gsap/react": "^2.1.2",
-    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/api": "^2.12.0",
     "@tauri-apps/plugin-opener": "^2.2.6",
     "clsx": "^2.1.1",
     "gsap": "^3.15.1",
@@ -31,7 +34,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@tauri-apps/cli": "^2.5.0",
+    "@tauri-apps/cli": "^2.12.0",
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",

@@ -1,5 +1,1 @@
-minimumReleaseAgeExclude:
-  - retouche-dev@0.1.2
-
-allowBuilds:
-  esbuild: true
+# Workspace manifest (single root package)

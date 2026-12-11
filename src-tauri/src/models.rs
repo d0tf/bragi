@@ -242,14 +242,6 @@ pub struct AuthState {
     pub avatar_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeviceLoginPrompt {
-    pub user_code: String,
-    pub verification_url: String,
-    pub expires_in_secs: u32,
-    pub poll_interval_secs: u32,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PrivacyStats {
     pub telemetry_blocked: u64,

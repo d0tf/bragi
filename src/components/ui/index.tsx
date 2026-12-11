@@ -822,9 +822,6 @@ export function Toggle({ checked, onChange, disabled, label }: ToggleProps) {
 }
 Toggle.displayName = 'Toggle';
 
-/** Backwards-compatible alias for Toggle */
-export const Switch = Toggle;
-
 export interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
   padding?: 'none' | 'sm' | 'md' | 'lg';
 }

@@ -1,7 +1,6 @@
-use crate::models::{AuthState, DeviceLoginPrompt};
+use crate::models::AuthState;
 use crate::state::SharedAppState;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_opener::OpenerExt;
 
 pub const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
 const YTM_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
@@ -191,49 +190,6 @@ pub async fn login_with_cookie(
     state.next_prefetch.lock().clear();
     let _ = app.emit("auth:state-changed", auth_state.clone());
     Ok(auth_state)
-}
-
-#[tauri::command]
-pub async fn start_browser_login(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-) -> Result<DeviceLoginPrompt, String> {
-    let prompt = state
-        .auth
-        .begin_default_browser_login(&state.rustypipe)
-        .await?;
-
-    // Open Google's official account picker / device authorization in Windows Default Browser
-    if !crate::auth::is_valid_device_verification_url(&prompt.verification_url) {
-        return Err("Refusing to open unexpected verification URL".into());
-    }
-    let _ = app
-        .opener()
-        .open_url(&prompt.verification_url, None::<&str>);
-    Ok(prompt)
-}
-
-#[tauri::command]
-pub async fn poll_browser_login(
-    app: AppHandle,
-    state: State<'_, SharedAppState>,
-) -> Result<Option<AuthState>, String> {
-    let res = state
-        .auth
-        .poll_login_once(&state.http, &state.rustypipe)
-        .await?;
-    if let Some(ref auth_state) = res {
-        state.fetch_cache.lock().invalidate_library();
-        state.next_prefetch.lock().clear();
-        let _ = app.emit("auth:state-changed", auth_state.clone());
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-pub async fn cancel_browser_login(state: State<'_, SharedAppState>) -> Result<(), String> {
-    let _ = state.auth.cancel_pending_login().await;
-    Ok(())
 }
 
 #[tauri::command]

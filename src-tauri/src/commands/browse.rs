@@ -220,12 +220,6 @@ pub fn get_privacy_stats(state: State<'_, SharedAppState>) -> PrivacyStats {
     state.dnt.stats()
 }
 
-#[tauri::command]
-pub fn sanitize_share_url(state: State<'_, SharedAppState>, url: String) -> String {
-    let cfg = state.config.lock().do_not_track.clone();
-    state.dnt.sanitize_url(&url, &cfg)
-}
-
 // --- Offline Audio Cache ---
 
 #[tauri::command]

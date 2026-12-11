@@ -20,7 +20,6 @@ import type {
   LyricsResult,
   PlayerControlsPatch,
   PlayerStateSnapshot,
-  PrivacyStats,
   QualityPreference,
   ShelfItem,
   SponsorSkipEvent,
@@ -68,7 +67,6 @@ interface AppStore {
   builtinPresets: EqPreset[];
   auth: AuthState;
   player: PlayerStateSnapshot;
-  privacyStats: PrivacyStats;
 
   homeShelves: HomeShelf[];
   homeLoading: boolean;
@@ -159,7 +157,6 @@ interface AppStore {
   loadLyrics: (forcedProvider?: LyricsProviderId | null) => Promise<void>;
   undoSponsorSkip: () => Promise<void>;
   dismissSponsorToast: () => void;
-  refreshPrivacyStats: () => Promise<void>;
 }
 
 const DEFAULT_PLAYER: PlayerStateSnapshot = {
@@ -375,7 +372,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
     avatar_url: null,
   },
   player: DEFAULT_PLAYER,
-  privacyStats: { telemetry_blocked: 0, params_stripped: 0, ads_pruned: 0 },
 
   homeShelves: [],
   homeLoading: false,
@@ -555,19 +551,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
 
     try {
-      const [config, builtinPresets, auth, player, privacyStats] = await Promise.all([
+      const [config, builtinPresets, auth, player] = await Promise.all([
         bragiApi.getConfig(),
         bragiApi.getBuiltinEqPresets(),
         bragiApi.getAuthState(),
         bragiApi.getPlayerState(),
-        bragiApi.getPrivacyStats(),
       ]);
       if (!configUpdatedByEvent) {
         document.documentElement.dataset.theme = config.appearance.theme;
       }
       set({
         builtinPresets,
-        privacyStats,
         ...(configUpdatedByEvent ? {} : { config }),
         ...(authUpdatedByEvent ? {} : { auth }),
         ...(playerUpdatedByEvent ? {} : { player }),
@@ -1032,7 +1026,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (loadedId && !alreadyAutoLoaded) {
         void get().loadLyrics();
       }
-      void get().refreshPrivacyStats();
     } catch (err) {
       if (seq !== playbackRequestSeq) return;
       console.error('Playback error:', err);
@@ -1195,9 +1188,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (trackChanged && nextId && !alreadyAutoLoaded) {
         void get().loadLyrics();
       }
-      if (trackChanged && nextId) {
-        void get().refreshPrivacyStats();
-      }
     } catch (err) {
       if (seq !== playbackRequestSeq) return;
       console.error('Failed to advance to next track:', err);
@@ -1232,9 +1222,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
       });
       if (trackChanged && nextId && !alreadyAutoLoaded) {
         void get().loadLyrics();
-      }
-      if (trackChanged && nextId) {
-        void get().refreshPrivacyStats();
       }
     } catch (err) {
       if (seq !== playbackRequestSeq) return;
@@ -1427,13 +1414,4 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   dismissSponsorToast: () => set({ sponsorToast: null }),
-
-  refreshPrivacyStats: async () => {
-    try {
-      const stats = await bragiApi.getPrivacyStats();
-      set({ privacyStats: stats });
-    } catch {
-      // ignore
-    }
-  },
 }));

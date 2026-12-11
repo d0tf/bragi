@@ -6,7 +6,6 @@ import type {
   LyricsResult,
   PlayerControlsPatch,
   PlayerStateSnapshot,
-  PrivacyStats,
   TrackItem,
 } from '@/types/bragi';
 
@@ -47,7 +46,6 @@ const mockBragiApi = {
   switchAudioQuality: vi.fn(),
   setRepeatShuffle: vi.fn(),
   getSyncedLyrics: vi.fn(),
-  getPrivacyStats: vi.fn(),
   checkForUpdate: vi.fn(),
   installUpdate: vi.fn(),
 };
@@ -205,12 +203,6 @@ const DEFAULT_AUTH: AuthState = {
   avatar_url: null,
 };
 
-const DEFAULT_PRIVACY: PrivacyStats = {
-  telemetry_blocked: 0,
-  params_stripped: 0,
-  ads_pruned: 0,
-};
-
 const documentStub = {
   documentElement: {
     dataset: {} as Record<string, string | undefined>,
@@ -244,7 +236,6 @@ describe('useAppStore', () => {
       builtinPresets: [],
       auth: DEFAULT_AUTH,
       player: makePlayer(),
-      privacyStats: DEFAULT_PRIVACY,
       homeShelves: [],
       homeLoading: false,
       homeSyncError: null,
@@ -275,7 +266,6 @@ describe('useAppStore', () => {
     mockBragiApi.getBuiltinEqPresets.mockResolvedValue([]);
     mockBragiApi.getAuthState.mockResolvedValue(DEFAULT_AUTH);
     mockBragiApi.getPlayerState.mockResolvedValue(makePlayer());
-    mockBragiApi.getPrivacyStats.mockResolvedValue(DEFAULT_PRIVACY);
     mockBragiApi.checkForUpdate.mockResolvedValue({
       available: false,
       current_version: '0.1.0',
@@ -434,7 +424,6 @@ describe('useAppStore', () => {
     expect(useAppStore.getState().player.current_track).toEqual(TRACK_B);
     expect(useAppStore.getState().player.queue_index).toBe(1);
     expect(mockBragiApi.getSyncedLyrics).toHaveBeenCalledTimes(1);
-    expect(mockBragiApi.getPrivacyStats).toHaveBeenCalledTimes(1);
 
     // When backend returns the same track (e.g. stopped at end of queue), lyrics are preserved and not refetched
     mockBragiApi.getSyncedLyrics.mockClear();

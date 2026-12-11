@@ -238,8 +238,10 @@ async fn read_media_response_body(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("bragi_lib=info"));
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("bragi_lib=info")
+        .with_env_filter(env_filter)
         .try_init();
 
     tauri::Builder::default()
@@ -737,9 +739,6 @@ pub fn run() {
             commands::start_ytm_webview_login,
             commands::cancel_ytm_login,
             commands::login_with_cookie,
-            commands::start_browser_login,
-            commands::poll_browser_login,
-            commands::cancel_browser_login,
             commands::logout,
             commands::get_home_feed,
             commands::search_music,
@@ -765,7 +764,6 @@ pub fn run() {
             commands::set_repeat_shuffle,
             commands::get_synced_lyrics,
             commands::get_privacy_stats,
-            commands::sanitize_share_url,
             commands::get_audio_cache_stats,
             commands::clear_audio_cache,
             commands::take_pending_deep_link,

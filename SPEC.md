@@ -58,11 +58,11 @@ flowchart LR
 | Plugin | Backend Module | Key Capabilities |
 |---|---|---|
 | **Equalizer Studio** | `audio/dsp/{biquad,equalizer}.rs` | 10-band 64-bit Biquad EQ, 10 built-in + custom presets, AutoEQ / EqualizerAPO `.txt` & JSON preset import/export, live SVG transfer curve, Preamp, Auto-Headroom, Soft-Knee Limiter, A/B Bypass, Pro Parametric Mode (Hz, Q, LowShelf/Peaking/HighShelf). |
-| **Precise Volume** | `plugins/precise_volume.rs` | Configurable step %, mouse-wheel & Arrow keys, Windows global hotkeys, perceptual exponential curve, floating Volume HUD, persisted level. |
+| **Precise Volume** | `plugins/precise_volume.rs` | Configurable step %, mouse-wheel & Arrow keys, Windows global hotkeys, perceptual exponential curve, persisted level. |
 | **Quality Changer** | `ytm/`, `commands/playback.rs` | Live `Auto / Best / High / Medium / Low` and `Auto / Opus / AAC` switching preserving live playback position. |
 | **SponsorBlock** | `plugins/sponsorblock.rs` | SHA-256 4-char hash-prefix privacy API, interval merging, seekbar markers, frame-accurate skip, Undo Skip toast. |
-| **Synced Lyrics** | `plugins/lyrics/{mod,lrc,lrclib,romanize,ytmusic}.rs` | Strictly **LRClib** (default) + **YouTube Music** fallback; split karaoke stage with progressive word/line fill, offline Japanese/Chinese/Korean romanization (`plugins/lyrics/romanize.rs` — embedded Lindera IPADIC + Pinyin + Hangul), optional muted ambient MV backdrop (`bragi-media://`), depth-of-field blur, auto-scroll + manual override, and `• • •` interlude dots. |
-| **Discord Rich Presence** | `plugins/discord.rs` | Dedicated OS thread IPC (`ActivityType::Listening`), locked Bragi Application ID, 5s reconnect backoff, status display mode, timestamps, Listen button, pause inactivity auto-clear. |
+| **Synced Lyrics** | `plugins/lyrics/{mod,lrc,lrclib,romanize,ytmusic}.rs` | Strictly **LRClib** (default) + **YouTube Music** fallback; split karaoke stage with progressive word/line fill, offline Japanese/Chinese/Korean/Cyrillic/Greek romanization (`plugins/lyrics/romanize.rs` — embedded Lindera IPADIC + Pinyin + Hangul + Cyrillic/Greek transliteration), optional muted ambient MV backdrop (`bragi-media://`), depth-of-field blur, auto-scroll + manual override, and `• • •` interlude dots. |
+| **Discord Rich Presence** | `plugins/discord.rs` | Dedicated OS thread IPC (`ActivityType::Listening`), compile-time `BRAGI_DISCORD_CLIENT_ID` (`option_env!`), 5s reconnect backoff, status display mode, timestamps, Listen button, pause inactivity auto-clear. |
 | **Do Not Track** | `plugins/do_not_track.rs` | Zero YouTube web telemetry pings, recursive ad-field pruning, URL tracking param stripping, `DNT`/`Sec-GPC` headers, SponsorBlock hash-prefix mode. |
 
 ---
@@ -73,7 +73,8 @@ flowchart LR
 - **System Tray & Ephemeral Tray Mode**: Left-click toggle, Play/Pause, Next, Previous, Quit; configurable `close_to_tray`, `minimize_to_tray`, and `unload_webview_in_tray` (enabled by default, opt-out in Settings). When enabled, hiding to tray destroys the WebView2 UI window while playback and SMTC continue in the Rust process, restoring multi-monitor/DPI-safe window geometry on reopen.
 - **WebView2 Memory & Process Recovery**: Applies `ICoreWebView2_19` `MemoryUsageTargetLevel::Low` and lean `additionalBrowserArgs` on window creation, and attaches a bounded `ProcessFailed` handler to reload or recreate the UI automatically without interrupting audio.
 - **Start at Windows Login**: Native `tauri-plugin-autostart` with `--minimized` support routing directly to tray on launch.
-- **Single-Instance Lock**: Focuses or restores the existing window on duplicate launch (`tauri-plugin-single-instance`).
+- **Single-Instance & Deep Links (`bragi://play?...`)**: Focuses or restores the existing window on duplicate launch (`tauri-plugin-single-instance`) and routes `bragi://play?...` deep links (`v`, `list`, `browse`, `channel` targets validated via `parse_bragi_deep_link` and drained via `take_pending_deep_link`).
+- **Signed Auto-Updater** (`src-tauri/src/commands/updater.rs`): Checks and installs signed GitHub Releases updates (`tauri-plugin-updater` with `requireSignedVersion`, bounded 128 MB download cap, and redirect/host allowlist pinned to `github.com/d0tf/bragi/releases/`, `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`).
 - **Session Recovery (`last-session.json`)**: Atomically persists and restores the last playing track, timestamp, and windowed queue when `resume_last_session` is enabled.
 
 ---

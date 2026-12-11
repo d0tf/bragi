@@ -17,6 +17,8 @@ Read [SPEC.md](SPEC.md) for product/technical architecture and [DESIGN.md](DESIG
 | Rust unit & integration tests | `cargo test --manifest-path src-tauri/Cargo.toml` | Exit 0, 0 warnings |
 | Frontend unit tests | `pnpm test` | Exit 0, all Vitest suites pass |
 | Typecheck + production bundle | `pnpm build` | Exit 0, 0 errors & 0 Rollup warnings |
+| Landing page CSP & tests | `pnpm test:landing` | Exit 0, CSP hashes & landing-page tests pass |
+| Full local verification | `pnpm verify` | Exit 0, all Rust, Web, and Landing checks pass |
 | Dev desktop window | `pnpm tauri dev` | Opens Bragi desktop window |
 
 ## Repository Layout
@@ -29,12 +31,14 @@ src/
 ├── components/
 │   ├── ui/               # Design-system v2 primitives (Button, Select, MediaCard, AsciiField, etc.)
 │   ├── layout/           # Window chrome & navigation (TitleBar, Sidebar)
-│   ├── player/           # PlayerBar, QueueDrawer, VolumeHud, SponsorBlockToast
+│   ├── player/           # PlayerBar, QueueDrawer, SponsorBlockToast
 │   └── overlays/         # Full-stage overlays & modals (LyricsStage, lyrics/, AuthModal, AppContextMenu)
 ├── pages/                # 5 primary routes (HomePage, SearchPage, LibraryPage, EqualizerPage, SettingsPage) + CollectionPage drill-down
 ├── stores/               # Zustand app store + Vitest tests
-├── lib/                  # Typed Tauri IPC wrappers (tauri.ts), motion.ts, useSeekScrubber.ts + tests
+├── lib/                  # Typed IPC (tauri.ts), eqPresets.ts, filter.ts, motion.ts, queue.ts, share.ts, shortcuts.ts, useSeekScrubber.ts + tests
 └── types/                # TypeScript interfaces mirroring src-tauri/src/{models,config}.rs
+
+landing-page/             # Zero-dependency static site & share/deep-link resolver + CSP/verify scripts
 
 src-tauri/
 ├── icons/                # 6 active Tauri runtime, installer, and system tray icons
@@ -44,7 +48,7 @@ src-tauri/
     ├── platform/         # Windows SMTC (souvlaki) & System Tray integration
     ├── plugins/          # Curated plugins (discord, do_not_track, lyrics/ incl. romanize.rs, precise_volume, sponsorblock)
     ├── ytm/              # Modular YTM client (ytm/{mod,parsers,browse,resolver,ambient}.rs): audio/ambient resolvers & InnerTube WEB_REMIX browse/search/radio
-    ├── commands/         # Modular Tauri IPC handlers (commands/{mod,auth,browse,config,playback}.rs) + validation boundaries
+    ├── commands/         # Modular Tauri IPC handlers (commands/{mod,auth,browse,config,playback,updater}.rs) + validation boundaries
     ├── config.rs         # Persistent JSON configuration schema & built-in EQ presets
     ├── models.rs         # Shared serializable structs
     ├── state.rs          # SharedAppState & PlaybackGeneration guards
@@ -59,7 +63,7 @@ src-tauri/
 4. **Async Generation Guards**: Any async command that mutates playback or login state after an `.await` MUST check `PlaybackGeneration` (`state.rs`) or `login_generation` (`auth/mod.rs`). Note: `src-tauri/Cargo.toml` uses **Rust edition 2024**, where `gen` is a reserved keyword — always name variables `generation`.
 5. **Strict IPC & WebView Security**: Maintain the explicit CSP in `src-tauri/tauri.conf.json`. Validate all external URLs (`validate_sponsorblock_url`), binary paths (`validate_yt_dlp_path`), and YouTube IDs (`is_valid_youtube_id`), and always use structured `.query(&[...])` for HTTP query params.
 6. **Strictly 2 Lyrics Providers**: `src-tauri/src/plugins/lyrics/` supports **LRClib** and **YouTube Music** only. Do not add scraping providers.
-7. **Locked Discord Application ID**: `BRAGI_DISCORD_CLIENT_ID` is locked in `src-tauri/src/plugins/discord.rs` (compile-time overridable via `BRAGI_DISCORD_CLIENT_ID` env var). Never expose a user-editable Discord Client ID input in Settings. Discord IPC MUST run on its dedicated `std::thread` with `RECONNECT_BACKOFF`.
+7. **Locked Discord Application ID**: `BRAGI_DISCORD_CLIENT_ID` is locked in `src-tauri/src/plugins/discord.rs` via `option_env!("BRAGI_DISCORD_CLIENT_ID")` (compile-time overridable at build time via `BRAGI_DISCORD_CLIENT_ID`). Never expose a user-editable Discord Client ID input in Settings. Discord IPC MUST run on its dedicated `std::thread` with `RECONNECT_BACKOFF`.
 8. **RustyPipe Reporter Disabled**: Keep `.no_reporter()` on `RustyPipe::builder()` in `lib.rs` so no debug dumps are written to disk.
 
 ## Coding Conventions

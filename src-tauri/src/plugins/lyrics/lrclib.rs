@@ -7,7 +7,11 @@ use serde::Deserialize;
 use strsim::jaro_winkler;
 
 const LRCLIB_BASE: &str = "https://lrclib.net";
-const LRCLIB_UA: &str = "Bragi/0.1.0 (https://github.com/d0tf/bragi)";
+const LRCLIB_UA: &str = concat!(
+    "Bragi/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/d0tf/bragi)"
+);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

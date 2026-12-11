@@ -270,19 +270,6 @@ export interface AuthState {
   avatar_url: string | null;
 }
 
-export interface DeviceLoginPrompt {
-  user_code: string;
-  verification_url: string;
-  expires_in_secs: number;
-  poll_interval_secs: number;
-}
-
-export interface PrivacyStats {
-  telemetry_blocked: number;
-  params_stripped: number;
-  ads_pruned: number;
-}
-
 export interface SponsorSkipEvent {
   category: string;
   from_secs: number;

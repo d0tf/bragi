@@ -12,42 +12,18 @@ pub use profile::{
 };
 pub use storage::SecureCacheStorage;
 
-use crate::models::{AuthState, DeviceLoginPrompt};
+use crate::models::AuthState;
 use profile::build_authenticated_state;
 use reqwest::Client;
-use rustypipe::client::{OauthDeviceCode, RustyPipe};
+use rustypipe::client::RustyPipe;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(test)]
 use storage::SecretStore;
 use storage::{YtmCookieStore, clear_os_cache_secrets};
 use tokio::sync::Mutex;
-
-const MIN_DEVICE_POLL_INTERVAL_SECS: u64 = 5;
-const MAX_DEVICE_POLL_INTERVAL_SECS: u64 = 30;
-const SLOW_DOWN_BACKOFF_STEP_SECS: u64 = 5;
-
-struct PendingDeviceLogin {
-    code: OauthDeviceCode,
-    poll_interval_secs: u64,
-    next_poll_at: Instant,
-}
-
-fn is_oauth_slow_down_error(err_msg: &str) -> bool {
-    err_msg.to_ascii_lowercase().contains("slow_down")
-}
-
-fn compute_next_poll_interval_secs(current_secs: u64, slowed_down: bool) -> u64 {
-    let base = current_secs.max(MIN_DEVICE_POLL_INTERVAL_SECS);
-    if slowed_down {
-        base.saturating_add(SLOW_DOWN_BACKOFF_STEP_SECS)
-            .min(MAX_DEVICE_POLL_INTERVAL_SECS)
-    } else {
-        base.min(MAX_DEVICE_POLL_INTERVAL_SECS)
-    }
-}
 
 /// Official Google regional domains (`https://www.google.com/supported_domains`) used during
 /// Google Sign-In / 2-Step Verification `CheckCookie` -> `SetSID` cross-domain cookie redirects
@@ -278,40 +254,6 @@ pub fn is_allowed_login_navigation_url(url: &url::Url) -> bool {
             .any(|domain| matches_domain_or_subdomain(&host, domain))
 }
 
-/// Validates that an OAuth device verification URL is an HTTPS Google URL with no embedded
-/// userinfo credentials before opening it in the OS browser or appending `user_code`.
-pub fn is_valid_device_verification_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw.trim()) else {
-        return false;
-    };
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return false;
-    }
-    let Some(raw_host) = parsed.host_str() else {
-        return false;
-    };
-    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.starts_with('.') {
-        return false;
-    }
-    host == "google.com" || host.ends_with(".google.com")
-}
-
-/// Validates a Google device verification URL and safely appends `user_code` as a URL-encoded
-/// query parameter.
-pub fn build_device_verification_url(
-    verification_url: &str,
-    user_code: &str,
-) -> Result<String, String> {
-    if !is_valid_device_verification_url(verification_url) {
-        return Err("Refusing to use unexpected verification URL".into());
-    }
-    let mut parsed = url::Url::parse(verification_url.trim())
-        .map_err(|_| "Invalid verification URL".to_string())?;
-    parsed.query_pairs_mut().append_pair("user_code", user_code);
-    Ok(parsed.to_string())
-}
-
 /// Remove an ephemeral WebView2 profile directory with bounded retries so child processes
 /// (`msedgewebview2.exe`) have time to release SQLite file locks after window destruction.
 pub async fn purge_dir_with_retry(path: &std::path::Path) {
@@ -428,7 +370,6 @@ impl CookieStoreBackend {
 }
 
 pub struct AuthManager {
-    pending_code: Arc<Mutex<Option<PendingDeviceLogin>>>,
     state: Arc<Mutex<AuthState>>,
     ytm_cookie: Arc<Mutex<Option<String>>>,
     cookie_store: CookieStoreBackend,
@@ -469,7 +410,6 @@ fn decide_startup_cookie_outcome(
 impl AuthManager {
     pub fn new(fallback_file: PathBuf, webview_profile_dir: PathBuf) -> Self {
         Self {
-            pending_code: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(AuthState::default())),
             ytm_cookie: Arc::new(Mutex::new(None)),
             cookie_store: CookieStoreBackend::os(),
@@ -486,7 +426,6 @@ impl AuthManager {
         cookie_secrets: Box<dyn SecretStore>,
     ) -> Self {
         Self {
-            pending_code: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(AuthState::default())),
             ytm_cookie: Arc::new(Mutex::new(None)),
             cookie_store: CookieStoreBackend::mock(cookie_secrets),
@@ -695,120 +634,12 @@ impl AuthManager {
         Ok(profile)
     }
 
-    /// Step 1: Request a Google OAuth Device Code and return the pre-filled URL
-    /// (`https://www.google.com/device?user_code=...`) to open in the user's default browser.
-    pub async fn begin_default_browser_login(
-        &self,
-        rp: &RustyPipe,
-    ) -> Result<DeviceLoginPrompt, String> {
-        let generation = self.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let code = rp
-            .user_auth_get_code()
-            .await
-            .map_err(|e| format!("Failed to initiate Google browser login: {e}"))?;
-
-        let prefilled_url = build_device_verification_url(&code.verification_url, &code.user_code)?;
-
-        let poll_interval_secs = compute_next_poll_interval_secs(code.interval as u64, false);
-        let prompt = DeviceLoginPrompt {
-            user_code: code.user_code.clone(),
-            verification_url: prefilled_url,
-            expires_in_secs: code.expires_in,
-            poll_interval_secs: poll_interval_secs as u32,
-        };
-
-        let mut pending = self.pending_code.lock().await;
-        if self.login_generation.load(Ordering::SeqCst) != generation {
-            return Err("Browser login was cancelled".into());
-        }
-        *pending = Some(PendingDeviceLogin {
-            code,
-            poll_interval_secs,
-            next_poll_at: Instant::now() + Duration::from_secs(poll_interval_secs),
-        });
-        Ok(prompt)
-    }
-
-    /// Step 2: Poll once to check if the user finished clicking Allow in their default browser.
-    pub async fn poll_login_once(
-        &self,
-        http: &Client,
-        rp: &RustyPipe,
-    ) -> Result<Option<AuthState>, String> {
-        let generation = self.login_generation.load(Ordering::SeqCst);
-        let mut pending_login = {
-            let mut guard = self.pending_code.lock().await;
-            let Some(existing) = guard.as_ref() else {
-                return Ok(None);
-            };
-            if Instant::now() < existing.next_poll_at {
-                return Ok(None);
-            }
-            guard.take().expect("checked Some above")
-        };
-
-        match rp.user_auth_login(&pending_login.code).await {
-            Ok(true) => {
-                if self.login_generation.load(Ordering::SeqCst) != generation {
-                    let _ = rp.user_auth_logout().await;
-                    return Ok(None);
-                }
-                let state = build_authenticated_state(http, rp).await;
-                if self.login_generation.load(Ordering::SeqCst) != generation {
-                    let _ = rp.user_auth_logout().await;
-                    return Ok(None);
-                }
-                *self.state.lock().await = state.clone();
-                Ok(Some(state))
-            }
-            Ok(false) => {
-                pending_login.next_poll_at =
-                    Instant::now() + Duration::from_secs(pending_login.poll_interval_secs);
-                let mut pending = self.pending_code.lock().await;
-                if self.login_generation.load(Ordering::SeqCst) == generation {
-                    *pending = Some(pending_login);
-                }
-                Ok(None)
-            }
-            Err(e) => {
-                if self.login_generation.load(Ordering::SeqCst) != generation {
-                    return Ok(None);
-                }
-                let err_msg = e.to_string();
-                if is_oauth_slow_down_error(&err_msg) {
-                    pending_login.poll_interval_secs =
-                        compute_next_poll_interval_secs(pending_login.poll_interval_secs, true);
-                    pending_login.next_poll_at =
-                        Instant::now() + Duration::from_secs(pending_login.poll_interval_secs);
-                    tracing::warn!(
-                        "Google OAuth device polling returned slow_down; backing off to {}s",
-                        pending_login.poll_interval_secs
-                    );
-                    let mut pending = self.pending_code.lock().await;
-                    if self.login_generation.load(Ordering::SeqCst) == generation {
-                        *pending = Some(pending_login);
-                    }
-                    return Ok(None);
-                }
-                Err(format!("Browser login failed or expired: {err_msg}"))
-            }
-        }
-    }
-
     pub async fn cancel_pending_login(&self) -> u64 {
-        let mut pending = self.pending_code.lock().await;
-        let generation = self.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *pending = None;
-        generation
+        self.next_login_generation()
     }
 
     pub async fn logout(&self, rp: &RustyPipe) -> AuthState {
-        let generation = {
-            let mut pending = self.pending_code.lock().await;
-            let generation = self.login_generation.fetch_add(1, Ordering::SeqCst) + 1;
-            *pending = None;
-            generation
-        };
+        let generation = self.next_login_generation();
         *self.ytm_cookie.lock().await = None;
         self.cookie_store.clear();
         let _ = rp.user_auth_remove_cookie().await;
@@ -829,53 +660,16 @@ mod tests {
     use storage::tests::{MockSecretStore, TempCacheFile};
 
     #[tokio::test]
-    async fn cancel_pending_login_advances_generation_and_clears_code() {
+    async fn cancel_pending_login_advances_generation() {
         let temp = TempCacheFile::unique("cancel-gen");
-        let (store, _slot) = MockSecretStore::new();
         let mgr = AuthManager::new(temp.path(), std::env::temp_dir().join("bragi-test-webview"));
 
         let initial_generation = mgr.login_generation.load(Ordering::SeqCst);
-        mgr.cancel_pending_login().await;
+        let next = mgr.cancel_pending_login().await;
         let next_generation = mgr.login_generation.load(Ordering::SeqCst);
 
+        assert_eq!(next, initial_generation + 1);
         assert_eq!(next_generation, initial_generation + 1);
-        assert!(mgr.pending_code.lock().await.is_none());
-
-        let http = Client::new();
-        let rp = RustyPipe::builder()
-            .storage(Box::new(SecureCacheStorage::with_secret_store(
-                temp.path(),
-                Box::new(store),
-            )))
-            .build()
-            .expect("failed to construct test RustyPipe client");
-
-        let poll_res = mgr
-            .poll_login_once(&http, &rp)
-            .await
-            .expect("poll_login_once without pending code should not error");
-        assert!(poll_res.is_none());
-    }
-
-    #[test]
-    fn detects_oauth_slow_down_error_and_backs_off_interval() {
-        assert!(is_oauth_slow_down_error(
-            "auth error: unhandled OAuth error: slow_down: Forbidden"
-        ));
-        assert!(is_oauth_slow_down_error("SLOW_DOWN"));
-        assert!(!is_oauth_slow_down_error("expired_token"));
-        assert!(!is_oauth_slow_down_error("access_denied"));
-
-        // Enforces minimum 5s interval
-        assert_eq!(compute_next_poll_interval_secs(0, false), 5);
-        assert_eq!(compute_next_poll_interval_secs(3, false), 5);
-        assert_eq!(compute_next_poll_interval_secs(7, false), 7);
-
-        // RFC 8628 §3.5: add 5s on slow_down, capped at 30s
-        assert_eq!(compute_next_poll_interval_secs(5, true), 10);
-        assert_eq!(compute_next_poll_interval_secs(10, true), 15);
-        assert_eq!(compute_next_poll_interval_secs(28, true), 30);
-        assert_eq!(compute_next_poll_interval_secs(30, true), 30);
     }
 
     #[test]
@@ -932,46 +726,6 @@ mod tests {
             assert!(
                 !is_allowed_login_navigation_url(&parsed),
                 "expected rejected URL: {raw}"
-            );
-        }
-    }
-
-    #[test]
-    fn validates_and_encodes_device_verification_urls() {
-        assert_eq!(
-            build_device_verification_url("https://www.google.com/device", "ABCD-1234")
-                .expect("valid google device url"),
-            "https://www.google.com/device?user_code=ABCD-1234"
-        );
-        assert_eq!(
-            build_device_verification_url("https://www.google.com/device?hl=en", "AB&CD=1 2/3")
-                .expect("encodes special chars in user_code"),
-            "https://www.google.com/device?hl=en&user_code=AB%26CD%3D1+2%2F3"
-        );
-        assert!(is_valid_device_verification_url(
-            "https://google.com/device"
-        ));
-        assert!(is_valid_device_verification_url(
-            "https://WWW.GOOGLE.COM/device"
-        ));
-
-        for invalid in [
-            "http://www.google.com/device",
-            "https://evilgoogle.com/device",
-            "https://.google.com/device",
-            "https://user:pass@www.google.com/device",
-            "https://user@www.google.com/device",
-            "https://music.youtube.com/device",
-            "javascript:alert(1)",
-            "not a url",
-        ] {
-            assert!(
-                !is_valid_device_verification_url(invalid),
-                "expected invalid verification URL: {invalid}"
-            );
-            assert!(
-                build_device_verification_url(invalid, "ABCD-1234").is_err(),
-                "expected build_device_verification_url to reject: {invalid}"
             );
         }
     }

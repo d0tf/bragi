@@ -174,15 +174,15 @@ Rules:
 
 ## 8. Screens
 
-- **TitleBar**: mark + "Bragi" wordmark (Clash Display) + Private badge · centered SearchField with `Ctrl K` · avatar + window controls.
+- **TitleBar**: sidebar toggle + Berkanan mark + "Bragi" wordmark (Clash Display) · centered SearchField with `Ctrl K` + recent searches popover · Sign in / account button + window controls.
 - **Sidebar**: four items, no "Navigation" heading — Home, Library, Equalizer (badge Off/Flat/preset), Settings (Search lives in the centered `TitleBar` `Ctrl K` field). Below the nav, a scrollable Quick Playlists list (pinned Liked songs + saved YouTube Music playlists) appears when signed in; stays clean and empty when signed out.
 - **Home**: ASCII `aurora` hero (~208px) with Label eyebrow (e.g. "Saturday night"), `Display` greeting, one-line sub ("Synced with YouTube Music · 949 liked songs") and a **Resume** card on the right. Then **Quick picks** (3-column TrackRow grid, 9 items, "Play all" link) and **Listen again** / **Song mixes** (MediaCard rows). No promo banner. Refresh lives in a "…" menu; sync silently, toast on failure.
 - **Search**: the title-bar field *is* the search; no separate Search button. Sections: Top result · Songs (TrackRows) · Albums · Artists · Playlists. Empty state uses ASCII `fjord`.
 - **Library**: Heading + chips (All · Playlists 11 · Liked songs 949 · History 132). Saved playlists as MediaCards; Liked songs as TrackRow table with header; Play all (primary) + Shuffle (secondary).
-- **Lyrics stage**: left column — 320px art (`radius-xl`, floating shadow), title (22/600), artist · album, seekbar with mono times, prev/Play/next, Line-synced badge. Right — lines centered vertically; active line `LyricActive` in `ink-primary` (no crimson side bar); neighbours `ink-secondary`, others `ink-muted` fading with distance. Top-right tools: sync offset segmented control showing `+0.0s`, source segmented control (LRCLIB / YouTube Music, selected = `bg-hover`), reload, close. ASCII `wave` band along the bottom.
+- **Lyrics stage**: left column — 320px art (`radius-xl`, floating shadow), title, artist · album, like & share buttons, seekbar with mono times, prev/Play/next, sync badge (`Word-synced` / `Line-synced` / `Plain lyrics`). Right — lines centered vertically with progressive word/line fill; active line `LyricActive` in `ink-primary`; neighbours `ink-secondary`, others `ink-muted` fading with distance, plus optional romanization and timecodes. Top-right tools: `Cover` | `Lyrics` switcher, Video backdrop toggle, `LRCLIB` / `YouTube Music` source selector & romanization toggle, reload, close. ASCII `wave` band along the bottom of the left track column.
 - **Equalizer**: header = title + one Toggle (replaces "Disabled" badge + "Turn On"), A/B bypass and Pro parametric as secondary buttons. Curve uses `accent` only when on, `ink-muted` when off. Presets as Chips. Band sliders in `bg-card` panel, readouts mono.
-- **Settings**: 760px max, left section list (Appearance · Playback · Audio quality · Windows · Plugins · About), SettingRows.
-- **Up Next drawer**: 360px, `bg-deep`, `--ease-drawer` entrance. "Now playing" pinned, "Next up" list, footer: "When the queue ends, keep playing similar songs" + Toggle.
+- **Settings**: 760px max, left section list (`Appearance` · `Playback` · `Shortcuts` · `Audio quality` · `Windows` · `Plugins` · `About`), SettingRows.
+- **Up Next drawer**: 360px, `bg-deep`, `--ease-drawer` entrance. Header with track count, Jump to now playing, Clear, and close. Unified chronological draggable track list (`Now playing` highlighted in-place, virtualized for large queues); continuous radio discovery triggers on scroll when enabled in Settings.
 
 ---
 

@@ -40,6 +40,8 @@ import type {
   ThemeMode,
 } from '@/types/bragi';
 
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
+
 type SettingsSectionId =
   | 'appearance'
   | 'playback'
@@ -1348,7 +1350,7 @@ export function SettingsPage() {
               <SettingRow
                 title="Bragi"
                 description="Desktop YouTube Music client with built-in privacy protection."
-                control={<Mono tone="secondary">v0.1.0</Mono>}
+                control={<Mono tone="secondary">v{APP_VERSION}</Mono>}
               />
               <SettingRow
                 title="Updates"
