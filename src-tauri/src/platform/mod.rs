@@ -237,10 +237,8 @@ mod tests {
                     "{path} must contain at least one actions/checkout step"
                 ));
             }
-            if !contains_uncommented(content, "pnpm audit --prod --audit-level=high") {
-                return Err(format!(
-                    "{path} must run `pnpm audit --prod --audit-level=high`"
-                ));
+            if !contains_uncommented(content, "pnpm audit --audit-level=high") {
+                return Err(format!("{path} must run `pnpm audit --audit-level=high`"));
             }
             if !contains_uncommented(content, "cargo audit --file src-tauri/Cargo.lock") {
                 return Err(format!(
@@ -331,7 +329,7 @@ mod tests {
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - run: pnpm audit --prod --audit-level=high
+      - run: pnpm audit --audit-level=high
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
       - run: cargo audit --file src-tauri/Cargo.lock
       - name: Checksums
@@ -345,8 +343,8 @@ mod tests {
 
         // Bypass 1: commented-out audit/upload lines must be rejected.
         let commented_audit = valid_release.replace(
-            "- run: pnpm audit --prod --audit-level=high",
-            "# - run: pnpm audit --prod --audit-level=high",
+            "- run: pnpm audit --audit-level=high",
+            "# - run: pnpm audit --audit-level=high",
         );
         assert!(
             validate_workflow_hardening(&[("rel", &commented_audit)], &commented_audit).is_err()

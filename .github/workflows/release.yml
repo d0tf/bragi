@@ -9,7 +9,6 @@ on:
       tag:
         description: 'Release tag name (e.g. v0.1.0)'
         required: true
-        default: 'v0.1.0'
 
 permissions: {}
 
@@ -24,6 +23,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -71,11 +71,43 @@ jobs:
           }
           Write-Host "Verified release tag '$tag' matches package.json, tauri.conf.json, and Cargo.toml ($expected)."
 
+      - name: Ensure release tag is not already published
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          $existing = gh release view $env:RELEASE_TAG --json isDraft 2>&1
+          $existingText = ($existing | Out-String).Trim()
+          if ($LASTEXITCODE -eq 0) {
+            if (-not $existingText) {
+              Write-Error "Unexpected empty response checking release '$($env:RELEASE_TAG)'."
+              exit 1
+            }
+            $parsed = $existingText | ConvertFrom-Json
+            if (-not $parsed.isDraft) {
+              Write-Error "Release '$($env:RELEASE_TAG)' is already published. Refusing to overwrite live release assets."
+              exit 1
+            }
+            Write-Host "Draft release '$($env:RELEASE_TAG)' already exists; resuming draft release."
+          } else {
+            if ($existingText -match 'release not found|HTTP 404|Not Found') {
+              $global:LASTEXITCODE = 0
+              Write-Host "No existing release found for '$($env:RELEASE_TAG)'; proceeding."
+            } else {
+              Write-Error "Failed to check existing release '$($env:RELEASE_TAG)': $existingText"
+              exit 1
+            }
+          }
+          $global:LASTEXITCODE = 0
+          exit 0
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Audit production frontend dependencies
-        run: pnpm audit --prod --audit-level=high
+      - name: Audit frontend dependencies
+        run: pnpm audit --audit-level=high
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
@@ -88,18 +120,19 @@ jobs:
       - name: Verify landing page CSP and tests
         shell: pwsh
         run: |
-          if (Test-Path "landing-page/scripts/check-csp.mjs") {
-            node landing-page/scripts/check-csp.mjs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            node --test landing-page/scripts/verify.test.mjs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          node landing-page/scripts/check-csp.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test landing-page/scripts/verify.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run verification tests before bundling
         shell: pwsh
         run: |
           pnpm build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $overridePath = Join-Path $env:RUNNER_TEMP "tauri-ci-override.json"
+          [System.IO.File]::WriteAllText($overridePath, '{"build":{"beforeBuildCommand":""}}', $utf8NoBom)
           pnpm test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo fmt --manifest-path src-tauri/Cargo.toml --check
@@ -109,7 +142,7 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Tauri Windows installers & publish GitHub Release
+      - name: Build Tauri Windows installers & stage draft GitHub Release
         id: tauri_release
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
@@ -129,11 +162,12 @@ jobs:
             - Pure-Rust VISIONOS-first adaptive Opus & AAC-LC audio engine with 64-bit 10-band parametric Biquad EQ
             - Isolated Ephemeral Sign-In + Cookie Fallback stored securely in Windows Credential Manager (zero full web-wrapper)
             - Synced Karaoke Lyrics (LRClib & YouTube Music, with offline CJK romanization & optional muted ambient MV backdrop), SponsorBlock, Precise Volume, Quality Changer, Discord Rich Presence, and Do Not Track
+          args: --config "${{ runner.temp }}/tauri-ci-override.json"
           includeUpdaterJson: true
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
 
-      - name: Upload stable Bragi-setup.exe alias & SHA256SUMS.txt
+      - name: Upload stable Bragi-setup.exe alias, verify signatures & publish release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -141,6 +175,37 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           ARTIFACT_PATHS: ${{ steps.tauri_release.outputs.artifactPaths }}
         run: |
+          $expectedVersion = $env:RELEASE_TAG -replace '^v', ''
+          $sigFiles = @(
+            Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.sig" -File -ErrorAction SilentlyContinue
+            Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Filter "*.sig" -File -ErrorAction SilentlyContinue
+          )
+          if ($sigFiles.Count -eq 0) {
+            Write-Error "No .sig files found under src-tauri/target/release/bundle/nsis or msi."
+            exit 1
+          }
+          foreach ($sig in $sigFiles) {
+            $b64 = (Get-Content -LiteralPath $sig.FullName -Raw).Trim()
+            try {
+              $decoded = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))
+            } catch {
+              Write-Error "Failed to base64-decode signature file '$($sig.FullName)': $_"
+              exit 1
+            }
+            $trustedLine = ($decoded -split "`r?`n") | Where-Object { $_.StartsWith('trusted comment:', [System.StringComparison]::Ordinal) } | Select-Object -First 1
+            if (-not $trustedLine) {
+              Write-Error "Signature '$($sig.FullName)' does not contain a 'trusted comment:' line."
+              exit 1
+            }
+            $commentBody = $trustedLine.Substring('trusted comment:'.Length).TrimStart()
+            $fields = $commentBody -split "`t"
+            $expectedToken = "version:$expectedVersion"
+            if (-not ($fields -ccontains $expectedToken)) {
+              Write-Error "Signature '$($sig.FullName)' trusted comment missing exact '$expectedToken' token (got: $commentBody)."
+              exit 1
+            }
+          }
+          Write-Host "Verified exact 'version:$expectedVersion' in $($sigFiles.Count) .sig file(s)."
           $files = @()
           if ($env:ARTIFACT_PATHS) {
             try {
@@ -181,4 +246,6 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "SHA256SUMS.txt"), (($lines -join "`n") + "`n"), $utf8NoBom)
           Get-Content SHA256SUMS.txt
           gh release upload $env:RELEASE_TAG SHA256SUMS.txt --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release edit $env:RELEASE_TAG --draft=false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -37,12 +37,10 @@ jobs:
       - name: Verify landing page CSP and tests
         shell: pwsh
         run: |
-          if (Test-Path "landing-page/scripts/check-csp.mjs") {
-            node landing-page/scripts/check-csp.mjs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            node --test landing-page/scripts/verify.test.mjs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          node landing-page/scripts/check-csp.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test landing-page/scripts/verify.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -57,8 +55,8 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Audit production frontend dependencies
-        run: pnpm audit --prod --audit-level=high
+      - name: Audit frontend dependencies
+        run: pnpm audit --audit-level=high
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
