@@ -8,6 +8,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const MAX_SPONSORBLOCK_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SPONSOR_SEGMENTS: usize = 128;
+const MAX_SPONSOR_UUID_LEN: usize = 128;
+const MAX_SPONSOR_CATEGORY_LEN: usize = 64;
+const MAX_SPONSOR_TIMESTAMP_SECS: f64 = 86_400.0;
 static SPONSORBLOCK_HTTP: OnceLock<Client> = OnceLock::new();
 
 fn sponsorblock_http_client() -> &'static Client {
@@ -288,18 +292,41 @@ pub async fn fetch_segments(
             }
         };
 
-    let parsed: Vec<SponsorSegment> = raw_segments
-        .into_iter()
-        .filter(|s| s.segment[1] > s.segment[0])
-        .map(|s| SponsorSegment {
-            uuid: s.uuid,
-            category: s.category,
-            start: s.segment[0],
-            end: s.segment[1],
-        })
-        .collect();
+    let parsed = sanitize_sponsor_segments(raw_segments);
 
     sort_and_merge_segments(parsed)
+}
+
+fn sanitize_sponsor_segments(raw_segments: Vec<RawSkipSegment>) -> Vec<SponsorSegment> {
+    raw_segments
+        .into_iter()
+        .take(MAX_SPONSOR_SEGMENTS * 8)
+        .filter_map(|s| {
+            let [start, end] = s.segment;
+            if !start.is_finite()
+                || !end.is_finite()
+                || start < 0.0
+                || end <= start
+                || end > MAX_SPONSOR_TIMESTAMP_SECS
+            {
+                return None;
+            }
+            if s.uuid.chars().any(char::is_control) || s.category.chars().any(char::is_control) {
+                return None;
+            }
+            let uuid = s.uuid.trim();
+            let category = s.category.trim();
+            if uuid.len() > MAX_SPONSOR_UUID_LEN || category.len() > MAX_SPONSOR_CATEGORY_LEN {
+                return None;
+            }
+            Some(SponsorSegment {
+                uuid: uuid.to_string(),
+                category: category.to_string(),
+                start,
+                end,
+            })
+        })
+        .collect()
 }
 
 /// Sort segments by start time and merge overlapping intervals (ported from pear-desktop's segments.ts).
@@ -335,6 +362,7 @@ pub fn sort_and_merge_segments(mut segments: Vec<SponsorSegment>) -> Vec<Sponsor
     if let Some(cur) = current {
         compiled.push(cur);
     }
+    compiled.truncate(MAX_SPONSOR_SEGMENTS);
 
     compiled
 }
@@ -554,5 +582,89 @@ mod tests {
             "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
         ];
         assert!(filter_public_socket_addrs(mixed).is_err());
+    }
+
+    #[test]
+    fn sanitizes_and_caps_sponsorblock_segments() {
+        let invalid = vec![
+            RawSkipSegment {
+                segment: [-5.0, 10.0],
+                category: "sponsor".into(),
+                uuid: "neg-start".into(),
+            },
+            RawSkipSegment {
+                segment: [f64::NAN, 10.0],
+                category: "sponsor".into(),
+                uuid: "nan-start".into(),
+            },
+            RawSkipSegment {
+                segment: [1.0, f64::INFINITY],
+                category: "sponsor".into(),
+                uuid: "inf-end".into(),
+            },
+            RawSkipSegment {
+                segment: [10.0, 10.0],
+                category: "sponsor".into(),
+                uuid: "equal".into(),
+            },
+            RawSkipSegment {
+                segment: [12.0, 5.0],
+                category: "sponsor".into(),
+                uuid: "inverted".into(),
+            },
+            RawSkipSegment {
+                segment: [10.0, 86_400.1],
+                category: "sponsor".into(),
+                uuid: "too-long".into(),
+            },
+            RawSkipSegment {
+                segment: [1.0, 2.0],
+                category: "sponsor".into(),
+                uuid: "u".repeat(MAX_SPONSOR_UUID_LEN + 1),
+            },
+            RawSkipSegment {
+                segment: [1.0, 2.0],
+                category: "c".repeat(MAX_SPONSOR_CATEGORY_LEN + 1),
+                uuid: "oversized-cat".into(),
+            },
+            RawSkipSegment {
+                segment: [1.0, 2.0],
+                category: "sponsor\n".into(),
+                uuid: "ctrl-cat".into(),
+            },
+            RawSkipSegment {
+                segment: [1.0, 2.0],
+                category: "sponsor".into(),
+                uuid: "ctrl\x07uuid".into(),
+            },
+            RawSkipSegment {
+                segment: [10.0, 20.0],
+                category: " music_offtopic ".into(),
+                uuid: " valid-id ".into(),
+            },
+        ];
+
+        let sanitized = sanitize_sponsor_segments(invalid);
+        assert_eq!(sanitized.len(), 1);
+        assert_eq!(sanitized[0].uuid, "valid-id");
+        assert_eq!(sanitized[0].category, "music_offtopic");
+        assert_eq!(sanitized[0].start, 10.0);
+        assert_eq!(sanitized[0].end, 20.0);
+
+        // 300 disjoint valid segments get capped at MAX_SPONSOR_SEGMENTS (128)
+        let many: Vec<RawSkipSegment> = (0..300)
+            .map(|i| {
+                let start = (i * 10) as f64;
+                RawSkipSegment {
+                    segment: [start, start + 5.0],
+                    category: "sponsor".into(),
+                    uuid: format!("seg-{i}"),
+                }
+            })
+            .collect();
+        let merged = sort_and_merge_segments(sanitize_sponsor_segments(many));
+        assert_eq!(merged.len(), MAX_SPONSOR_SEGMENTS);
+        assert_eq!(merged[0].start, 0.0);
+        assert_eq!(merged[0].end, 5.0);
     }
 }

@@ -29,30 +29,58 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_deep_link::DeepLinkExt;
 
+const MAX_DEEP_LINK_LEN: usize = 2048;
+const MAX_DEEP_LINK_QUERY_PAIRS: usize = 64;
+
 /// Parse and strictly validate a `bragi://play?...` deep-link URI matching `landing-page/js/listen.js`.
 /// Accepted query keys (priority order, first present key decides): `v`, `list`, `browse`, `channel`.
 /// Rejects any other scheme, host, or invalid YouTube ID and ignores all extra tracking parameters.
 pub fn parse_bragi_deep_link(raw: &str) -> Option<DeepLinkTarget> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DEEP_LINK_LEN {
+        return None;
+    }
+
+    let parsed = url::Url::parse(trimmed).ok()?;
     if !parsed.scheme().eq_ignore_ascii_case("bragi") {
         return None;
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return None;
+    }
+
     let host_ok = parsed
         .host_str()
-        .is_some_and(|h| h.eq_ignore_ascii_case("play"));
+        .is_some_and(|h| h.eq_ignore_ascii_case("play"))
+        && (parsed.path().is_empty() || parsed.path() == "/");
     let path_ok =
         parsed.host_str().is_none() && parsed.path().trim_matches('/').eq_ignore_ascii_case("play");
     if !host_ok && !path_ok {
         return None;
     }
 
-    let pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
+    let mut v_slot: Option<String> = None;
+    let mut list_slot: Option<String> = None;
+    let mut browse_slot: Option<String> = None;
+    let mut channel_slot: Option<String> = None;
 
-    for key in ["v", "list", "browse", "channel"] {
-        let Some((_, raw_val)) = pairs.iter().find(|(k, _)| k == key) else {
+    for (k, v) in parsed.query_pairs().take(MAX_DEEP_LINK_QUERY_PAIRS) {
+        match k.as_ref() {
+            "v" if v_slot.is_none() => v_slot = Some(v.into_owned()),
+            "list" if list_slot.is_none() => list_slot = Some(v.into_owned()),
+            "browse" if browse_slot.is_none() => browse_slot = Some(v.into_owned()),
+            "channel" if channel_slot.is_none() => channel_slot = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    for (key, raw_val) in [
+        ("v", v_slot),
+        ("list", list_slot),
+        ("browse", browse_slot),
+        ("channel", channel_slot),
+    ] {
+        let Some(raw_val) = raw_val else {
             continue;
         };
         let id = raw_val.trim();
@@ -146,6 +174,19 @@ fn empty_media_response(status: u16) -> tauri::http::Response<Vec<u8>> {
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+fn validate_media_protocol_request(
+    webview_label: &str,
+    method: &tauri::http::Method,
+) -> Result<(), u16> {
+    if webview_label != "main" {
+        return Err(403);
+    }
+    if method != tauri::http::Method::GET {
+        return Err(405);
+    }
+    Ok(())
+}
+
 async fn read_media_response_body(
     upstream: &mut reqwest::Response,
     upstream_status: u16,
@@ -203,6 +244,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("bragi-media", |ctx, request, responder| {
+            if let Err(status) =
+                validate_media_protocol_request(ctx.webview_label(), request.method())
+            {
+                responder.respond(empty_media_response(status));
+                return;
+            }
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn(async move {
                 const MAX_FULL_200_BODY: u64 = 32 * 1024 * 1024;
@@ -716,7 +763,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{empty_media_response, parse_byte_range, read_media_response_body};
+    use super::{
+        empty_media_response, parse_byte_range, read_media_response_body,
+        validate_media_protocol_request,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -910,6 +960,9 @@ mod tests {
             "bragi://play?v=",
             "bragi://play?v=bad/id",
             "bragi://play?unknown=HBuKgYt4aeM",
+            "bragi://user:pass@play?v=HBuKgYt4aeM",
+            "bragi://play:8080?v=HBuKgYt4aeM",
+            "bragi://play/extra?v=HBuKgYt4aeM",
         ];
         for raw in rejected {
             assert_eq!(
@@ -918,5 +971,68 @@ mod tests {
                 "expected deep link to be rejected: {raw}"
             );
         }
+
+        // Valid trailing slash and hostless variants
+        assert_eq!(
+            parse_bragi_deep_link("bragi://play/?v=HBuKgYt4aeM"),
+            Some(DeepLinkTarget {
+                kind: "track".into(),
+                id: "HBuKgYt4aeM".into(),
+            })
+        );
+        assert_eq!(
+            parse_bragi_deep_link("bragi:play?v=HBuKgYt4aeM"),
+            Some(DeepLinkTarget {
+                kind: "track".into(),
+                id: "HBuKgYt4aeM".into(),
+            })
+        );
+
+        // Rejects URIs exceeding MAX_DEEP_LINK_LEN (2048 bytes)
+        let padding = "a".repeat(2040);
+        let too_long = format!("bragi://play?v=HBuKgYt4aeM&pad={padding}");
+        assert!(too_long.len() > super::MAX_DEEP_LINK_LEN);
+        assert_eq!(parse_bragi_deep_link(&too_long), None);
+
+        // Ignores query keys beyond MAX_DEEP_LINK_QUERY_PAIRS (64)
+        let mut many_pairs = String::from("bragi://play?");
+        for i in 0..64 {
+            if i > 0 {
+                many_pairs.push('&');
+            }
+            many_pairs.push_str(&format!("k{i}=1"));
+        }
+        many_pairs.push_str("&v=HBuKgYt4aeM");
+        assert_eq!(parse_bragi_deep_link(&many_pairs), None);
+    }
+
+    #[test]
+    fn validate_media_protocol_request_allows_only_main_webview_get() {
+        use tauri::http::Method;
+
+        assert_eq!(
+            validate_media_protocol_request("main", &Method::GET),
+            Ok(())
+        );
+        assert_eq!(
+            validate_media_protocol_request("ytm-login", &Method::GET),
+            Err(403)
+        );
+        assert_eq!(
+            validate_media_protocol_request("other", &Method::GET),
+            Err(403)
+        );
+        assert_eq!(
+            validate_media_protocol_request("main", &Method::POST),
+            Err(405)
+        );
+        assert_eq!(
+            validate_media_protocol_request("main", &Method::HEAD),
+            Err(405)
+        );
+        assert_eq!(
+            validate_media_protocol_request("main", &Method::OPTIONS),
+            Err(405)
+        );
     }
 }
