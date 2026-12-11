@@ -438,10 +438,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
         lyricsRequestSeq += 1;
         lastAutoLyricsVideoId = null;
         seekGraceUntilMs = 0;
+        if (sponsorTimer) {
+          clearTimeout(sponsorTimer);
+          sponsorTimer = null;
+        }
         set({
           player: ev.payload,
           lyrics: null,
           lyricsLoading: false,
+          sponsorToast: null,
           ...(nextConfig ? { config: nextConfig } : {}),
         });
         if (nextId && state.lyricsOpen) {

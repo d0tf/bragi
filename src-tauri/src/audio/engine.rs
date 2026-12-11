@@ -14,18 +14,52 @@ use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
+use symphonia::core::errors::SeekErrorKind;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, SeekedTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 use symphonia_opus::OpusDecoder;
+
+const END_OF_TRACK_SEEK_MARGIN_SECS: f64 = 0.5;
 
 fn secs_to_time(secs: f64) -> Time {
     let clamped = secs.max(0.0);
     let whole = clamped.trunc() as i64;
     let nanos = ((clamped.fract() * 1_000_000_000.0) as u32).min(999_999_999);
     Time::try_new(whole, nanos).unwrap_or_else(|| Time::from(whole.max(0) as u32))
+}
+
+fn time_to_secs(time: Time) -> f64 {
+    let (secs, nanos) = time.parts();
+    (secs as f64 + (nanos as f64 / 1_000_000_000.0)).max(0.0)
+}
+
+fn is_seek_target_at_track_end(target_secs: f64, duration_secs: f64) -> bool {
+    duration_secs.is_finite()
+        && target_secs.is_finite()
+        && duration_secs > 1.0
+        && target_secs >= (duration_secs - END_OF_TRACK_SEEK_MARGIN_SECS).max(0.0)
+}
+
+fn is_symphonia_out_of_range(err: &symphonia::core::errors::Error) -> bool {
+    matches!(
+        err,
+        symphonia::core::errors::Error::SeekError(SeekErrorKind::OutOfRange)
+    )
+}
+
+fn seeked_timestamp_to_secs(
+    seeked: SeekedTo,
+    time_base: Option<TimeBase>,
+    fallback_secs: f64,
+) -> f64 {
+    time_base
+        .and_then(|tb| tb.calc_time(seeked.actual_ts))
+        .map(time_to_secs)
+        .filter(|secs| secs.is_finite())
+        .unwrap_or_else(|| fallback_secs.max(0.0))
 }
 
 fn should_emit_track_ended(eof_reached: bool, ended_emitted: bool, queued_samples: usize) -> bool {
@@ -116,7 +150,10 @@ pub enum AudioCommand {
     SetLoudnessNormalization(bool),
     SetOutputDevice(Option<String>),
     UpdateEq(EqualizerConfig),
-    SetSponsorSegments(Vec<SponsorSegment>),
+    SetSponsorSegments {
+        generation: u64,
+        segments: Vec<SponsorSegment>,
+    },
     UndoSponsorSkip {
         uuid: String,
         seek_to_secs: f64,
@@ -519,6 +556,35 @@ struct DecoderContext<'a> {
     latest_generation: &'a AtomicU64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenSeekPolicy {
+    /// Initial track load / cold resume: tolerate an unseekable `start_secs` by starting from 0.0.
+    FallbackToStart,
+    /// Explicit seek / SponsorBlock skip reopen: never silently rewind a non-zero seek to 0.0.
+    Strict,
+}
+
+#[derive(Debug)]
+enum OpenDecoderError {
+    OutOfRange,
+    Failed(String),
+}
+
+impl OpenDecoderError {
+    fn into_message(self) -> String {
+        match self {
+            Self::OutOfRange => "Seek target is past the end of the audio stream".into(),
+            Self::Failed(msg) => msg,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SeekOutcome {
+    Seeked(f64),
+    ReachedEnd,
+}
+
 struct ActiveDecoder {
     generation: u64,
     stream: ResolvedAudioStream,
@@ -526,6 +592,7 @@ struct ActiveDecoder {
     format: Box<dyn symphonia::core::formats::FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
     track_id: u32,
+    time_base: Option<TimeBase>,
     src_rate: u32,
     src_channels: usize,
     duration_secs: f64,
@@ -542,9 +609,12 @@ fn open_active_decoder(
     local_path: Option<std::path::PathBuf>,
     start_secs: f64,
     remove_corrupt_cache: bool,
-) -> Result<ActiveDecoder, String> {
+    seek_policy: OpenSeekPolicy,
+) -> Result<ActiveDecoder, OpenDecoderError> {
     if !is_generation_current(ctx.latest_generation, generation) {
-        return Err("Playback generation superseded".into());
+        return Err(OpenDecoderError::Failed(
+            "Playback generation superseded".into(),
+        ));
     }
 
     let mut used_local_file = false;
@@ -587,7 +657,7 @@ fn open_active_decoder(
     };
 
     let source = source_res.map_err(|e| {
-        if local_path.is_some() && stream.url.is_empty() {
+        let msg = if local_path.is_some() && stream.url.is_empty() {
             if remove_corrupt_cache {
                 CORRUPT_CACHE_ERROR.into()
             } else {
@@ -595,12 +665,15 @@ fn open_active_decoder(
             }
         } else {
             format!("Failed to open audio stream: {e}")
-        }
+        };
+        OpenDecoderError::Failed(msg)
     })?;
 
     if !is_generation_current(ctx.latest_generation, generation) {
         drop(source);
-        return Err("Playback generation superseded".into());
+        return Err(OpenDecoderError::Failed(
+            "Playback generation superseded".into(),
+        ));
     }
 
     let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
@@ -629,19 +702,21 @@ fn open_active_decoder(
                     let _ = std::fs::remove_file(path);
                 }
             }
-            return Err(
+            return Err(OpenDecoderError::Failed(
                 if remove_corrupt_cache && used_local_file && stream.url.is_empty() {
                     CORRUPT_CACHE_ERROR.into()
                 } else {
                     format!("Failed to probe audio container: {e}")
                 },
-            );
+            ));
         }
     };
 
     if !is_generation_current(ctx.latest_generation, generation) {
         drop(format);
-        return Err("Playback generation superseded".into());
+        return Err(OpenDecoderError::Failed(
+            "Playback generation superseded".into(),
+        ));
     }
 
     let track_info = format.first_track(TrackType::Audio).and_then(|t| {
@@ -651,13 +726,13 @@ fn open_active_decoder(
                 .zip(t.time_base)
                 .map(|(f, tb)| f as f64 * (tb.numer.get() as f64 / tb.denom.get() as f64))
                 .unwrap_or(0.0);
-            Some((t.id, ap.clone(), dur))
+            Some((t.id, t.time_base, ap.clone(), dur))
         } else {
             None
         }
     });
 
-    let (track_id, audio_params, probed_dur) = match track_info {
+    let (track_id, time_base, audio_params, probed_dur) = match track_info {
         Some(info) => info,
         None => {
             // Drop FormatReader first so Windows releases the file handle before unlink.
@@ -671,13 +746,13 @@ fn open_active_decoder(
                     let _ = std::fs::remove_file(path);
                 }
             }
-            return Err(
+            return Err(OpenDecoderError::Failed(
                 if remove_corrupt_cache && used_local_file && stream.url.is_empty() {
                     CORRUPT_CACHE_ERROR.into()
                 } else {
                     "No decodable audio track in stream".into()
                 },
-            );
+            ));
         }
     };
 
@@ -714,45 +789,65 @@ fn open_active_decoder(
                     let _ = std::fs::remove_file(path);
                 }
             }
-            return Err(
+            return Err(OpenDecoderError::Failed(
                 if remove_corrupt_cache && used_local_file && stream.url.is_empty() {
                     CORRUPT_CACHE_ERROR.into()
                 } else {
                     format!("Audio codec init failed ({}): {e}", stream.info.codec)
                 },
-            );
+            ));
         }
     };
 
     if !is_generation_current(ctx.latest_generation, generation) {
         drop(decoder);
         drop(format);
-        return Err("Playback generation superseded".into());
+        return Err(OpenDecoderError::Failed(
+            "Playback generation superseded".into(),
+        ));
     }
 
     let clamped_start = start_secs.max(0.0);
     let mut actual_start = 0.0;
     if clamped_start > 0.25 {
         let seek_time = secs_to_time(clamped_start);
-        if format
-            .seek(
-                SeekMode::Coarse,
-                SeekTo::Time {
-                    time: seek_time,
-                    track_id: Some(track_id),
-                },
-            )
-            .is_ok()
-        {
-            decoder.reset();
-            actual_start = clamped_start;
+        match format.seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: seek_time,
+                track_id: Some(track_id),
+            },
+        ) {
+            Ok(seeked) => {
+                decoder.reset();
+                actual_start = seeked_timestamp_to_secs(seeked, time_base, clamped_start);
+            }
+            Err(err) => match seek_policy {
+                OpenSeekPolicy::FallbackToStart => {
+                    tracing::debug!(
+                        "Initial open seek to {clamped_start:.2}s failed ({err}); starting from 0.0s"
+                    );
+                }
+                OpenSeekPolicy::Strict => {
+                    drop(decoder);
+                    drop(format);
+                    if is_symphonia_out_of_range(&err) {
+                        return Err(OpenDecoderError::OutOfRange);
+                    }
+                    return Err(OpenDecoderError::Failed(format!(
+                        "Failed to seek reopened audio stream to {clamped_start:.2}s: {err}"
+                    )));
+                }
+            },
         }
     }
 
     if !is_generation_current(ctx.latest_generation, generation) {
         drop(decoder);
         drop(format);
-        return Err("Playback generation superseded".into());
+        return Err(OpenDecoderError::Failed(
+            "Playback generation superseded".into(),
+        ));
     }
 
     let effective_local_path = if used_local_file { local_path } else { None };
@@ -764,6 +859,7 @@ fn open_active_decoder(
         format,
         decoder,
         track_id,
+        time_base,
         src_rate,
         src_channels,
         duration_secs,
@@ -779,12 +875,21 @@ fn seek_or_reopen_active_decoder(
     active: &mut Option<ActiveDecoder>,
     pipe: &SharedAudioPipe,
     target_secs: f64,
-) -> Result<f64, String> {
+) -> Result<SeekOutcome, String> {
     let clamped = target_secs.max(0.0);
     let seek_err = {
         let Some(dec) = active.as_mut() else {
             return Err("No active audio decoder".into());
         };
+        if is_seek_target_at_track_end(clamped, dec.duration_secs) {
+            dec.decoder.reset();
+            dec.base_position_secs = dec.duration_secs;
+            dec.eof_reached = true;
+            dec.consecutive_errors = 0;
+            pipe.pcm_queue.lock().clear();
+            pipe.samples_played.store(0, Ordering::Relaxed);
+            return Ok(SeekOutcome::ReachedEnd);
+        }
         match dec.format.seek(
             SeekMode::Coarse,
             SeekTo::Time {
@@ -792,15 +897,25 @@ fn seek_or_reopen_active_decoder(
                 track_id: Some(dec.track_id),
             },
         ) {
-            Ok(_) => {
+            Ok(seeked) => {
+                let actual_pos = seeked_timestamp_to_secs(seeked, dec.time_base, clamped);
                 dec.decoder.reset();
-                dec.base_position_secs = clamped;
+                dec.base_position_secs = actual_pos;
                 dec.eof_reached = false;
                 dec.ended_emitted = false;
                 dec.consecutive_errors = 0;
                 pipe.pcm_queue.lock().clear();
                 pipe.samples_played.store(0, Ordering::Relaxed);
-                return Ok(clamped);
+                return Ok(SeekOutcome::Seeked(actual_pos));
+            }
+            Err(e) if is_symphonia_out_of_range(&e) && !dec.eof_reached && clamped > 0.25 => {
+                dec.decoder.reset();
+                dec.base_position_secs = dec.duration_secs;
+                dec.eof_reached = true;
+                dec.consecutive_errors = 0;
+                pipe.pcm_queue.lock().clear();
+                pipe.samples_played.store(0, Ordering::Relaxed);
+                return Ok(SeekOutcome::ReachedEnd);
             }
             Err(e) => e,
         }
@@ -818,7 +933,23 @@ fn seek_or_reopen_active_decoder(
     // Drop old decoder first so Windows file handles / HTTP streams are released before reopening.
     *active = None;
 
-    let reopened = open_active_decoder(ctx, generation, stream, local_path, clamped, false)?;
+    let reopened = match open_active_decoder(
+        ctx,
+        generation,
+        stream,
+        local_path,
+        clamped,
+        false,
+        OpenSeekPolicy::Strict,
+    ) {
+        Ok(dec) => dec,
+        Err(OpenDecoderError::OutOfRange) if clamped > 0.25 => {
+            pipe.pcm_queue.lock().clear();
+            pipe.samples_played.store(0, Ordering::Relaxed);
+            return Ok(SeekOutcome::ReachedEnd);
+        }
+        Err(err) => return Err(err.into_message()),
+    };
     if !is_generation_current(ctx.latest_generation, generation) {
         drop(reopened);
         pipe.clear_playback_state();
@@ -829,7 +960,7 @@ fn seek_or_reopen_active_decoder(
     *active = Some(reopened);
     pipe.pcm_queue.lock().clear();
     pipe.samples_played.store(0, Ordering::Relaxed);
-    Ok(actual_start)
+    Ok(SeekOutcome::Seeked(actual_start))
 }
 
 fn run_audio_thread(
@@ -903,6 +1034,7 @@ fn run_audio_thread(
             .is_some_and(|dec| !is_generation_current(&latest_generation, dec.generation))
         {
             pipe.clear_playback_state();
+            sponsor_segments.clear();
             ignored_sponsor_uuids.clear();
             active = None;
         }
@@ -946,6 +1078,7 @@ fn run_audio_thread(
                         local_path,
                         start_secs,
                         true,
+                        OpenSeekPolicy::FallbackToStart,
                     ) {
                         Ok(dec) => {
                             if !is_generation_current(&latest_generation, generation) {
@@ -971,11 +1104,11 @@ fn run_audio_thread(
                                 is_buffering: false,
                             });
                         }
-                        Err(msg) => {
+                        Err(err) => {
                             if is_generation_current(&latest_generation, generation) {
                                 event_cb(AudioEvent::Error {
                                     generation,
-                                    message: msg,
+                                    message: err.into_message(),
                                 });
                             } else {
                                 pipe.clear_playback_state();
@@ -989,6 +1122,7 @@ fn run_audio_thread(
                         !is_generation_current(&latest_generation, dec.generation)
                     }) {
                         pipe.clear_playback_state();
+                        sponsor_segments.clear();
                         ignored_sponsor_uuids.clear();
                         active = None;
                         continue;
@@ -1004,7 +1138,7 @@ fn run_audio_thread(
                                 &pipe,
                                 0.0,
                             ) {
-                                Ok(actual_pos) => {
+                                Ok(SeekOutcome::Seeked(actual_pos)) => {
                                     ignored_sponsor_uuids.clear();
                                     if is_generation_current(&latest_generation, generation) {
                                         pipe.is_playing.store(true, Ordering::Relaxed);
@@ -1019,8 +1153,12 @@ fn run_audio_thread(
                                         }
                                     } else {
                                         pipe.clear_playback_state();
+                                        sponsor_segments.clear();
                                         active = None;
                                     }
+                                }
+                                Ok(SeekOutcome::ReachedEnd) => {
+                                    pipe.is_playing.store(false, Ordering::Relaxed);
                                 }
                                 Err(e) => {
                                     pipe.is_playing.store(false, Ordering::Relaxed);
@@ -1033,6 +1171,7 @@ fn run_audio_thread(
                                         });
                                     } else {
                                         pipe.clear_playback_state();
+                                        sponsor_segments.clear();
                                         ignored_sponsor_uuids.clear();
                                     }
                                 }
@@ -1047,6 +1186,7 @@ fn run_audio_thread(
                 }
                 AudioCommand::Stop => {
                     pipe.clear_playback_state();
+                    sponsor_segments.clear();
                     ignored_sponsor_uuids.clear();
                     active = None;
                     active_loudness_db = None;
@@ -1061,14 +1201,21 @@ fn run_audio_thread(
                         !is_generation_current(&latest_generation, dec.generation)
                     }) {
                         pipe.clear_playback_state();
+                        sponsor_segments.clear();
                         ignored_sponsor_uuids.clear();
                         active = None;
                         continue;
                     }
-                    if let Some(generation) = active.as_ref().map(|dec| dec.generation) {
+                    if let Some((generation, was_ended)) = active
+                        .as_ref()
+                        .map(|dec| (dec.generation, dec.ended_emitted))
+                    {
                         match seek_or_reopen_active_decoder(&decoder_ctx, &mut active, &pipe, secs)
                         {
-                            Ok(actual_pos) => {
+                            Ok(SeekOutcome::Seeked(actual_pos)) => {
+                                if was_ended && actual_pos < 0.25 {
+                                    ignored_sponsor_uuids.clear();
+                                }
                                 if let Some(dec) = active.as_ref() {
                                     if is_generation_current(&latest_generation, dec.generation) {
                                         event_cb(AudioEvent::Position {
@@ -1076,6 +1223,27 @@ fn run_audio_thread(
                                             position_secs: actual_pos,
                                             duration_secs: dec.duration_secs,
                                             is_playing: pipe.is_playing.load(Ordering::Relaxed),
+                                            is_buffering: false,
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(SeekOutcome::ReachedEnd) => {
+                                if is_generation_current(&latest_generation, generation) {
+                                    if pipe.is_playing.load(Ordering::Relaxed) {
+                                        if let Some(dec) = active.as_mut() {
+                                            dec.eof_reached = true;
+                                            dec.ended_emitted = true;
+                                        }
+                                        pipe.is_playing.store(false, Ordering::Relaxed);
+                                        pipe.pcm_queue.lock().clear();
+                                        event_cb(AudioEvent::TrackEnded { generation });
+                                    } else if let Some(dec) = active.as_ref() {
+                                        event_cb(AudioEvent::Position {
+                                            generation: dec.generation,
+                                            position_secs: dec.duration_secs,
+                                            duration_secs: dec.duration_secs,
+                                            is_playing: false,
                                             is_buffering: false,
                                         });
                                     }
@@ -1174,8 +1342,13 @@ fn run_audio_thread(
                     eq_cfg = new_cfg;
                     pipe.eq.lock().apply_config(&eq_cfg, false);
                 }
-                AudioCommand::SetSponsorSegments(segs) => {
-                    sponsor_segments = segs;
+                AudioCommand::SetSponsorSegments {
+                    generation,
+                    segments,
+                } => {
+                    if is_generation_current(&latest_generation, generation) {
+                        sponsor_segments = segments;
+                    }
                 }
                 AudioCommand::UndoSponsorSkip { uuid, seek_to_secs } => {
                     record_ignored_sponsor_uuid(&mut ignored_sponsor_uuids, uuid);
@@ -1183,6 +1356,7 @@ fn run_audio_thread(
                         !is_generation_current(&latest_generation, dec.generation)
                     }) {
                         pipe.clear_playback_state();
+                        sponsor_segments.clear();
                         ignored_sponsor_uuids.clear();
                         active = None;
                         continue;
@@ -1194,7 +1368,7 @@ fn run_audio_thread(
                             &pipe,
                             seek_to_secs,
                         ) {
-                            Ok(actual_pos) => {
+                            Ok(SeekOutcome::Seeked(actual_pos)) => {
                                 if let Some(dec) = active.as_ref() {
                                     if is_generation_current(&latest_generation, dec.generation) {
                                         event_cb(AudioEvent::Position {
@@ -1205,6 +1379,17 @@ fn run_audio_thread(
                                             is_buffering: false,
                                         });
                                     }
+                                }
+                            }
+                            Ok(SeekOutcome::ReachedEnd) => {
+                                if is_generation_current(&latest_generation, generation) {
+                                    if let Some(dec) = active.as_mut() {
+                                        dec.eof_reached = true;
+                                        dec.ended_emitted = true;
+                                    }
+                                    pipe.is_playing.store(false, Ordering::Relaxed);
+                                    pipe.pcm_queue.lock().clear();
+                                    event_cb(AudioEvent::TrackEnded { generation });
                                 }
                             }
                             Err(e) => {
@@ -1231,6 +1416,7 @@ fn run_audio_thread(
             .is_some_and(|dec| !is_generation_current(&latest_generation, dec.generation))
         {
             pipe.clear_playback_state();
+            sponsor_segments.clear();
             ignored_sponsor_uuids.clear();
             active = None;
         }
@@ -1449,16 +1635,41 @@ fn run_audio_thread(
                         &pipe,
                         evt.to_secs,
                     ) {
-                        Ok(actual_pos) => {
+                        Ok(SeekOutcome::Seeked(actual_pos)) => {
                             if is_generation_current(&latest_generation, generation) {
-                                // Prevent infinite re-skipping if coarse keyframe quantization snaps back inside segment
-                                if actual_pos < evt.to_secs - 0.35 {
-                                    record_ignored_sponsor_uuid(
-                                        &mut ignored_sponsor_uuids,
-                                        evt.uuid.clone(),
-                                    );
+                                // Record every completed auto-skip for this playthrough so a
+                                // segment can never re-trigger in a loop (e.g. keyframe snap).
+                                record_ignored_sponsor_uuid(
+                                    &mut ignored_sponsor_uuids,
+                                    evt.uuid.clone(),
+                                );
+                                if let Some(dec) = active.as_ref() {
+                                    event_cb(AudioEvent::Position {
+                                        generation: dec.generation,
+                                        position_secs: actual_pos,
+                                        duration_secs: dec.duration_secs,
+                                        is_playing: pipe.is_playing.load(Ordering::Relaxed),
+                                        is_buffering: false,
+                                    });
                                 }
                                 event_cb(AudioEvent::SponsorSkipped(evt));
+                            } else {
+                                stale_active = true;
+                            }
+                        }
+                        Ok(SeekOutcome::ReachedEnd) => {
+                            if is_generation_current(&latest_generation, generation) {
+                                record_ignored_sponsor_uuid(
+                                    &mut ignored_sponsor_uuids,
+                                    evt.uuid.clone(),
+                                );
+                                if let Some(dec) = active.as_mut() {
+                                    dec.eof_reached = true;
+                                    dec.ended_emitted = true;
+                                }
+                                pipe.is_playing.store(false, Ordering::Relaxed);
+                                pipe.pcm_queue.lock().clear();
+                                event_cb(AudioEvent::TrackEnded { generation });
                             } else {
                                 stale_active = true;
                             }
@@ -1481,6 +1692,7 @@ fn run_audio_thread(
 
         if stale_active {
             pipe.clear_playback_state();
+            sponsor_segments.clear();
             ignored_sponsor_uuids.clear();
             active = None;
             continue;
@@ -1970,8 +2182,16 @@ mod tests {
         };
 
         let mut active = Some(
-            open_active_decoder(&ctx, 7, stream, Some(temp_path.clone()), 0.0, false)
-                .expect("open_active_decoder should open minimal WebM Opus file"),
+            open_active_decoder(
+                &ctx,
+                7,
+                stream,
+                Some(temp_path.clone()),
+                0.0,
+                false,
+                OpenSeekPolicy::FallbackToStart,
+            )
+            .expect("open_active_decoder should open minimal WebM Opus file"),
         );
 
         // Drain every packet through the real MKV/EBML demuxer until EOF.
@@ -2008,9 +2228,9 @@ mod tests {
 
         // Rewind to 0.0 after EOF — seek_or_reopen_active_decoder must transparently reopen
         // and reset state without failing.
-        let rewound_pos = seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 0.0)
+        let rewound_outcome = seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 0.0)
             .expect("seek_or_reopen_active_decoder should cleanly recover from MKV EOF");
-        assert!((rewound_pos - 0.0).abs() < f64::EPSILON);
+        assert_eq!(rewound_outcome, SeekOutcome::Seeked(0.0));
         assert!(pipe.pcm_queue.lock().is_empty());
         assert_eq!(pipe.samples_played.load(Ordering::Relaxed), 0);
 
@@ -2352,5 +2572,322 @@ mod tests {
         assert_eq!(res, Err("No audio output device found".to_string()));
         assert_eq!(default_calls.get(), 1);
         assert!(opened.borrow().is_empty());
+    }
+
+    #[test]
+    fn seek_target_at_track_end_helper_respects_margin_and_unknown_duration() {
+        assert!(!is_seek_target_at_track_end(210.0, 213.0));
+        assert!(!is_seek_target_at_track_end(212.49, 213.0));
+        assert!(is_seek_target_at_track_end(212.5, 213.0));
+        assert!(is_seek_target_at_track_end(213.0, 213.0));
+        assert!(is_seek_target_at_track_end(220.0, 213.0));
+        // Unknown or tiny duration must not prematurely classify seeks as end-of-track
+        assert!(!is_seek_target_at_track_end(0.0, 0.0));
+        assert!(!is_seek_target_at_track_end(10.0, 0.0));
+        assert!(!is_seek_target_at_track_end(f64::NAN, 213.0));
+    }
+
+    #[tokio::test]
+    async fn webm_opus_seek_past_end_returns_reached_end_instead_of_rewinding_to_zero() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "bragi-webm-seek-past-end-test-{}.webm",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, build_minimal_webm_opus_bytes())
+            .expect("failed to write minimal WebM Opus fixture");
+
+        let http = reqwest::Client::new();
+        let runtime = tokio::runtime::Handle::current();
+        let codec_registry = build_codec_registry();
+        let latest_generation = AtomicU64::new(11);
+        let ctx = DecoderContext {
+            http: &http,
+            runtime: &runtime,
+            codec_registry: &codec_registry,
+            latest_generation: &latest_generation,
+        };
+        let pipe = SharedAudioPipe {
+            pcm_queue: Mutex::new(VecDeque::from([0.1_f32, -0.1_f32])),
+            eq: Mutex::new(EqualizerDsp::new(48_000.0, &EqualizerConfig::default())),
+            is_playing: AtomicBool::new(true),
+            target_gain_bits: AtomicU64::new(1.0_f64.to_bits()),
+            samples_played: AtomicU64::new(512),
+            output_sample_rate: AtomicU32::new(48_000),
+        };
+        let stream = ResolvedAudioStream {
+            url: String::new(),
+            mime_type: "audio/webm; codecs=\"opus\"".into(),
+            content_length: 0,
+            duration_secs: 213.0,
+            user_agent: None,
+            loudness_db: None,
+            info: crate::models::AudioStreamInfo {
+                itag: 251,
+                codec: "opus".into(),
+                bitrate_kbps: 128,
+                sample_rate: 48_000,
+                quality_label: "Opus 128 kbps".into(),
+                source: "cache".into(),
+            },
+        };
+
+        let mut active = Some(
+            open_active_decoder(
+                &ctx,
+                11,
+                stream,
+                Some(temp_path.clone()),
+                0.0,
+                false,
+                OpenSeekPolicy::FallbackToStart,
+            )
+            .expect("open_active_decoder should open minimal WebM Opus file"),
+        );
+
+        // 1. Pre-check path: seeking within END_OF_TRACK_SEEK_MARGIN_SECS of duration_secs
+        let near_end = seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 212.8)
+            .expect("near-end seek must resolve cleanly");
+        assert_eq!(near_end, SeekOutcome::ReachedEnd);
+        assert!(pipe.pcm_queue.lock().is_empty());
+
+        // Reset EOF flag to exercise the in-place demuxer OutOfRange path when metadata duration
+        // exceeds the actual last audio frame (40ms file vs 10.0s target).
+        if let Some(dec) = active.as_mut() {
+            dec.eof_reached = false;
+        }
+        let demuxer_oor = seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 10.0)
+            .expect("in-place OutOfRange seek must return ReachedEnd, never rewind to 0.0");
+        assert_eq!(demuxer_oor, SeekOutcome::ReachedEnd);
+
+        // 2. Reopen path after EOF: drain all packets so MKV in-place seek errors on EOF, then
+        //    seek past the end. Strict reopen must return ReachedEnd and NEVER silently rewind to 0.0.
+        assert_eq!(
+            seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 0.0)
+                .expect("explicit rewind to 0.0 should still succeed"),
+            SeekOutcome::Seeked(0.0)
+        );
+        {
+            let dec = active.as_mut().unwrap();
+            while let Ok(Some(_)) = dec.format.next_packet() {}
+            dec.eof_reached = true;
+        }
+        let reopen_oor = seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 10.0)
+            .expect("post-EOF reopen OutOfRange seek must return ReachedEnd, never rewind to 0.0");
+        assert_eq!(reopen_oor, SeekOutcome::ReachedEnd);
+
+        drop(active);
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[tokio::test]
+    async fn webm_opus_sponsorblock_outro_skip_emits_track_ended_without_looping() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "bragi-webm-sb-outro-test-{}.webm",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, build_minimal_webm_opus_bytes())
+            .expect("failed to write minimal WebM Opus fixture");
+
+        let latest_generation = Arc::new(AtomicU64::new(9));
+        let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
+
+        let engine = AudioEngineHandle::spawn(
+            reqwest::Client::new(),
+            tokio::runtime::Handle::current(),
+            EqualizerConfig::default(),
+            80.0,
+            true,
+            false,
+            None,
+            Arc::clone(&latest_generation),
+            move |evt| {
+                let _ = evt_tx.send(evt);
+            },
+        );
+
+        let stream = ResolvedAudioStream {
+            url: String::new(),
+            mime_type: "audio/webm; codecs=\"opus\"".into(),
+            content_length: 0,
+            duration_secs: 213.0,
+            user_agent: None,
+            loudness_db: None,
+            info: crate::models::AudioStreamInfo {
+                itag: 251,
+                codec: "opus".into(),
+                bitrate_kbps: 128,
+                sample_rate: 48_000,
+                quality_label: "Opus 128 kbps".into(),
+                source: "cache".into(),
+            },
+        };
+
+        // Stale-generation SponsorBlock segments (gen 8) must be ignored once gen 9 is active.
+        engine.send(AudioCommand::SetSponsorSegments {
+            generation: 8,
+            segments: vec![SponsorSegment {
+                uuid: "stale-seg".into(),
+                category: "sponsor".into(),
+                start: 0.0,
+                end: 10.0,
+            }],
+        });
+        // Current-generation outro segment spanning to the end of the track.
+        engine.send(AudioCommand::SetSponsorSegments {
+            generation: 9,
+            segments: vec![SponsorSegment {
+                uuid: "outro-seg".into(),
+                category: "music_offtopic".into(),
+                start: 0.0,
+                end: 213.0,
+            }],
+        });
+        engine.send(AudioCommand::Load {
+            generation: 9,
+            stream,
+            local_path: Some(temp_path.clone()),
+            start_secs: 0.0,
+            auto_play: true,
+        });
+
+        let mut track_ended_count = 0usize;
+        let mut sponsor_skipped_count = 0usize;
+        let mut track_errors: Vec<String> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match evt_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(AudioEvent::TrackEnded { generation: 9 }) => {
+                    track_ended_count += 1;
+                    break;
+                }
+                Ok(AudioEvent::SponsorSkipped(_)) => {
+                    sponsor_skipped_count += 1;
+                }
+                Ok(AudioEvent::Error {
+                    generation: 9,
+                    message,
+                }) => {
+                    track_errors.push(message);
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert_eq!(
+            track_ended_count, 1,
+            "end-of-track SponsorBlock skip must emit TrackEnded once instead of rewinding to 0:00"
+        );
+        assert_eq!(
+            sponsor_skipped_count, 0,
+            "end-of-track skip must not leave an Undo toast targeting the next track"
+        );
+        assert!(
+            track_errors.is_empty(),
+            "unexpected track errors during SponsorBlock outro skip: {track_errors:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_set_sponsor_segments_is_ignored_by_audio_engine() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "bragi-webm-stale-sb-test-{}.webm",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, build_minimal_webm_opus_bytes())
+            .expect("failed to write minimal WebM Opus fixture");
+
+        let latest_generation = Arc::new(AtomicU64::new(12));
+        let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
+
+        let engine = AudioEngineHandle::spawn(
+            reqwest::Client::new(),
+            tokio::runtime::Handle::current(),
+            EqualizerConfig::default(),
+            80.0,
+            true,
+            false,
+            None,
+            Arc::clone(&latest_generation),
+            move |evt| {
+                let _ = evt_tx.send(evt);
+            },
+        );
+
+        let stream = ResolvedAudioStream {
+            url: String::new(),
+            mime_type: "audio/webm; codecs=\"opus\"".into(),
+            content_length: 0,
+            duration_secs: 213.0,
+            user_agent: None,
+            loudness_db: None,
+            info: crate::models::AudioStreamInfo {
+                itag: 251,
+                codec: "opus".into(),
+                bitrate_kbps: 128,
+                sample_rate: 48_000,
+                quality_label: "Opus 128 kbps".into(),
+                source: "cache".into(),
+            },
+        };
+
+        // Load generation 12 with no segments, then send a late/stale SetSponsorSegments from gen 11.
+        engine.send(AudioCommand::SetSponsorSegments {
+            generation: 12,
+            segments: Vec::new(),
+        });
+        engine.send(AudioCommand::Load {
+            generation: 12,
+            stream,
+            local_path: Some(temp_path.clone()),
+            start_secs: 0.0,
+            auto_play: true,
+        });
+        engine.send(AudioCommand::SetSponsorSegments {
+            generation: 11,
+            segments: vec![SponsorSegment {
+                uuid: "stale-outro".into(),
+                category: "outro".into(),
+                start: 0.0,
+                end: 213.0,
+            }],
+        });
+
+        let mut saw_position_ready = false;
+        let mut saw_stale_skip = false;
+        let deadline = Instant::now() + Duration::from_millis(450);
+        while Instant::now() < deadline {
+            match evt_rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(AudioEvent::Position {
+                    generation: 12,
+                    is_buffering: false,
+                    ..
+                }) => {
+                    saw_position_ready = true;
+                }
+                Ok(AudioEvent::SponsorSkipped(evt)) if evt.uuid == "stale-outro" => {
+                    saw_stale_skip = true;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        drop(engine);
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert!(
+            saw_position_ready,
+            "expected generation 12 stream to load cleanly"
+        );
+        assert!(
+            !saw_stale_skip,
+            "stale SetSponsorSegments from generation 11 must never trigger skips on generation 12"
+        );
     }
 }

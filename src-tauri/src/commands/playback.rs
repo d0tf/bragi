@@ -526,7 +526,10 @@ fn spawn_opportunistic_sponsorblock(
             ps.sponsor_segments = segments.clone();
             ps.clone()
         };
-        state.audio.send(AudioCommand::SetSponsorSegments(segments));
+        state.audio.send(AudioCommand::SetSponsorSegments {
+            generation,
+            segments,
+        });
         let _ = app.emit("player:state", snap);
     });
 }
@@ -639,7 +642,10 @@ async fn resolve_and_load_prepared_track(
             *state.current_streams.lock() = full_list;
 
             let is_cache_hit = local_path.is_some();
-            state.audio.send(AudioCommand::SetSponsorSegments(segments));
+            state.audio.send(AudioCommand::SetSponsorSegments {
+                generation,
+                segments,
+            });
             state.audio.send(AudioCommand::Load {
                 generation,
                 stream: chosen.clone(),
@@ -1433,7 +1439,10 @@ pub async fn resume_restored_track(app: AppHandle, state: SharedAppState) {
                 return;
             }
             *state.current_streams.lock() = vec![chosen.clone()];
-            state.audio.send(AudioCommand::SetSponsorSegments(segments));
+            state.audio.send(AudioCommand::SetSponsorSegments {
+                generation,
+                segments,
+            });
             state.audio.send(AudioCommand::Load {
                 generation,
                 stream: chosen.clone(),
@@ -1629,7 +1638,7 @@ pub async fn switch_audio_quality(
 
         match stream_res {
             Ok((chosen, available)) => {
-                let (next_generation, live_pos, was_playing) = {
+                let (next_generation, live_pos, was_playing, sponsor_segments) = {
                     let mut ps = state.player_state.lock();
                     if ps
                         .current_track
@@ -1645,13 +1654,22 @@ pub async fn switch_audio_quality(
                     };
                     ps.active_stream = Some(chosen.info.clone());
                     ps.available_streams = available;
-                    (next_generation, ps.position_secs, ps.is_playing)
+                    (
+                        next_generation,
+                        ps.position_secs,
+                        ps.is_playing,
+                        ps.sponsor_segments.clone(),
+                    )
                 };
                 let cache_enabled = state.config.lock().audio_cache.enabled;
                 if !state.is_playback_generation_current(next_generation) {
                     return Ok(state.player_state.lock().clone());
                 }
                 *state.current_streams.lock() = vec![chosen.clone()];
+                state.audio.send(AudioCommand::SetSponsorSegments {
+                    generation: next_generation,
+                    segments: sponsor_segments,
+                });
                 state.audio.send(AudioCommand::Load {
                     generation: next_generation,
                     stream: chosen.clone(),

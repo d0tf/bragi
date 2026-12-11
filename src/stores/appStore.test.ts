@@ -1140,4 +1140,48 @@ describe('useAppStore', () => {
     await useAppStore.getState().loadLyrics('ytmusic');
     expect(mockBragiApi.getSyncedLyrics).toHaveBeenCalledTimes(2);
   });
+
+  it('clears stale sponsorToast when player:state transitions to a different track', async () => {
+    await useAppStore.getState().init();
+    useAppStore.setState({
+      player: makePlayer({
+        current_track: TRACK_A,
+        queue: [TRACK_A, TRACK_B],
+        queue_index: 0,
+        is_playing: true,
+      }),
+    });
+
+    eventHandlers.get('sponsorblock:skipped')?.({
+      payload: {
+        category: 'music_offtopic',
+        from_secs: 0,
+        to_secs: 6,
+        uuid: 'seg-a-intro',
+      },
+    });
+    expect(useAppStore.getState().sponsorToast?.uuid).toBe('seg-a-intro');
+
+    // Same-track state updates keep the toast visible
+    eventHandlers.get('player:state')?.({
+      payload: makePlayer({
+        current_track: TRACK_A,
+        queue: [TRACK_A, TRACK_B],
+        queue_index: 0,
+        is_playing: false,
+      }),
+    });
+    expect(useAppStore.getState().sponsorToast?.uuid).toBe('seg-a-intro');
+
+    // Switching to another track immediately clears the stale toast
+    eventHandlers.get('player:state')?.({
+      payload: makePlayer({
+        current_track: TRACK_B,
+        queue: [TRACK_A, TRACK_B],
+        queue_index: 1,
+        is_playing: true,
+      }),
+    });
+    expect(useAppStore.getState().sponsorToast).toBeNull();
+  });
 });
