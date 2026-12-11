@@ -560,6 +560,7 @@ async fn resolve_via_yt_dlp(
     let mut cmd = tokio::process::Command::new(&bin_path);
     cmd.args([
         "--ignore-config",
+        "--no-netrc",
         "--no-exec",
         "-J",
         "--no-playlist",
@@ -567,6 +568,7 @@ async fn resolve_via_yt_dlp(
         "--",
         &url,
     ])
+    .env("YTDLP_NO_PLUGINS", "1")
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::null())

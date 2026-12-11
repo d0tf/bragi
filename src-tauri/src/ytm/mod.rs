@@ -69,8 +69,11 @@ pub fn validate_yt_dlp_path(custom_path: &str) -> Result<String, String> {
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'\\' || bytes[2] == b'/');
-        let is_posix_abs = trimmed.starts_with('/');
-        if !is_windows_drive_abs && !is_posix_abs {
+        let has_disallowed_colon = trimmed
+            .match_indices(':')
+            .any(|(i, _)| !(is_windows_drive_abs && i == 1));
+        let is_posix_abs = !cfg!(windows) && trimmed.starts_with('/');
+        if has_disallowed_colon || (!is_windows_drive_abs && !is_posix_abs) {
             return Err(
                 "Custom yt-dlp path must be an absolute local path or executable name".into(),
             );
@@ -101,6 +104,13 @@ pub(crate) fn find_executable_in_path_env(
     bin_name: &str,
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<std::path::PathBuf> {
+    if bin_name.is_empty()
+        || std::path::Path::new(bin_name).has_root()
+        || bin_name.contains('/')
+        || bin_name.contains('\\')
+    {
+        return None;
+    }
     let path_env = path_env?;
     let candidates: Vec<String> = if cfg!(windows) {
         if bin_name.to_ascii_lowercase().ends_with(".exe") {
@@ -220,15 +230,45 @@ pub fn is_valid_youtube_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub fn normalize_thumbnail_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        String::new()
-    } else if trimmed.starts_with("//") {
+pub fn is_allowed_artwork_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "googleusercontent.com"
+        || lower.ends_with(".googleusercontent.com")
+        || lower == "ggpht.com"
+        || lower.ends_with(".ggpht.com")
+        || lower == "ytimg.com"
+        || lower.ends_with(".ytimg.com")
+}
+
+pub fn sanitize_artwork_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let candidate = if trimmed.starts_with("//") {
         format!("https:{trimmed}")
     } else {
         trimmed.to_string()
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
     }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return None;
+    };
+    if !is_allowed_artwork_host(domain) {
+        return None;
+    }
+    Some(parsed.into())
+}
+
+pub fn normalize_thumbnail_url(url: &str) -> String {
+    sanitize_artwork_url(url).unwrap_or_default()
 }
 
 fn best_thumbnail(thumbs: &[Thumbnail]) -> String {
@@ -421,10 +461,16 @@ mod tests {
             validate_yt_dlp_path(r"C:\Program Files\yt-dlp\yt-dlp.exe").unwrap(),
             r"C:\Program Files\yt-dlp\yt-dlp.exe"
         );
+        #[cfg(not(windows))]
         assert_eq!(
             validate_yt_dlp_path("/usr/local/bin/yt-dlp").unwrap(),
             "/usr/local/bin/yt-dlp"
         );
+        #[cfg(windows)]
+        {
+            assert!(validate_yt_dlp_path("/yt-dlp.exe").is_err());
+            assert!(validate_yt_dlp_path("/usr/local/bin/yt-dlp").is_err());
+        }
 
         let rejected = [
             r"\\attacker\share\yt-dlp.exe",
@@ -436,6 +482,8 @@ mod tests {
             r"C:\tools\..\evil\yt-dlp.exe",
             "C:yt-dlp.exe",
             r"tools\yt-dlp.exe",
+            r"C:\tools\yt-dlp.exe:stream",
+            "yt-dlp.exe:stream",
         ];
         for path in rejected {
             assert!(
@@ -469,6 +517,47 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_artwork_url_allows_only_https_google_yt_cdn_hosts() {
+        assert_eq!(
+            sanitize_artwork_url("https://lh3.googleusercontent.com/cover.jpg").as_deref(),
+            Some("https://lh3.googleusercontent.com/cover.jpg")
+        );
+        assert_eq!(
+            sanitize_artwork_url("https://yt3.ggpht.com/avatar.jpg").as_deref(),
+            Some("https://yt3.ggpht.com/avatar.jpg")
+        );
+        assert_eq!(
+            sanitize_artwork_url("https://i.ytimg.com/vi/abc/hqdefault.jpg").as_deref(),
+            Some("https://i.ytimg.com/vi/abc/hqdefault.jpg")
+        );
+        assert_eq!(
+            sanitize_artwork_url("  //yt3.ggpht.com/avatar.jpg  ").as_deref(),
+            Some("https://yt3.ggpht.com/avatar.jpg")
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "https://example.com/a.jpg",
+            "https://evilgoogleusercontent.com/a.jpg",
+            "https://googleusercontent.com.evil.com/a.jpg",
+            "https://lh3.googleusercontent.com:8443/a.jpg",
+            "https://user:pass@i.ytimg.com/a.jpg",
+            "http://i.ytimg.com/a.jpg",
+            "data:image/svg+xml,<svg/>",
+            "https://127.0.0.1/a.jpg",
+            "https://i.ytimg.com/a\n.jpg",
+            "https://i.ytimg.com/a\x00.jpg",
+        ] {
+            assert_eq!(
+                sanitize_artwork_url(rejected),
+                None,
+                "expected rejection for {rejected}"
+            );
+        }
+    }
+
+    #[test]
     fn normalizes_protocol_relative_thumbnail_urls() {
         assert_eq!(
             normalize_thumbnail_url("//lh3.googleusercontent.com/cover.jpg"),
@@ -478,6 +567,7 @@ mod tests {
             normalize_thumbnail_url("https://i.ytimg.com/vi/abc/hqdefault.jpg"),
             "https://i.ytimg.com/vi/abc/hqdefault.jpg"
         );
+        assert_eq!(normalize_thumbnail_url("https://example.com/a.jpg"), "");
         assert_eq!(normalize_thumbnail_url("   "), "");
     }
 
@@ -586,10 +676,22 @@ mod tests {
             .expect("join relative-only PATH");
         let rejected = find_executable_in_path_env("yt-dlp", Some(path_only_relative.as_os_str()));
 
+        let rooted_rejected =
+            find_executable_in_path_env("/yt-dlp.exe", Some(path_with_abs.as_os_str()));
+        let slash_rejected =
+            find_executable_in_path_env("sub/yt-dlp", Some(path_with_abs.as_os_str()));
+        let backslash_rejected =
+            find_executable_in_path_env(r"\yt-dlp.exe", Some(path_with_abs.as_os_str()));
+        let empty_rejected = find_executable_in_path_env("", Some(path_with_abs.as_os_str()));
+
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         assert_eq!(resolved.as_deref(), Some(expected_bin.as_path()));
         assert_eq!(rejected, None);
+        assert_eq!(rooted_rejected, None);
+        assert_eq!(slash_rejected, None);
+        assert_eq!(backslash_rejected, None);
+        assert_eq!(empty_rejected, None);
     }
 
     #[test]

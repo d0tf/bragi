@@ -96,37 +96,7 @@ pub(crate) async fn build_authenticated_state(http: &Client, rp: &RustyPipe) -> 
 }
 
 fn normalize_avatar_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let candidate = if trimmed.starts_with("//") {
-        format!("https:{trimmed}")
-    } else {
-        trimmed.to_string()
-    };
-    let parsed = url::Url::parse(&candidate).ok()?;
-    if parsed.scheme() != "https" {
-        return None;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
-        return None;
-    }
-    let host = parsed
-        .host_str()?
-        .to_ascii_lowercase()
-        .trim_end_matches('.')
-        .to_string();
-    let allowed = host == "googleusercontent.com"
-        || host.ends_with(".googleusercontent.com")
-        || host == "ggpht.com"
-        || host.ends_with(".ggpht.com")
-        || host == "ytimg.com"
-        || host.ends_with(".ytimg.com");
-    if !allowed {
-        return None;
-    }
-    Some(parsed.into())
+    crate::ytm::sanitize_artwork_url(raw)
 }
 
 fn extract_json_text(val: Option<&Value>) -> Option<String> {

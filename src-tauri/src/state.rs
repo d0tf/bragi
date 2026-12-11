@@ -447,7 +447,7 @@ impl AppState {
                 title: Some(&track.title),
                 artist: Some(&track.artist),
                 album: track.album.as_deref(),
-                cover_url: cover,
+                cover_url: cover.as_deref(),
                 duration: dur,
             });
             if let Err(err) = res {
@@ -553,13 +553,8 @@ pub fn build_last_session_snapshot(ps: &PlayerStateSnapshot) -> Option<LastSessi
     })
 }
 
-fn sanitize_artwork_url(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if crate::ytm::is_valid_https_stream_url(trimmed) {
-        Some(trimmed)
-    } else {
-        None
-    }
+fn sanitize_artwork_url(raw: &str) -> Option<String> {
+    crate::ytm::sanitize_artwork_url(raw)
 }
 
 pub fn load_last_session(path: &Path) -> Option<LastSessionSnapshot> {
@@ -944,10 +939,27 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_artwork_url_allows_public_https_and_rejects_http_or_loopback() {
+    fn sanitize_artwork_url_allows_google_yt_cdn_and_rejects_other_hosts() {
         assert_eq!(
-            sanitize_artwork_url("  https://lh3.googleusercontent.com/cover  "),
+            sanitize_artwork_url("  https://lh3.googleusercontent.com/cover  ").as_deref(),
             Some("https://lh3.googleusercontent.com/cover")
+        );
+        assert_eq!(
+            sanitize_artwork_url("//yt3.ggpht.com/avatar.jpg").as_deref(),
+            Some("https://yt3.ggpht.com/avatar.jpg")
+        );
+        assert_eq!(
+            sanitize_artwork_url("https://i.ytimg.com/vi/abc/hqdefault.jpg").as_deref(),
+            Some("https://i.ytimg.com/vi/abc/hqdefault.jpg")
+        );
+        assert_eq!(sanitize_artwork_url("https://example.com/a.jpg"), None);
+        assert_eq!(
+            sanitize_artwork_url("https://lh3.googleusercontent.com:8443/cover"),
+            None
+        );
+        assert_eq!(
+            sanitize_artwork_url("https://user:pass@i.ytimg.com/a.jpg"),
+            None
         );
         assert_eq!(sanitize_artwork_url("http://i.ytimg.com/a.jpg"), None);
         assert_eq!(sanitize_artwork_url("https://127.0.0.1/a.png"), None);

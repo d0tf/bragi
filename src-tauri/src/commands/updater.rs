@@ -1,7 +1,7 @@
 use crate::state::SharedAppState;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
@@ -12,6 +12,7 @@ const UPDATER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_UPDATE_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 static UPDATE_INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static UPDATER_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateCheckResult {
@@ -134,6 +135,29 @@ fn validate_update_download_url(url: &url::Url) -> Result<(), String> {
             "Update download host `{host}` is not an allowed GitHub release host."
         )),
     }
+}
+
+fn build_updater_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= crate::ytm::MAX_SAFE_HTTP_REDIRECTS {
+            return attempt.error("too many HTTP redirects during update download");
+        }
+        if let Err(reason) = validate_update_download_url(attempt.url()) {
+            return attempt.error(reason);
+        }
+        attempt.follow()
+    })
+}
+
+fn updater_http_client() -> &'static reqwest::Client {
+    UPDATER_HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(crate::plugins::sponsorblock::PublicIpDnsResolver))
+            .redirect(build_updater_redirect_policy())
+            .build()
+            .expect("failed to build updater HTTP client")
+    })
 }
 
 async fn download_update_bytes_bounded<F>(
@@ -265,7 +289,7 @@ pub async fn install_update(
 
     let app_progress = app.clone();
     let bytes = download_update_bytes_bounded(
-        &state.http,
+        updater_http_client(),
         &update.download_url,
         MAX_UPDATE_DOWNLOAD_BYTES,
         UPDATER_DOWNLOAD_TIMEOUT,
@@ -509,5 +533,71 @@ mod tests {
         .expect_err("HTTP 500 must fail");
         assert!(err500.contains("HTTP status 500"));
         let _ = err500_task.await;
+    }
+
+    #[tokio::test]
+    async fn updater_redirect_policy_blocks_off_allowlist_hosts_and_ports() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind updater redirect test listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = Vec::with_capacity(512);
+                let mut chunk = [0u8; 512];
+                loop {
+                    let n = match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 4096 {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&req_buf);
+                let location = if req.starts_with("GET /to-evil-host ") {
+                    "https://evil.example/asset.exe"
+                } else if req.starts_with("GET /to-custom-port ") {
+                    "https://github.com:8443/d0tf/bragi/releases/download/v0.1.1/Bragi.exe"
+                } else {
+                    "http://127.0.0.1/asset.exe"
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(build_updater_redirect_policy())
+            .build()
+            .expect("build client with updater redirect policy");
+
+        for path in ["/to-evil-host", "/to-custom-port", "/to-loopback-http"] {
+            let err = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .expect_err("expected off-allowlist redirect to be blocked");
+            assert!(
+                err.is_redirect(),
+                "expected redirect error for {path}, got: {err:?}"
+            );
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 }

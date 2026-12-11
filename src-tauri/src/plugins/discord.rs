@@ -379,13 +379,8 @@ fn build_discord_watch_url(video_id: &str) -> Option<String> {
     }
 }
 
-fn select_discord_large_image(thumbnail_url: &str) -> &str {
-    let trimmed = thumbnail_url.trim();
-    if crate::ytm::is_valid_https_stream_url(trimmed) {
-        trimmed
-    } else {
-        "bragi_logo"
-    }
+fn select_discord_large_image(thumbnail_url: &str) -> String {
+    crate::ytm::sanitize_artwork_url(thumbnail_url).unwrap_or_else(|| "bragi_logo".to_string())
 }
 
 /// Resolve the 3rd-line album tooltip text (`assets.large_text`) for Discord Listening presence.
@@ -419,7 +414,7 @@ fn send_presence(
     let large_text = resolve_discord_large_text(track.album.as_deref(), is_playing);
 
     let large_image = select_discord_large_image(&track.thumbnail_url);
-    let mut assets = activity::Assets::new().large_image(large_image);
+    let mut assets = activity::Assets::new().large_image(&large_image);
     if let Some(ref text) = large_text {
         assets = assets.large_text(text);
     }
@@ -528,6 +523,22 @@ mod tests {
         assert_eq!(
             select_discord_large_image("  https://i.ytimg.com/vi/abc/hqdefault.jpg  "),
             "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+        );
+        assert_eq!(
+            select_discord_large_image("//lh3.googleusercontent.com/cover.jpg"),
+            "https://lh3.googleusercontent.com/cover.jpg"
+        );
+        assert_eq!(
+            select_discord_large_image("https://example.com/a.jpg"),
+            "bragi_logo"
+        );
+        assert_eq!(
+            select_discord_large_image("https://i.ytimg.com:8443/a.jpg"),
+            "bragi_logo"
+        );
+        assert_eq!(
+            select_discord_large_image("https://user:pass@i.ytimg.com/a.jpg"),
+            "bragi_logo"
         );
         assert_eq!(
             select_discord_large_image("http://i.ytimg.com/a.jpg"),
