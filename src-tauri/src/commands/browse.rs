@@ -71,6 +71,7 @@ pub async fn get_collection_detail(
             return Ok(cached);
         }
     }
+    let login_gen = state.auth.current_login_generation();
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let ytm_cookie = state.auth.get_ytm_cookie().await;
     let detail = ytm::get_collection(
@@ -82,10 +83,12 @@ pub async fn get_collection_detail(
         &kind,
     )
     .await?;
-    state
-        .fetch_cache
-        .lock()
-        .put_collection(&kind, &id, detail.clone());
+    if state.auth.current_login_generation() == login_gen {
+        state
+            .fetch_cache
+            .lock()
+            .put_collection(&kind, &id, detail.clone());
+    }
     Ok(detail)
 }
 
@@ -143,6 +146,7 @@ pub async fn get_library_data(
             return Ok(cached);
         }
     }
+    let login_gen = state.auth.current_login_generation();
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let ytm_cookie = state.auth.get_ytm_cookie().await;
     let data = ytm::fetch_library(
@@ -153,7 +157,9 @@ pub async fn get_library_data(
         local_recent,
     )
     .await;
-    state.fetch_cache.lock().put_library(data.clone());
+    if state.auth.current_login_generation() == login_gen {
+        state.fetch_cache.lock().put_library(data.clone());
+    }
     Ok(data)
 }
 

@@ -249,22 +249,32 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
     if let Err(err) = controls.attach(move |event: MediaControlEvent| match event {
         MediaControlEvent::Play => {
             let needs_cold_load = state.current_streams.lock().is_empty();
-            let (has_track, snap, pos) = {
+            let (cold_load, snap, pos) = {
                 let mut ps = state.player_state.lock();
-                if ps.current_track.is_none() {
+                if ps.current_track.is_none() || (ps.is_playing && ps.is_buffering) {
                     return;
                 }
                 ps.is_playing = true;
-                if needs_cold_load {
+                let cold_load = if needs_cold_load {
                     ps.is_buffering = true;
-                }
-                (true, ps.clone(), ps.position_secs)
+                    ps.error_message = None;
+                    let generation = state.next_playback_generation();
+                    ps.current_track
+                        .clone()
+                        .map(|track| (track, ps.position_secs.max(0.0), generation))
+                } else {
+                    None
+                };
+                (cold_load, ps.clone(), ps.position_secs)
             };
-            if has_track && needs_cold_load {
+            if let Some((track, start_secs, generation)) = cold_load {
                 let app_h = app_handle.clone();
                 let st = state.clone();
                 tauri::async_runtime::spawn(async move {
-                    crate::commands::resume_restored_track(app_h, st).await;
+                    crate::commands::resume_restored_track(
+                        app_h, st, track, start_secs, generation,
+                    )
+                    .await;
                 });
             } else {
                 state.audio.send(AudioCommand::Play);
@@ -287,23 +297,33 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
         }
         MediaControlEvent::Toggle => {
             let needs_cold_load = state.current_streams.lock().is_empty();
-            let (transition, snap) = {
+            let (transition, cold_load_generation, snap) = {
                 let mut ps = state.player_state.lock();
                 let Some(transition) =
                     crate::commands::apply_toggle_play_pause_state(&mut ps, needs_cold_load)
                 else {
                     return;
                 };
-                if !transition.next_playing && transition.cancelled_buffering {
-                    let _ = state.next_playback_generation();
-                }
-                (transition, ps.clone())
+                let cold_gen = if transition.next_playing && needs_cold_load {
+                    Some(state.next_playback_generation())
+                } else {
+                    if !transition.next_playing && transition.cancelled_buffering {
+                        let _ = state.next_playback_generation();
+                    }
+                    None
+                };
+                (transition, cold_gen, ps.clone())
             };
-            if transition.next_playing && needs_cold_load {
+            if let Some(generation) = cold_load_generation {
                 let app_h = app_handle.clone();
                 let st = state.clone();
+                let track = transition.track;
+                let start_secs = transition.position_secs.max(0.0);
                 tauri::async_runtime::spawn(async move {
-                    crate::commands::resume_restored_track(app_h, st).await;
+                    crate::commands::resume_restored_track(
+                        app_h, st, track, start_secs, generation,
+                    )
+                    .await;
                 });
             } else {
                 state.audio.send(if transition.next_playing {
@@ -328,7 +348,7 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
             let app_h = app_handle.clone();
             let st = state.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = crate::commands::advance_playback_next(app_h, st, false).await;
+                let _ = crate::commands::advance_playback_next(app_h, st, false, None).await;
             });
         }
         MediaControlEvent::Previous => {
@@ -448,23 +468,33 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
             "tray_show" => toggle_main_window(app),
             "tray_play_pause" => {
                 let needs_cold_load = state_menu.current_streams.lock().is_empty();
-                let (transition, snap) = {
+                let (transition, cold_load_generation, snap) = {
                     let mut ps = state_menu.player_state.lock();
                     let Some(transition) =
                         crate::commands::apply_toggle_play_pause_state(&mut ps, needs_cold_load)
                     else {
                         return;
                     };
-                    if !transition.next_playing && transition.cancelled_buffering {
-                        let _ = state_menu.next_playback_generation();
-                    }
-                    (transition, ps.clone())
+                    let cold_gen = if transition.next_playing && needs_cold_load {
+                        Some(state_menu.next_playback_generation())
+                    } else {
+                        if !transition.next_playing && transition.cancelled_buffering {
+                            let _ = state_menu.next_playback_generation();
+                        }
+                        None
+                    };
+                    (transition, cold_gen, ps.clone())
                 };
-                if transition.next_playing && needs_cold_load {
+                if let Some(generation) = cold_load_generation {
                     let app_h = app.clone();
                     let st = state_menu.clone();
+                    let track = transition.track;
+                    let start_secs = transition.position_secs.max(0.0);
                     tauri::async_runtime::spawn(async move {
-                        crate::commands::resume_restored_track(app_h, st).await;
+                        crate::commands::resume_restored_track(
+                            app_h, st, track, start_secs, generation,
+                        )
+                        .await;
                     });
                 } else {
                     state_menu.audio.send(if transition.next_playing {
@@ -490,7 +520,7 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
                 let app_h = app.clone();
                 let st = state_menu.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _ = crate::commands::advance_playback_next(app_h, st, false).await;
+                    let _ = crate::commands::advance_playback_next(app_h, st, false, None).await;
                 });
             }
             "tray_prev" => {

@@ -294,6 +294,9 @@ pub fn run() {
                 match req.send().await {
                     Ok(mut upstream) => {
                         let upstream_status = upstream.status().as_u16();
+                        if upstream_status == 403 || upstream_status == 410 {
+                            state.remove_ambient_video(&key);
+                        }
                         let allowed = upstream_status == 206 || (start == 0 && upstream_status == 200);
                         if !allowed {
                             responder.respond(empty_media_response(502));
@@ -504,13 +507,35 @@ pub fn run() {
                                 if !st_next.is_playback_generation_current(generation) {
                                     return;
                                 }
-                                let _ =
-                                    crate::commands::advance_playback_next(app_h, st_next, true)
-                                        .await;
+                                let _ = crate::commands::advance_playback_next(
+                                    app_h,
+                                    st_next,
+                                    true,
+                                    Some(generation),
+                                )
+                                .await;
                             });
                         }
                         AudioEvent::SponsorSkipped(skip_evt) => {
-                            let _ = app_handle_audio.emit("sponsorblock:skipped", skip_evt);
+                            let new_pos = skip_evt.to_secs;
+                            let matched = {
+                                let mut ps = st.player_state.lock();
+                                if ps.sponsor_segments.iter().any(|s| s.uuid == skip_evt.uuid) {
+                                    if new_pos.is_finite() && new_pos >= 0.0 {
+                                        ps.position_secs = new_pos;
+                                    }
+                                    Some((ps.current_track.clone(), ps.is_playing, ps.duration_secs))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((track_opt, is_playing, dur)) = matched {
+                                st.update_smtc_playback(is_playing, new_pos);
+                                if let Some(track) = track_opt {
+                                    st.discord.update_track(track, is_playing, new_pos, dur);
+                                }
+                                let _ = app_handle_audio.emit("sponsorblock:skipped", skip_evt);
+                            }
                         }
                         AudioEvent::Error {
                             generation,
@@ -549,6 +574,14 @@ pub fn run() {
                                 st.current_streams.lock().clear();
                             }
                             st.update_smtc_playback(false, pos);
+                            if let Some(ref track) = snap.current_track {
+                                st.discord.update_track(
+                                    track.clone(),
+                                    false,
+                                    pos,
+                                    snap.duration_secs,
+                                );
+                            }
                             let _ = app_handle_audio.emit("player:state", snap);
                         }
                     }
@@ -598,6 +631,8 @@ pub fn run() {
                 playback_generation,
                 radio_expand_lock: tokio::sync::Mutex::new(()),
                 config_save_seq: AtomicU64::new(0),
+                quality_switch_seq: AtomicU64::new(0),
+                sponsorblock_seq: AtomicU64::new(0),
                 window_visible: AtomicBool::new(true),
                 quitting: AtomicBool::new(false),
                 window_parked_in_tray: AtomicBool::new(false),
@@ -680,11 +715,13 @@ pub fn run() {
             let state_auth = state.clone();
             let app_auth = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let auth_state = state_auth
+                if let Some(auth_state) = state_auth
                     .auth
                     .check_existing_session(&state_auth.http, &state_auth.rustypipe)
-                    .await;
-                let _ = app_auth.emit("auth:state-changed", auth_state);
+                    .await
+                {
+                    let _ = app_auth.emit("auth:state-changed", auth_state);
+                }
             });
 
             Ok(())

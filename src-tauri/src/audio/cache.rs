@@ -315,6 +315,35 @@ impl AudioCache {
             save_index(&cache_dir, &index);
         }
 
+        // Sweep unindexed orphaned `.webm`, `.m4a`, and `.tmp` files left behind on disk
+        // (e.g., from Windows sharing violations during prior eviction/clear or aborted writes).
+        let referenced_files: HashSet<String> = index
+            .entries
+            .values()
+            .map(|e| e.file_name.clone())
+            .collect();
+        if let Ok(read_dir) = std::fs::read_dir(&cache_dir) {
+            for item in read_dir.flatten() {
+                let path = item.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if referenced_files.contains(file_name) {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                if matches!(ext.as_deref(), Some("webm" | "m4a" | "tmp")) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+
         Self {
             inner: Arc::new(AudioCacheInner {
                 cache_dir,
@@ -1409,6 +1438,36 @@ mod tests {
         let index_after_delete =
             std::fs::read(dir.join("index.json")).expect("read index.json after delete");
         assert_eq!(index_before, index_after_delete);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_sweeps_unindexed_orphan_audio_and_tmp_files_while_preserving_indexed() {
+        let dir = make_temp_dir("orphan-sweep");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+        let stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+        let payload = vec![0x1A, 0x45, 0xDF, 0xA3, 1, 2, 3, 4];
+
+        cache
+            .put_bytes("dQw4w9WgXcQ", &stream, &payload)
+            .expect("store indexed track");
+        drop(cache);
+
+        // Place unindexed orphan files directly inside cache_dir alongside an unrelated file.
+        std::fs::write(dir.join("orphan_vid1.webm"), b"stale-webm").expect("write orphan webm");
+        std::fs::write(dir.join("orphan_vid2.m4a"), b"stale-m4a").expect("write orphan m4a");
+        std::fs::write(dir.join("partial_write.tmp"), b"stale-tmp").expect("write orphan tmp");
+        std::fs::write(dir.join("notes.txt"), b"keep-me").expect("write unrelated file");
+
+        let reloaded = AudioCache::new(dir.clone(), 1024 * 1024);
+        assert!(!dir.join("orphan_vid1.webm").exists());
+        assert!(!dir.join("orphan_vid2.m4a").exists());
+        assert!(!dir.join("partial_write.tmp").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join("dQw4w9WgXcQ.webm").exists());
+        assert_eq!(reloaded.stats().entry_count, 1);
+        assert!(reloaded.get("dQw4w9WgXcQ").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

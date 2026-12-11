@@ -76,7 +76,7 @@ pub async fn start_ytm_webview_login(
             }
             let Some(win) = app_h.get_webview_window(YTM_LOGIN_WINDOW_LABEL) else {
                 let _ = app_h.emit("auth:webview-closed", ());
-                st.auth.purge_webview_profile_dir().await;
+                st.auth.purge_webview_profile_dir(Some(generation)).await;
                 return;
             };
 
@@ -122,14 +122,14 @@ pub async fn start_ytm_webview_login(
                     st.next_prefetch.lock().clear();
                     let _ = win.destroy();
                     let _ = app_h.emit("auth:state-changed", auth_state);
-                    st.auth.purge_webview_profile_dir().await;
+                    st.auth.purge_webview_profile_dir(Some(generation)).await;
                     return;
                 }
                 Err(e) if e.starts_with("Failed to store session") => {
                     tracing::error!("YouTube Music popup sign-in storage failed: {e}");
                     let _ = win.destroy();
                     let _ = app_h.emit("auth:webview-error", e);
-                    st.auth.purge_webview_profile_dir().await;
+                    st.auth.purge_webview_profile_dir(Some(generation)).await;
                     return;
                 }
                 Err(e) => {
@@ -147,13 +147,13 @@ pub async fn cancel_ytm_login(
     app: AppHandle,
     state: State<'_, SharedAppState>,
 ) -> Result<(), String> {
-    state.auth.cancel_pending_login().await;
+    let generation = state.auth.cancel_pending_login().await;
     if let Some(win) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
         let _ = win.destroy();
     }
     let st = state.inner().clone();
     tauri::async_runtime::spawn(async move {
-        st.auth.purge_webview_profile_dir().await;
+        st.auth.purge_webview_profile_dir(Some(generation)).await;
     });
     Ok(())
 }
@@ -175,7 +175,7 @@ pub async fn login_with_cookie(
         let _ = win.destroy();
         let st = state.inner().clone();
         tauri::async_runtime::spawn(async move {
-            st.auth.purge_webview_profile_dir().await;
+            st.auth.purge_webview_profile_dir(Some(generation)).await;
         });
     }
     let auth_state = state
@@ -232,7 +232,7 @@ pub async fn poll_browser_login(
 
 #[tauri::command]
 pub async fn cancel_browser_login(state: State<'_, SharedAppState>) -> Result<(), String> {
-    state.auth.cancel_pending_login().await;
+    let _ = state.auth.cancel_pending_login().await;
     Ok(())
 }
 
@@ -244,6 +244,8 @@ pub async fn logout(app: AppHandle, state: State<'_, SharedAppState>) -> Result<
     state.fetch_cache.lock().clear();
     state.next_prefetch.lock().clear();
     let cleared = state.auth.logout(&state.rustypipe).await;
+    state.fetch_cache.lock().clear();
+    state.next_prefetch.lock().clear();
     let _ = app.emit("auth:state-changed", cleared.clone());
     Ok(cleared)
 }

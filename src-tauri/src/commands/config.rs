@@ -2,8 +2,9 @@ use crate::audio::engine::AudioCommand;
 use crate::config::{AppConfig, EqPreset, EqualizerConfig, builtin_eq_presets};
 use crate::plugins::precise_volume::step_volume;
 use crate::plugins::sponsorblock;
-use crate::state::SharedAppState;
+use crate::state::{SharedAppState, SponsorBlockRefreshGuard, should_apply_sponsorblock_segments};
 use crate::ytm;
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -96,11 +97,19 @@ pub fn update_config(
     ytm::validate_yt_dlp_path(&new_config.quality_changer.yt_dlp_path)?;
     sponsorblock::validate_sponsorblock_url(&new_config.sponsorblock.api_url)?;
 
-    let (merged, effects) = {
+    let (merged, effects, sb_seq) = {
         let mut cfg = state.config.lock();
         let (merged, effects) = merge_config_update(&cfg, new_config);
         *cfg = merged.clone();
-        (merged, effects)
+        if effects.quality_changed {
+            state.quality_switch_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        let sb_seq = if effects.sponsorblock_changed {
+            state.sponsorblock_seq.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            state.sponsorblock_seq.load(Ordering::SeqCst)
+        };
+        (merged, effects, sb_seq)
     };
     state.persist_config();
 
@@ -141,6 +150,89 @@ pub fn update_config(
         || (effects.cache_enabled_changed && !merged.audio_cache.enabled)
     {
         state.next_prefetch.lock().clear();
+    }
+
+    // Apply SponsorBlock toggle / category / API changes live to the active track
+    if effects.sponsorblock_changed {
+        if !merged.sponsorblock.enabled || merged.sponsorblock.categories.is_empty() {
+            let snap_opt = {
+                let mut ps = state.player_state.lock();
+                if state.sponsorblock_seq.load(Ordering::SeqCst) == sb_seq
+                    && (ps.current_track.is_some() || !ps.sponsor_segments.is_empty())
+                {
+                    let live_disabled = {
+                        let cfg = state.config.lock();
+                        !cfg.sponsorblock.enabled || cfg.sponsorblock.categories.is_empty()
+                    };
+                    if live_disabled {
+                        let generation = state.current_playback_generation();
+                        ps.sponsor_segments.clear();
+                        state.audio.send(AudioCommand::SetSponsorSegments {
+                            generation,
+                            segments: Vec::new(),
+                        });
+                        Some(ps.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = snap_opt {
+                let _ = app.emit("player:state", snap);
+            }
+        } else {
+            let active_track = {
+                let ps = state.player_state.lock();
+                ps.current_track
+                    .as_ref()
+                    .filter(|t| ytm::is_valid_youtube_id(&t.video_id))
+                    .map(|t| (t.video_id.clone(), state.current_playback_generation()))
+            };
+            if let Some((video_id, generation)) = active_track {
+                let st = state.inner().clone();
+                let app_h = app.clone();
+                let sb_cfg = merged.sponsorblock.clone();
+                let dnt_cfg = merged.do_not_track.clone();
+                tauri::async_runtime::spawn(async move {
+                    let segments = sponsorblock::fetch_segments(
+                        &st.http, &video_id, &sb_cfg, &dnt_cfg, &st.dnt,
+                    )
+                    .await;
+                    if st.sponsorblock_seq.load(Ordering::SeqCst) != sb_seq
+                        || !st.is_playback_generation_current(generation)
+                    {
+                        return;
+                    }
+                    let snap = {
+                        let mut ps = st.player_state.lock();
+                        let live_sb = st.config.lock().sponsorblock.clone();
+                        if !should_apply_sponsorblock_segments(
+                            &ps,
+                            &st.playback_generation,
+                            &st.sponsorblock_seq,
+                            &live_sb,
+                            &SponsorBlockRefreshGuard {
+                                expected_generation: generation,
+                                expected_sb_seq: sb_seq,
+                                video_id: &video_id,
+                                snapshot_sb: &sb_cfg,
+                            },
+                        ) {
+                            return;
+                        }
+                        ps.sponsor_segments = segments.clone();
+                        st.audio.send(AudioCommand::SetSponsorSegments {
+                            generation,
+                            segments,
+                        });
+                        ps.clone()
+                    };
+                    let _ = app_h.emit("player:state", snap);
+                });
+            }
+        }
     }
 
     // Sync Discord Rich Presence live only when Discord settings actually changed
@@ -383,5 +475,92 @@ mod tests {
         assert!(merged.discord.auto_reconnect);
         assert!(!merged.synced_lyrics.show_romanization);
         assert!(merged.synced_lyrics.romanization_default_applied);
+    }
+
+    #[test]
+    fn sponsorblock_refresh_guard_rejects_stale_seq_disabled_config_and_mismatched_track() {
+        use crate::config::SponsorBlockConfig;
+        use crate::models::{PlayerStateSnapshot, TrackItem};
+        use crate::state::{
+            PlaybackGeneration, SponsorBlockRefreshGuard, should_apply_sponsorblock_segments,
+        };
+        use std::sync::atomic::AtomicU64;
+
+        let pg = PlaybackGeneration::new();
+        let g1 = pg.next();
+        let sb_seq = AtomicU64::new(1);
+        let snapshot_sb = SponsorBlockConfig {
+            enabled: true,
+            categories: vec!["sponsor".into()],
+            api_url: "https://sponsor.ajay.app".into(),
+            ..SponsorBlockConfig::default()
+        };
+        let mut live_sb = snapshot_sb.clone();
+
+        let ps = PlayerStateSnapshot {
+            current_track: Some(TrackItem {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "Song".into(),
+                artist: "Artist".into(),
+                artist_id: None,
+                album: None,
+                album_id: None,
+                duration_secs: 200,
+                thumbnail_url: String::new(),
+            }),
+            ..Default::default()
+        };
+
+        let guard = SponsorBlockRefreshGuard {
+            expected_generation: g1,
+            expected_sb_seq: 1,
+            video_id: "dQw4w9WgXcQ",
+            snapshot_sb: &snapshot_sb,
+        };
+
+        // Matching generation, sequence, track, and live config -> allowed.
+        assert!(should_apply_sponsorblock_segments(
+            &ps, &pg, &sb_seq, &live_sb, &guard,
+        ));
+
+        // Bumping sponsorblock_seq (concurrent config toggle) -> rejected.
+        sb_seq.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(!should_apply_sponsorblock_segments(
+            &ps, &pg, &sb_seq, &live_sb, &guard,
+        ));
+        sb_seq.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        // Live SponsorBlock disabled -> rejected even if sequence were unchanged.
+        live_sb.enabled = false;
+        assert!(!should_apply_sponsorblock_segments(
+            &ps, &pg, &sb_seq, &live_sb, &guard,
+        ));
+        live_sb.enabled = true;
+
+        // Live categories changed -> rejected.
+        live_sb.categories = vec!["intro".into()];
+        assert!(!should_apply_sponsorblock_segments(
+            &ps, &pg, &sb_seq, &live_sb, &guard,
+        ));
+        live_sb.categories = snapshot_sb.categories.clone();
+
+        // Track changed or playback generation superseded -> rejected.
+        let wrong_vid_guard = SponsorBlockRefreshGuard {
+            expected_generation: g1,
+            expected_sb_seq: 1,
+            video_id: "9bZkp7q19f0",
+            snapshot_sb: &snapshot_sb,
+        };
+        assert!(!should_apply_sponsorblock_segments(
+            &ps,
+            &pg,
+            &sb_seq,
+            &live_sb,
+            &wrong_vid_guard,
+        ));
+        let _g2 = pg.next();
+        assert!(!should_apply_sponsorblock_segments(
+            &ps, &pg, &sb_seq, &live_sb, &guard,
+        ));
     }
 }

@@ -1,7 +1,7 @@
 use crate::audio::cache::AudioCache;
 use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
-use crate::config::{AppConfig, CodecPreference, QualityPreference};
+use crate::config::{AppConfig, CodecPreference, QualityPreference, SponsorBlockConfig};
 use crate::models::{
     AudioStreamInfo, CollectionDetail, DeepLinkTarget, LastSessionSnapshot, LibraryData,
     PlayerStateSnapshot, ResolvedAudioStream, ResolvedVideoStream, ShelfItem, SponsorSegment,
@@ -24,6 +24,7 @@ const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_CACHED_COLLECTIONS: usize = 64;
 const MAX_CACHED_SEARCHES: usize = 48;
 const MAX_AMBIENT_VIDEOS: usize = 8;
+const AMBIENT_VIDEO_TTL: Duration = Duration::from_secs(25 * 60);
 const PREFETCH_STREAM_TTL: Duration = Duration::from_secs(25 * 60);
 
 type CachedSearchResult = (Vec<TrackItem>, Vec<ShelfItem>);
@@ -343,6 +344,8 @@ pub struct AppState {
     pub playback_generation: PlaybackGeneration,
     pub radio_expand_lock: tokio::sync::Mutex<()>,
     pub config_save_seq: AtomicU64,
+    pub quality_switch_seq: AtomicU64,
+    pub sponsorblock_seq: AtomicU64,
     pub window_visible: AtomicBool,
     pub quitting: AtomicBool,
     pub window_parked_in_tray: AtomicBool,
@@ -351,9 +354,66 @@ pub struct AppState {
     pub pending_deep_link: Mutex<Option<DeepLinkTarget>>,
 }
 
+pub(crate) fn sponsorblock_config_matches(
+    live: &SponsorBlockConfig,
+    snapshot: &SponsorBlockConfig,
+) -> bool {
+    live.enabled == snapshot.enabled
+        && live.categories == snapshot.categories
+        && live.api_url == snapshot.api_url
+}
+
+pub(crate) struct SponsorBlockRefreshGuard<'a> {
+    pub expected_generation: u64,
+    pub expected_sb_seq: u64,
+    pub video_id: &'a str,
+    pub snapshot_sb: &'a SponsorBlockConfig,
+}
+
+pub(crate) fn should_apply_sponsorblock_segments(
+    ps: &PlayerStateSnapshot,
+    playback_generation: &PlaybackGeneration,
+    sponsorblock_seq: &AtomicU64,
+    live_sb: &SponsorBlockConfig,
+    guard: &SponsorBlockRefreshGuard<'_>,
+) -> bool {
+    playback_generation.is_current(guard.expected_generation)
+        && sponsorblock_seq.load(Ordering::SeqCst) == guard.expected_sb_seq
+        && ps
+            .current_track
+            .as_ref()
+            .is_some_and(|t| t.video_id == guard.video_id)
+        && live_sb.enabled
+        && !live_sb.categories.is_empty()
+        && sponsorblock_config_matches(live_sb, guard.snapshot_sb)
+}
+
+pub(crate) fn get_ambient_video_at(
+    map: &mut HashMap<String, (Instant, ResolvedVideoStream)>,
+    key: &str,
+    now: Instant,
+) -> Option<ResolvedVideoStream> {
+    if let Some((ts, _)) = map.get(key) {
+        if now.saturating_duration_since(*ts) >= AMBIENT_VIDEO_TTL {
+            map.remove(key);
+            return None;
+        }
+    }
+    map.get(key).map(|(_, s)| s.clone())
+}
+
+pub(crate) fn remove_ambient_video_from_map(
+    map: &mut HashMap<String, (Instant, ResolvedVideoStream)>,
+    key: &str,
+) -> Option<ResolvedVideoStream> {
+    map.remove(key).map(|(_, s)| s)
+}
+
 impl AppState {
     pub fn put_ambient_video(&self, key: String, stream: ResolvedVideoStream) {
+        let now = Instant::now();
         let mut map = self.ambient_videos.lock();
+        map.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < AMBIENT_VIDEO_TTL);
         if map.len() >= MAX_AMBIENT_VIDEOS {
             if let Some(oldest) = map
                 .iter()
@@ -363,11 +423,17 @@ impl AppState {
                 map.remove(&oldest);
             }
         }
-        map.insert(key, (Instant::now(), stream));
+        map.insert(key, (now, stream));
     }
 
     pub fn get_ambient_video(&self, key: &str) -> Option<ResolvedVideoStream> {
-        self.ambient_videos.lock().get(key).map(|(_, s)| s.clone())
+        let mut map = self.ambient_videos.lock();
+        get_ambient_video_at(&mut map, key, Instant::now())
+    }
+
+    pub fn remove_ambient_video(&self, key: &str) {
+        let mut map = self.ambient_videos.lock();
+        remove_ambient_video_from_map(&mut map, key);
     }
     pub fn next_playback_generation(&self) -> u64 {
         self.playback_generation.next()
@@ -1478,5 +1544,40 @@ mod tests {
             let dur = std::time::Duration::from_secs_f64(safe_smtc_duration_secs(input));
             assert!(dur.as_secs_f64().is_finite());
         }
+    }
+
+    #[test]
+    fn ambient_video_cache_evicts_expired_entries_and_supports_explicit_removal() {
+        let mut map = std::collections::HashMap::new();
+        let t0 = Instant::now();
+        let stream = crate::models::ResolvedVideoStream {
+            url: "https://rr1.googlevideo.com/ambient.mp4".into(),
+            content_length: 12345,
+            mime_type: "video/mp4".into(),
+            user_agent: None,
+            duration_secs: 60.0,
+            is_music_video: true,
+        };
+        map.insert("dQw4w9WgXcQ".to_string(), (t0, stream.clone()));
+
+        // Fresh entry within TTL is returned and kept.
+        assert!(
+            super::get_ambient_video_at(&mut map, "dQw4w9WgXcQ", t0 + Duration::from_secs(60))
+                .is_some()
+        );
+        assert!(map.contains_key("dQw4w9WgXcQ"));
+
+        // Entry at or past AMBIENT_VIDEO_TTL returns None and is evicted from the map.
+        assert!(
+            super::get_ambient_video_at(&mut map, "dQw4w9WgXcQ", t0 + super::AMBIENT_VIDEO_TTL)
+                .is_none()
+        );
+        assert!(!map.contains_key("dQw4w9WgXcQ"));
+
+        // Explicit removal clears an unexpired entry.
+        map.insert("9bZkp7q19f0".to_string(), (t0, stream));
+        assert!(super::remove_ambient_video_from_map(&mut map, "9bZkp7q19f0").is_some());
+        assert!(map.is_empty());
+        assert!(super::get_ambient_video_at(&mut map, "9bZkp7q19f0", t0).is_none());
     }
 }

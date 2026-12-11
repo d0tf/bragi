@@ -6,7 +6,7 @@ use rustypipe::client::RustyPipe;
 use rustypipe::model::AudioCodec;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use super::{
@@ -15,12 +15,47 @@ use super::{
     validate_yt_dlp_path,
 };
 
-static VISITOR_DATA_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+const VISITOR_DATA_TTL: Duration = Duration::from_secs(6 * 3600);
+static VISITOR_DATA_CACHE: OnceLock<RwLock<Option<(Instant, String)>>> = OnceLock::new();
+
+fn read_fresh_visitor_data(slot: &Option<(Instant, String)>, now: Instant) -> Option<String> {
+    slot.as_ref()
+        .filter(|(ts, _)| now.saturating_duration_since(*ts) < VISITOR_DATA_TTL)
+        .map(|(_, val)| val.clone())
+}
+
+async fn clear_visitor_data_cache_if_matches(stale: Option<&str>) {
+    let Some(stale_val) = stale else {
+        return;
+    };
+    if let Some(lock) = VISITOR_DATA_CACHE.get() {
+        let mut guard = lock.write().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(_, cached)| cached == stale_val)
+        {
+            *guard = None;
+        }
+    }
+}
 
 pub(super) async fn get_or_fetch_visitor_data(http: &Client) -> Option<String> {
     let lock = VISITOR_DATA_CACHE.get_or_init(|| RwLock::new(None));
-    if let Some(cached) = lock.read().await.clone() {
-        return Some(cached);
+    let has_expired = {
+        let guard = lock.read().await;
+        if let Some(cached) = read_fresh_visitor_data(&guard, Instant::now()) {
+            return Some(cached);
+        }
+        guard.is_some()
+    };
+    if has_expired {
+        let mut guard = lock.write().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(ts, _)| ts.elapsed() >= VISITOR_DATA_TTL)
+        {
+            *guard = None;
+        }
     }
 
     let body = json!({
@@ -51,7 +86,7 @@ pub(super) async fn get_or_fetch_visitor_data(http: &Client) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)?;
 
-    *lock.write().await = Some(fetched.clone());
+    *lock.write().await = Some((Instant::now(), fetched.clone()));
     Some(fetched)
 }
 
@@ -412,6 +447,9 @@ pub async fn resolve_audio_streams(
             }
         }
     }
+
+    // Evict cached visitorData if all 4 direct InnerTube tiers failed so the next resolve refreshes it.
+    clear_visitor_data_cache_if_matches(visitor_data.as_deref()).await;
 
     // Tier 5: RustyPipe unauthenticated first, then authenticated for private/age-gated tracks
     {
@@ -996,5 +1034,16 @@ mod tests {
         let streams_extreme = parse_innertube_player_audio_streams(&extreme_loudness, "test", None);
         assert_eq!(streams_extreme.len(), 2);
         assert!(streams_extreme.iter().all(|s| s.loudness_db.is_none()));
+    }
+
+    #[test]
+    fn visitor_data_cache_expires_after_6_hour_ttl() {
+        let t0 = Instant::now();
+        let slot = Some((t0, "visitor-token-123".to_string()));
+        assert_eq!(
+            read_fresh_visitor_data(&slot, t0 + Duration::from_secs(5 * 3600)).as_deref(),
+            Some("visitor-token-123")
+        );
+        assert_eq!(read_fresh_visitor_data(&slot, t0 + VISITOR_DATA_TTL), None);
     }
 }
