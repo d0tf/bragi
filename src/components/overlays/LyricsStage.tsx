@@ -384,7 +384,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
       const targetTop = el.offsetTop - container.clientHeight * 0.36 + el.clientHeight * 0.5;
       container.scrollTo({
         top: Math.max(0, targetTop),
-        behavior: smooth ? 'smooth' : 'auto',
+        behavior: smooth && !prefersReducedMotion() ? 'smooth' : 'auto',
       });
     },
     [activeIndex],
@@ -766,11 +766,12 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
           <>
             <div
               ref={scrollContainerRef}
+              data-lyrics-scroll="true"
               onWheel={markManualScroll}
               onTouchMove={markManualScroll}
               onPointerDown={handleLyricsPointerDown}
               onKeyDown={handleLyricsKeyDown}
-              className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5 scroll-smooth"
+              className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5"
             >
               {interludeInfo && interludeInfo.afterIndex === -1 && (
                 <InstrumentalDots progress={interludeInfo.progress} />

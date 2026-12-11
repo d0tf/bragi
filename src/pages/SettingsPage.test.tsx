@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_PLAYBACK_SHORTCUTS } from '@/lib/shortcuts';
+import { DEFAULT_PLAYBACK_SHORTCUTS, isShortcutCaptureActive } from '@/lib/shortcuts';
 import type {
   AppConfig,
   AudioCacheStats,
@@ -387,5 +387,128 @@ describe('SettingsPage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Install v0\.2\.0/i }));
     await waitFor(() => expect(mockInstallUpdate).toHaveBeenCalledTimes(1));
+  });
+
+  it('activates data-shortcut-capture only while actively recording and cross-checks global vs playback conflicts', async () => {
+    useAppStore.setState({
+      config: {
+        ...makeConfig(),
+        precise_volume: {
+          enabled: true,
+          step_percent: 2,
+          exponential_curve: true,
+          arrows_shortcut: true,
+          global_volume_up: 'Ctrl+Alt+ArrowUp',
+          global_volume_down: '',
+          saved_volume: 65,
+        },
+      },
+    });
+
+    render(<SettingsPage />);
+    await waitFor(() => expect(mockListAudioOutputDevices).toHaveBeenCalledTimes(1));
+
+    expect(isShortcutCaptureActive()).toBe(false);
+
+    // Record global volume up with Shift+ArrowRight (currently bound to Next track)
+    const globalUpBtn = screen.getByRole('button', {
+      name: /Change Global volume up shortcut/i,
+    });
+    fireEvent.click(globalUpBtn);
+    expect(isShortcutCaptureActive()).toBe(true);
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowRight',
+          code: 'ArrowRight',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+
+    await waitFor(() => expect(mockUpdateConfig).toHaveBeenCalledTimes(1));
+    expect(isShortcutCaptureActive()).toBe(false);
+    expect(mockUpdateConfig.mock.calls[0][0].precise_volume.global_volume_up).toBe(
+      'Shift+ArrowRight',
+    );
+    expect(mockUpdateConfig.mock.calls[0][0].shortcuts?.next_track).toBe('');
+    expect(screen.getByRole('status').textContent).toContain('reassigned from Next track');
+
+    // Now record Play / Pause with Shift+ArrowRight (currently bound to Global volume up)
+    const playPauseBtn = screen.getByRole('button', {
+      name: /Change Play \/ pause shortcut/i,
+    });
+    fireEvent.click(playPauseBtn);
+    expect(isShortcutCaptureActive()).toBe(true);
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'ArrowRight',
+          code: 'ArrowRight',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+
+    await waitFor(() => expect(mockUpdateConfig).toHaveBeenCalledTimes(2));
+    expect(isShortcutCaptureActive()).toBe(false);
+    expect(mockUpdateConfig.mock.calls[1][0].shortcuts?.play_pause).toBe('Shift+ArrowRight');
+    expect(mockUpdateConfig.mock.calls[1][0].precise_volume.global_volume_up).toBe('');
+    expect(screen.getByRole('status').textContent).toContain('reassigned from Global volume up');
+  });
+
+  it('buffers Volume step and Pause timeout numeric inputs until blur or Enter', async () => {
+    render(<SettingsPage />);
+    await waitFor(() => expect(mockListAudioOutputDevices).toHaveBeenCalledTimes(1));
+
+    const volumeStepInput = screen.getByLabelText('Volume step') as HTMLInputElement;
+    fireEvent.focus(volumeStepInput);
+    fireEvent.change(volumeStepInput, { target: { value: '0' } });
+    fireEvent.change(volumeStepInput, { target: { value: '0.' } });
+    fireEvent.change(volumeStepInput, { target: { value: '0.5' } });
+    expect(mockUpdateConfig).not.toHaveBeenCalled();
+
+    fireEvent.blur(volumeStepInput);
+    await waitFor(() => expect(mockUpdateConfig).toHaveBeenCalledTimes(1));
+    expect(mockUpdateConfig.mock.calls[0][0].precise_volume.step_percent).toBe(0.5);
+
+    const timeoutInput = screen.getByLabelText('Pause timeout minutes') as HTMLInputElement;
+    fireEvent.focus(timeoutInput);
+    fireEvent.change(timeoutInput, { target: { value: '30' } });
+    expect(mockUpdateConfig).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(timeoutInput, { key: 'Enter' });
+    await waitFor(() => expect(mockUpdateConfig).toHaveBeenCalledTimes(2));
+    expect(mockUpdateConfig.mock.calls[1][0].discord.clear_on_pause_timeout_secs).toBe(1800);
+  });
+
+  it('attaches scroll-spy listener once config loads after initial null render', async () => {
+    useAppStore.setState({ config: null });
+    const main = document.createElement('main');
+    const mount = document.createElement('div');
+    main.appendChild(mount);
+    const addSpy = vi.spyOn(main, 'addEventListener');
+    document.body.appendChild(main);
+
+    try {
+      render(<SettingsPage />, { container: mount });
+      expect(addSpy).not.toHaveBeenCalledWith('scroll', expect.any(Function), { passive: true });
+
+      act(() => {
+        useAppStore.setState({ config: makeConfig() });
+      });
+
+      await waitFor(() =>
+        expect(addSpy).toHaveBeenCalledWith('scroll', expect.any(Function), { passive: true }),
+      );
+    } finally {
+      main.remove();
+    }
   });
 });

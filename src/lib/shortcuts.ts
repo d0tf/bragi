@@ -88,6 +88,7 @@ export const RESERVED_APP_SHORTCUTS = new Set([
   'Ctrl+R',
   'Ctrl+0',
   'Ctrl+=',
+  'Ctrl+Shift+=',
   'Ctrl+-',
   'Alt+ArrowLeft',
   'Alt+ArrowRight',
@@ -148,6 +149,7 @@ const KEY_ALIASES: Record<string, string> = {
   pageup: 'PageUp',
   pagedown: 'PageDown',
   insert: 'Insert',
+  '+': '=',
   plus: '=',
 };
 

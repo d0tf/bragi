@@ -257,4 +257,96 @@ describe('EqualizerPage', () => {
       vi.useRealTimers();
     }
   });
+
+  it('buffers Pro Parametric frequency and Q inputs until blur or Enter without premature clamping', async () => {
+    const cfg = makeConfig();
+    cfg.equalizer.pro_mode = true;
+    useAppStore.setState({ config: cfg });
+
+    render(<EqualizerPage />);
+
+    const freqInput = screen.getByLabelText('Band 1 frequency Hz') as HTMLInputElement;
+    fireEvent.focus(freqInput);
+    fireEvent.change(freqInput, { target: { value: '1' } });
+    expect(freqInput.value).toBe('1');
+    expect(mockUpdateEqualizer).not.toHaveBeenCalled();
+
+    fireEvent.change(freqInput, { target: { value: '12' } });
+    fireEvent.change(freqInput, { target: { value: '120' } });
+    expect(mockUpdateEqualizer).not.toHaveBeenCalled();
+
+    fireEvent.blur(freqInput);
+    await waitFor(() => expect(mockUpdateEqualizer).toHaveBeenCalledTimes(1));
+    expect(mockUpdateEqualizer.mock.calls[0][0].bands[0].freq_hz).toBe(120);
+
+    const qInput = screen.getByLabelText('Band 1 Q factor') as HTMLInputElement;
+    fireEvent.focus(qInput);
+    fireEvent.change(qInput, { target: { value: '0' } });
+    fireEvent.change(qInput, { target: { value: '0.7' } });
+    expect(mockUpdateEqualizer).toHaveBeenCalledTimes(1);
+
+    fireEvent.keyDown(qInput, { key: 'Enter' });
+    await waitFor(() => expect(mockUpdateEqualizer).toHaveBeenCalledTimes(2));
+    expect(mockUpdateEqualizer.mock.calls[1][0].bands[0].q_factor).toBe(0.7);
+  });
+
+  it('rejects empty or built-in colliding custom preset names and deduplicates case-insensitively', async () => {
+    const cfg = makeConfig();
+    cfg.equalizer.custom_presets = [
+      {
+        name: 'Warm Studio',
+        preamp_db: 0,
+        bands: DEFAULT_BANDS.map((b) => ({ ...b })),
+        builtin: false,
+      },
+    ];
+    useAppStore.setState({
+      config: cfg,
+      builtinPresets: [
+        {
+          name: 'Flat',
+          preamp_db: 0,
+          bands: DEFAULT_BANDS.map((b) => ({ ...b })),
+          builtin: true,
+        },
+        {
+          name: 'Rock',
+          preamp_db: 0,
+          bands: DEFAULT_BANDS.map((b) => ({ ...b })),
+          builtin: true,
+        },
+      ],
+    });
+
+    render(<EqualizerPage />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Save preset/i }));
+    const nameInput = screen.getByPlaceholderText('Preset name...') as HTMLInputElement;
+    expect(nameInput.maxLength).toBe(48);
+
+    // Empty / whitespace name is rejected
+    fireEvent.change(nameInput, { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const emptyAlert = await screen.findByRole('alert');
+    expect(emptyAlert.textContent).toContain('Enter a preset name');
+    expect(mockUpdateEqualizer).not.toHaveBeenCalled();
+
+    // Built-in collision (case-insensitive)
+    fireEvent.change(nameInput, { target: { value: 'rock' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const collisionAlert = await screen.findByRole('alert');
+    expect(collisionAlert.textContent).toContain('Rock');
+    expect(collisionAlert.textContent).toContain('built-in');
+    expect(mockUpdateEqualizer).not.toHaveBeenCalled();
+
+    // Valid name matching existing custom preset case-insensitively replaces it cleanly
+    fireEvent.change(nameInput, { target: { value: '  warm   studio  ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(mockUpdateEqualizer).toHaveBeenCalledTimes(1));
+    const saved = mockUpdateEqualizer.mock.calls[0][0];
+    expect(saved.active_preset).toBe('warm studio');
+    expect(saved.custom_presets).toHaveLength(1);
+    expect(saved.custom_presets[0].name).toBe('warm studio');
+  });
 });

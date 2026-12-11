@@ -107,7 +107,9 @@ export function LibraryPage() {
     (filter === 'all' || filter === 'history') &&
     (filteredRecent.length > 0 || (!hasQuery && (!data || data.local_recent.length === 0)));
   const noSearchMatches =
-    hasQuery && !showPlaylists && !showLiked && !showHistory && filteredRecent.length === 0;
+    hasQuery && !showPlaylists && !showLiked && !showHistory && !showRecent;
+  const isEmptySection =
+    !hasQuery && !loading && !showPlaylists && !showLiked && !showHistory && !showRecent;
 
   return (
     <div className="p-8 max-w-[1280px] mx-auto space-y-6 pb-12">
@@ -210,6 +212,23 @@ export function LibraryPage() {
           <Button variant="secondary" size="sm" onClick={() => setSearchQuery('')}>
             Clear filter
           </Button>
+        </Card>
+      ) : isEmptySection ? (
+        <Card padding="lg" className="py-12 flex flex-col items-center gap-2 text-center">
+          <Text size="md" tone="primary" weight="medium">
+            {filter === 'playlists'
+              ? 'No saved playlists yet'
+              : filter === 'liked'
+                ? 'No liked songs yet'
+                : 'Nothing here yet'}
+          </Text>
+          <Text size="sm" tone="secondary">
+            {filter === 'playlists'
+              ? 'Playlists you save on YouTube Music will appear here.'
+              : filter === 'liked'
+                ? 'Tracks you like will appear here.'
+                : 'Start listening to build your library.'}
+          </Text>
         </Card>
       ) : (
         <div className="space-y-8">

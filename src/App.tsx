@@ -119,7 +119,10 @@ export default function App() {
     const onAppKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isShortcutCaptureActive()) return;
 
-      if (e.key === 'BrowserBack' || (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft')) {
+      if (
+        e.key === 'BrowserBack' ||
+        (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowLeft')
+      ) {
         e.preventDefault();
         navigateBack();
         return;
@@ -127,7 +130,7 @@ export default function App() {
 
       if (
         e.key === 'BrowserForward' ||
-        (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight')
+        (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowRight')
       ) {
         e.preventDefault();
         navigateForward();
@@ -138,7 +141,7 @@ export default function App() {
 
       const lowerKey = e.key.toLowerCase();
 
-      if (e.key === ',' || e.code === 'Comma') {
+      if (!e.shiftKey && (e.key === ',' || e.code === 'Comma')) {
         e.preventDefault();
         setLyricsOpen(false);
         setActiveTab('settings');
@@ -163,7 +166,7 @@ export default function App() {
         return;
       }
 
-      if (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0') {
+      if (!e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0')) {
         e.preventDefault();
         resetUiZoom();
       }

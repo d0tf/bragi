@@ -58,6 +58,7 @@ function ActiveWordSyncedLine({
 
   useEffect(() => {
     if (!isPlaying) return;
+    anchorRef.current.wallMs = performance.now();
     let rafId = 0;
     const step = () => {
       const elapsed = Math.min(250, Math.max(0, performance.now() - anchorRef.current.wallMs));

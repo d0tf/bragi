@@ -226,6 +226,22 @@ export function PlayerBar() {
       if (e.defaultPrevented) return;
       if (isEditableEventTarget(e.target) || isEditableEventTarget(document.activeElement)) return;
 
+      const isUnmodifiedSpace =
+        (e.key === ' ' || e.code === 'Space') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey;
+      if (
+        isUnmodifiedSpace &&
+        e.target instanceof Element &&
+        e.target.closest(
+          '[role="switch"], [role="checkbox"], [role="radio"], [role="option"], [role="menuitem"]',
+        )
+      ) {
+        return;
+      }
+
       const state = useAppStore.getState();
       if (state.authModalOpen) return;
 
@@ -314,6 +330,7 @@ export function PlayerBar() {
 
   const handleWheelVolume = (e: React.WheelEvent) => {
     if (!config?.precise_volume.enabled) return;
+    if (e.deltaY === 0 || e.ctrlKey || e.metaKey) return;
     e.preventDefault();
     void stepVolume(e.deltaY < 0);
   };

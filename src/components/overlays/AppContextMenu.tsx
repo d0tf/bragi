@@ -144,12 +144,20 @@ export function AppContextMenu() {
       if (e.key === 'Escape') closeMenu();
     };
 
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (target instanceof Element && target.closest('[data-lyrics-scroll="true"]')) {
+        return;
+      }
+      closeMenu();
+    };
+
     window.addEventListener('contextmenu', onContextMenu);
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', closeMenu);
     window.addEventListener('blur', closeMenu);
-    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('scroll', onScroll, true);
 
     return () => {
       window.removeEventListener('contextmenu', onContextMenu);
@@ -157,7 +165,7 @@ export function AppContextMenu() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', closeMenu);
       window.removeEventListener('blur', closeMenu);
-      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, []);
 
@@ -204,9 +212,12 @@ export function AppContextMenu() {
     el: HTMLInputElement | HTMLTextAreaElement,
     replacement: string,
   ) => {
-    const start = el.selectionStart ?? el.value.length;
-    const end = el.selectionEnd ?? el.value.length;
-    const nextValue = el.value.slice(0, start) + replacement + el.value.slice(end);
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const hasSelectionRange = start !== null && end !== null;
+    const nextValue = hasSelectionRange
+      ? el.value.slice(0, start) + replacement + el.value.slice(end)
+      : replacement;
     const proto =
       el instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
@@ -218,9 +229,15 @@ export function AppContextMenu() {
       el.value = nextValue;
     }
     el.dispatchEvent(new Event('input', { bubbles: true }));
-    const caret = start + replacement.length;
     el.focus();
-    el.setSelectionRange(caret, caret);
+    if (hasSelectionRange) {
+      const caret = start + replacement.length;
+      try {
+        el.setSelectionRange(caret, caret);
+      } catch {
+        // Ignore input types (such as number) that disallow setSelectionRange
+      }
+    }
   };
 
   const sections: MenuItem[][] = [];

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ComponentProps } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Download, Globe, Minus, Plus, RefreshCw, Star, X } from 'lucide-react';
 import {
@@ -101,6 +101,60 @@ const DEFAULT_AUDIO_CACHE: AudioCacheConfig = {
   enabled: true,
   max_size_mb: 512,
 };
+
+function BufferedNumberInput({
+  value,
+  min,
+  max,
+  integer = false,
+  onCommit,
+  ...rest
+}: Omit<
+  ComponentProps<typeof Input>,
+  'value' | 'defaultValue' | 'onChange' | 'onFocus' | 'onBlur' | 'onKeyDown' | 'type'
+> & {
+  value: number;
+  min: number;
+  max: number;
+  integer?: boolean;
+  onCommit: (next: number) => void;
+}) {
+  const commit = (el: HTMLInputElement) => {
+    const raw = el.value.trim();
+    const parsed = raw === '' ? Number.NaN : Number(raw);
+    if (!Number.isFinite(parsed)) {
+      el.value = String(value);
+      return;
+    }
+    const normalized = integer ? Math.round(parsed) : parsed;
+    const clamped = Math.max(min, Math.min(max, normalized));
+    el.value = String(clamped);
+    if (clamped !== value) {
+      onCommit(clamped);
+    }
+  };
+
+  return (
+    <Input
+      key={value}
+      type="number"
+      min={min}
+      max={max}
+      defaultValue={String(value)}
+      onBlur={(e) => commit(e.currentTarget)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commit(e.currentTarget);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.currentTarget.value = String(value);
+        }
+      }}
+      {...rest}
+    />
+  );
+}
 
 function formatMb(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
@@ -224,17 +278,32 @@ export function SettingsPage() {
         const next = structuredClone(config);
         const otherAction: GlobalVolumeShortcutAction =
           recordingAction === 'global_volume_up' ? 'global_volume_down' : 'global_volume_up';
+        const reassignedFromLabels: string[] = [];
+
         if (normalizeShortcut(next.precise_volume[otherAction]) === combo) {
           next.precise_volume[otherAction] = '';
           const otherLabel =
             GLOBAL_VOLUME_SHORTCUT_META.find((m) => m.action === otherAction)?.label ??
             otherAction;
+          reassignedFromLabels.push(otherLabel);
+        }
+
+        const updatedPlayback = { ...currentShortcuts };
+        for (const meta of PLAYBACK_SHORTCUT_META) {
+          if (normalizeShortcut(updatedPlayback[meta.action]) === combo) {
+            updatedPlayback[meta.action] = '';
+            reassignedFromLabels.push(meta.label);
+          }
+        }
+        next.shortcuts = updatedPlayback;
+
+        if (reassignedFromLabels.length > 0) {
           const targetLabel =
             GLOBAL_VOLUME_SHORTCUT_META.find((m) => m.action === recordingAction)?.label ??
             recordingAction;
           showNotice(
             'secondary',
-            `${formatShortcutLabel(combo)} reassigned from ${otherLabel} to ${targetLabel}.`,
+            `${formatShortcutLabel(combo)} reassigned from ${reassignedFromLabels.join(', ')} to ${targetLabel}.`,
           );
         } else {
           setShortcutNotice(null);
@@ -257,18 +326,30 @@ export function SettingsPage() {
 
       const next = structuredClone(config);
       const updatedShortcuts = { ...currentShortcuts, [recordingAction]: combo };
+      const reassignedFromLabels: string[] = [];
 
       if (conflict?.kind === 'action') {
         updatedShortcuts[conflict.action] = '';
         const conflictLabel =
           PLAYBACK_SHORTCUT_META.find((m) => m.action === conflict.action)?.label ??
           conflict.action;
+        reassignedFromLabels.push(conflictLabel);
+      }
+
+      for (const meta of GLOBAL_VOLUME_SHORTCUT_META) {
+        if (normalizeShortcut(next.precise_volume[meta.action]) === combo) {
+          next.precise_volume[meta.action] = '';
+          reassignedFromLabels.push(meta.label);
+        }
+      }
+
+      if (reassignedFromLabels.length > 0) {
         const targetLabel =
           PLAYBACK_SHORTCUT_META.find((m) => m.action === recordingAction)?.label ??
           recordingAction;
         showNotice(
           'secondary',
-          `${formatShortcutLabel(combo)} reassigned from ${conflictLabel} to ${targetLabel}.`,
+          `${formatShortcutLabel(combo)} reassigned from ${reassignedFromLabels.join(', ')} to ${targetLabel}.`,
         );
       } else {
         setShortcutNotice(null);
@@ -283,8 +364,11 @@ export function SettingsPage() {
     return () => window.removeEventListener('keydown', onCaptureKeyDown, true);
   }, [recordingAction, config, updateConfig]);
 
+  const hasConfig = config !== null;
+
   // Scroll-spy synced to the nearest scrollable <main> container
   useEffect(() => {
+    if (!hasConfig) return;
     const scroller = containerRef.current?.closest('main');
     if (!scroller) return;
 
@@ -311,7 +395,7 @@ export function SettingsPage() {
     scroller.addEventListener('scroll', updateFromScroll, { passive: true });
     updateFromScroll();
     return () => scroller.removeEventListener('scroll', updateFromScroll);
-  }, []);
+  }, [hasConfig]);
 
   if (!config) return null;
 
@@ -585,19 +669,16 @@ export function SettingsPage() {
                 description="Percent change applied per scroll tick or shortcut press."
                 control={
                   <div className="flex items-center gap-2">
-                    <Input
-                      type="number"
+                    <BufferedNumberInput
+                      aria-label="Volume step"
                       mono
                       min={0.5}
                       max={15}
                       step={0.5}
                       value={config.precise_volume.step_percent}
-                      onChange={(e) =>
+                      onCommit={(nextStep) =>
                         patch((d) => {
-                          d.precise_volume.step_percent = Math.max(
-                            0.5,
-                            Math.min(15, Number(e.target.value) || 1),
-                          );
+                          d.precise_volume.step_percent = nextStep;
                           return d;
                         })
                       }
@@ -665,7 +746,7 @@ export function SettingsPage() {
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          data-shortcut-capture="true"
+                          data-shortcut-capture={isRecording ? 'true' : undefined}
                           aria-label={
                             isRecording
                               ? `Recording shortcut for ${meta.label}. Press keys, Backspace to clear, or Escape to cancel.`
@@ -737,7 +818,7 @@ export function SettingsPage() {
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          data-shortcut-capture="true"
+                          data-shortcut-capture={isRecording ? 'true' : undefined}
                           aria-label={
                             isRecording
                               ? `Recording shortcut for ${meta.label}. Press keys, Backspace to clear, or Escape to cancel.`
@@ -1222,20 +1303,20 @@ export function SettingsPage() {
                 control={
                   <div className="flex items-center gap-3">
                     <div className="flex items-center gap-1.5">
-                      <Input
-                        type="number"
+                      <BufferedNumberInput
+                        aria-label="Pause timeout minutes"
                         mono
                         min={1}
                         max={120}
                         step={1}
+                        integer
                         disabled={!config.discord.activity_timeout_enabled}
                         value={Math.max(
                           1,
                           Math.round(config.discord.clear_on_pause_timeout_secs / 60),
                         )}
-                        onChange={(e) =>
+                        onCommit={(mins) =>
                           patch((d) => {
-                            const mins = Math.max(1, Math.min(120, Number(e.target.value) || 10));
                             d.discord.clear_on_pause_timeout_secs = mins * 60;
                             return d;
                           })

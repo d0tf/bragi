@@ -198,7 +198,10 @@ export function CollectionPage() {
                         ·
                       </Text>
                     )}
-                    {!isArtist && i === 0 && activeCollection.kind === 'album' ? (
+                    {!isArtist &&
+                    i === 0 &&
+                    activeCollection.kind === 'album' &&
+                    Boolean(activeCollection.subtitle) ? (
                       <button
                         type="button"
                         onClick={() => void openArtist(part, activeCollection.tracks[0]?.artist_id)}
@@ -347,6 +350,7 @@ export function CollectionPage() {
       {/* Discography & Related Shelves (Artist page) */}
       {albums.length > 0 && (
         <DiscographyShelf
+          key={`${activeCollection.id}-albums`}
           title="Albums"
           items={albums}
           onOpen={(item) => void openCollection(item.id, item.kind)}
@@ -355,6 +359,7 @@ export function CollectionPage() {
 
       {singles.length > 0 && (
         <DiscographyShelf
+          key={`${activeCollection.id}-singles`}
           title="Singles & EPs"
           items={singles}
           onOpen={(item) => void openCollection(item.id, item.kind)}
@@ -363,6 +368,7 @@ export function CollectionPage() {
 
       {playlists.length > 0 && (
         <DiscographyShelf
+          key={`${activeCollection.id}-playlists`}
           title="Featured on"
           items={playlists}
           onOpen={(item) => void openCollection(item.id, item.kind)}
@@ -371,6 +377,7 @@ export function CollectionPage() {
 
       {similarArtists.length > 0 && (
         <DiscographyShelf
+          key={`${activeCollection.id}-similar`}
           title="Fans might also like"
           items={similarArtists}
           rounded="circle"

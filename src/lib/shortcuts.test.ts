@@ -65,6 +65,7 @@ describe('shortcuts', () => {
       expect(normalizeShortcut('m')).toBe('M');
       expect(normalizeShortcut('f8')).toBe('F8');
       expect(normalizeShortcut('arrowdown')).toBe('ArrowDown');
+      expect(normalizeShortcut('Ctrl++')).toBe('Ctrl+=');
     });
 
     it('returns empty string for empty, whitespace, or modifier-only inputs', () => {
@@ -130,6 +131,7 @@ describe('shortcuts', () => {
       expect(findShortcutConflict(DEFAULT_PLAYBACK_SHORTCUTS, 'toggle_lyrics', 'Escape')).toEqual({
         kind: 'reserved',
       });
+      expect(isReservedShortcut('Ctrl+Shift+=')).toBe(true);
     });
 
     it('detects browser-suppressed combos as reserved while allowing valid custom playback shortcuts', () => {

@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type InputHTMLAttributes,
+} from 'react';
 import {
   RotateCcw,
   Plus,
@@ -105,6 +112,81 @@ function formatFreq(hz: number): string {
   return hz >= 1000 ? `${(hz / 1000).toFixed(hz % 1000 === 0 ? 0 : 1)}k` : `${Math.round(hz)}`;
 }
 
+function BufferedParametricInput({
+  value,
+  min,
+  max,
+  integer = false,
+  onCommit,
+  ...rest
+}: Omit<
+  InputHTMLAttributes<HTMLInputElement>,
+  'value' | 'defaultValue' | 'onChange' | 'onFocus' | 'onBlur' | 'onKeyDown' | 'type'
+> & {
+  value: number;
+  min: number;
+  max: number;
+  integer?: boolean;
+  onCommit: (next: number) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const dirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (!dirtyRef.current && inputRef.current) {
+      inputRef.current.value = String(value);
+    }
+  }, [value]);
+
+  const commit = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    dirtyRef.current = false;
+    const raw = el.value.trim();
+    const parsed = raw === '' ? Number.NaN : Number(raw);
+    if (!Number.isFinite(parsed)) {
+      el.value = String(value);
+      return;
+    }
+    const normalized = integer ? Math.round(parsed) : parsed;
+    const clamped = Math.max(min, Math.min(max, normalized));
+    el.value = String(clamped);
+    if (clamped !== value) {
+      onCommit(clamped);
+    }
+  };
+
+  return (
+    <input
+      ref={inputRef}
+      type="number"
+      min={min}
+      max={max}
+      defaultValue={String(value)}
+      onFocus={() => {
+        dirtyRef.current = true;
+      }}
+      onChange={() => {
+        dirtyRef.current = true;
+      }}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commit();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          dirtyRef.current = false;
+          if (inputRef.current) {
+            inputRef.current.value = String(value);
+          }
+        }
+      }}
+      {...rest}
+    />
+  );
+}
+
 export function EqualizerPage() {
   const config = useAppStore((s) => s.config);
   const builtinPresets = useAppStore((s) => s.builtinPresets);
@@ -206,19 +288,38 @@ export function EqualizerPage() {
   };
 
   const handleSaveCustomPreset = () => {
-    const trimmed = newPresetName.trim();
-    if (!trimmed) return;
+    const cleanedRaw = newPresetName.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+    if (!cleanedRaw) {
+      setImportError('Enter a preset name before saving.');
+      return;
+    }
+    const name = sanitizePresetName(cleanedRaw, '__bragi_empty__');
+    if (name === '__bragi_empty__') {
+      setImportError('Enter a preset name before saving.');
+      return;
+    }
+    const builtinCollision = builtinPresets.find(
+      (b) => b.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (builtinCollision) {
+      setImportError(
+        `"${builtinCollision.name}" is a built-in preset name. Choose a different name.`,
+      );
+      return;
+    }
     setImportError(null);
     const preset: EqPreset = {
-      name: trimmed,
+      name,
       preamp_db: eq.preamp_db,
       bands: eq.bands.map((b) => ({ ...b })),
       builtin: false,
     };
-    const filtered = eq.custom_presets.filter((p) => p.name !== trimmed);
+    const filtered = eq.custom_presets.filter(
+      (p) => p.name.toLowerCase() !== name.toLowerCase(),
+    );
     void updateEqualizer({
       ...eq,
-      active_preset: trimmed,
+      active_preset: name,
       custom_presets: [...filtered, preset],
     });
     setNewPresetName('');
@@ -446,6 +547,7 @@ export function EqualizerPage() {
             <div className="flex items-center gap-2">
               <Input
                 value={newPresetName}
+                maxLength={MAX_EQ_PRESET_NAME_LENGTH}
                 onChange={(e) => setNewPresetName(e.target.value)}
                 placeholder="Preset name..."
                 className="h-8 w-44"
@@ -456,7 +558,15 @@ export function EqualizerPage() {
               <Button variant="primary" size="sm" onClick={handleSaveCustomPreset}>
                 Save
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setSavingPreset(false)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setSavingPreset(false);
+                  setNewPresetName('');
+                  setImportError(null);
+                }}
+              >
                 Cancel
               </Button>
             </div>
@@ -477,7 +587,14 @@ export function EqualizerPage() {
                 <Download size={14} strokeWidth={1.75} />
                 Export
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => setSavingPreset(true)}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setImportError(null);
+                  setSavingPreset(true);
+                }}
+              >
                 <Plus size={14} strokeWidth={1.75} />
                 Save preset
               </Button>
@@ -621,32 +738,23 @@ export function EqualizerPage() {
 
                 {eq.pro_mode && (
                   <div className="w-full pt-2 mt-1 border-t border-hairline space-y-1.5">
-                    <input
-                      type="number"
+                    <BufferedParametricInput
                       aria-label={`Band ${idx + 1} frequency Hz`}
                       min={20}
                       max={20000}
+                      integer
                       value={Math.round(band.freq_hz)}
-                      onChange={(e) =>
-                        setBand(idx, {
-                          freq_hz: Math.max(20, Math.min(20000, Number(e.target.value) || 1000)),
-                        })
-                      }
+                      onCommit={(freq_hz) => setBand(idx, { freq_hz })}
                       className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[11px] text-ink-primary"
                       title="Center frequency (Hz)"
                     />
-                    <input
-                      type="number"
+                    <BufferedParametricInput
                       aria-label={`Band ${idx + 1} Q factor`}
                       min={0.3}
                       max={10}
                       step={0.1}
                       value={Number(band.q_factor.toFixed(2))}
-                      onChange={(e) =>
-                        setBand(idx, {
-                          q_factor: Math.max(0.3, Math.min(10, Number(e.target.value) || 1.41)),
-                        })
-                      }
+                      onCommit={(q_factor) => setBand(idx, { q_factor })}
                       className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[11px] text-ink-secondary"
                       title="Q factor"
                     />
