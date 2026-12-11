@@ -18,6 +18,7 @@ import type {
   HomeShelf,
   LyricsProviderId,
   LyricsResult,
+  PlayerControlsPatch,
   PlayerStateSnapshot,
   PrivacyStats,
   QualityPreference,
@@ -293,6 +294,37 @@ let seekGraceUntilMs = 0;
 
 const MAX_NAV_HISTORY = 50;
 
+function applyControlsPatch(
+  s: AppStore,
+  patch: PlayerControlsPatch,
+): Partial<AppStore> {
+  const nextConfig =
+    s.config && s.config.precise_volume.saved_volume !== patch.volume_percent
+      ? {
+          ...s.config,
+          precise_volume: {
+            ...s.config.precise_volume,
+            saved_volume: patch.volume_percent,
+          },
+        }
+      : undefined;
+  return {
+    player: {
+      ...s.player,
+      is_playing: patch.is_playing,
+      is_buffering: patch.is_buffering,
+      position_secs: patch.position_secs,
+      duration_secs: patch.duration_secs,
+      volume_percent: patch.volume_percent,
+      is_muted: patch.is_muted,
+      repeat_mode: patch.repeat_mode,
+      shuffle: patch.shuffle,
+      error_message: patch.error_message,
+    },
+    ...(nextConfig ? { config: nextConfig } : {}),
+  };
+}
+
 function pushNavEntry(
   history: NavEntry[],
   index: number,
@@ -429,6 +461,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
             is_buffering: ev.payload.is_buffering,
           },
         }));
+      }),
+
+      listen<PlayerControlsPatch>('player:controls', (ev) => {
+        set((s) => applyControlsPatch(s, ev.payload));
       }),
 
       listen<PlayerStateSnapshot>('player:state', (ev) => {
@@ -1208,8 +1244,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   togglePlayPause: async () => {
     try {
-      const snap = await bragiApi.togglePlayPause();
-      set({ player: snap });
+      const patch = await bragiApi.togglePlayPause();
+      set((s) => applyControlsPatch(s, patch));
     } catch (err) {
       console.error('Failed to toggle play/pause:', err);
     }
@@ -1223,8 +1259,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       player: { ...s.player, position_secs: secs },
     }));
     try {
-      const snap = await bragiApi.seekTo(secs);
-      set({ player: snap });
+      const patch = await bragiApi.seekTo(secs);
+      set((s) => applyControlsPatch(s, patch));
     } catch (err) {
       console.error('Seek failed:', err);
     } finally {
@@ -1235,21 +1271,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setVolume: async (percent, muted) => {
     try {
-      const snap = await bragiApi.setVolume(percent, muted);
-      set((s) => ({
-        player: snap,
-        ...(s.config && s.config.precise_volume.saved_volume !== snap.volume_percent
-          ? {
-              config: {
-                ...s.config,
-                precise_volume: {
-                  ...s.config.precise_volume,
-                  saved_volume: snap.volume_percent,
-                },
-              },
-            }
-          : {}),
-      }));
+      const patch = await bragiApi.setVolume(percent, muted);
+      set((s) => applyControlsPatch(s, patch));
     } catch (err) {
       console.error('Failed to set volume:', err);
     }
@@ -1257,21 +1280,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   stepVolume: async (increase) => {
     try {
-      const next = await bragiApi.stepPreciseVolume(increase);
-      set((s) => ({
-        player: { ...s.player, volume_percent: next, is_muted: false },
-        ...(s.config && s.config.precise_volume.saved_volume !== next
-          ? {
-              config: {
-                ...s.config,
-                precise_volume: {
-                  ...s.config.precise_volume,
-                  saved_volume: next,
-                },
-              },
-            }
-          : {}),
-      }));
+      const patch = await bragiApi.stepPreciseVolume(increase);
+      set((s) => applyControlsPatch(s, patch));
     } catch (err) {
       console.error('Failed to step volume:', err);
     }

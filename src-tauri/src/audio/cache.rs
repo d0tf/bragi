@@ -4,17 +4,18 @@ use crate::ytm::is_valid_youtube_id;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, ErrorKind};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_SINGLE_TRACK_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_INITIAL_DOWNLOAD_PREALLOC_BYTES: u64 = 256 * 1024;
 const CACHE_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const INDEX_FILE_NAME: &str = "index.json";
+const INDEX_FLUSH_DEBOUNCE: Duration = Duration::from_millis(500);
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedTrackMeta {
@@ -77,6 +78,9 @@ struct AudioCacheInner {
     http: OnceLock<reqwest::Client>,
     clear_epoch: AtomicU64,
     enabled: AtomicBool,
+    index_save_seq: AtomicU64,
+    index_dirty: AtomicBool,
+    index_io_lock: Mutex<()>,
 }
 
 /// Pure-Rust bounded offline audio cache backed by `%APPDATA%\com.bragi.desktop\audio-cache\`.
@@ -135,6 +139,32 @@ fn is_allowed_audio_content_type(content_type: &str) -> bool {
         || normalized == "application/octet-stream"
 }
 
+fn min_header_bytes_for_ext(ext: &str) -> Result<usize, &'static str> {
+    match ext {
+        "webm" => Ok(4),
+        "m4a" => Ok(12),
+        _ => Err("Unsupported audio cache container extension"),
+    }
+}
+
+fn validate_container_header(bytes: &[u8], ext: &str) -> Result<(), &'static str> {
+    match ext {
+        "webm" => {
+            if bytes.len() < 4 || bytes[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+                return Err("Invalid WebM/EBML container header");
+            }
+        }
+        "m4a" => {
+            if bytes.len() < 12 || !matches!(&bytes[4..8], b"ftyp" | b"styp" | b"moov" | b"mdat") {
+                return Err("Invalid MP4/M4A container header");
+            }
+        }
+        _ => return Err("Unsupported audio cache container extension"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn validate_downloaded_payload(
     content_type: Option<&str>,
     expected_len: Option<u64>,
@@ -157,21 +187,7 @@ fn validate_downloaded_payload(
         }
     }
 
-    match ext {
-        "webm" => {
-            if bytes.len() < 4 || bytes[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
-                return Err("Invalid WebM/EBML container header");
-            }
-        }
-        "m4a" => {
-            if bytes.len() < 12 || !matches!(&bytes[4..8], b"ftyp" | b"styp" | b"moov" | b"mdat") {
-                return Err("Invalid MP4/M4A container header");
-            }
-        }
-        _ => return Err("Unsupported audio cache container extension"),
-    }
-
-    Ok(())
+    validate_container_header(bytes, ext)
 }
 
 fn matches_quality_prefs(meta: &CachedTrackMeta, quality: &QualityChangerConfig) -> bool {
@@ -211,21 +227,29 @@ fn build_cached_resolved_stream(meta: &CachedTrackMeta, file_len: u64) -> Resolv
     }
 }
 
-fn save_index(cache_dir: &Path, index: &CacheIndex) {
-    let persisted = PersistedIndex {
-        entries: index.entries.clone(),
-    };
+fn write_persisted_index(cache_dir: &Path, persisted: &PersistedIndex) -> bool {
     let index_path = cache_dir.join(INDEX_FILE_NAME);
-    match serde_json::to_vec_pretty(&persisted) {
+    match serde_json::to_vec_pretty(persisted) {
         Ok(bytes) => {
             if let Err(err) = atomic_write_file(&index_path, &bytes) {
                 tracing::warn!("Failed to persist audio cache index: {err}");
+                false
+            } else {
+                true
             }
         }
         Err(err) => {
             tracing::warn!("Failed to serialize audio cache index: {err}");
+            false
         }
     }
+}
+
+fn save_index(cache_dir: &Path, index: &CacheIndex) {
+    let persisted = PersistedIndex {
+        entries: index.entries.clone(),
+    };
+    let _ = write_persisted_index(cache_dir, &persisted);
 }
 
 fn evict_to_budget(cache_dir: &Path, index: &mut CacheIndex, protected_id: Option<&str>) -> bool {
@@ -352,7 +376,105 @@ impl AudioCache {
                 http: OnceLock::new(),
                 clear_epoch: AtomicU64::new(0),
                 enabled: AtomicBool::new(true),
+                index_save_seq: AtomicU64::new(0),
+                index_dirty: AtomicBool::new(false),
+                index_io_lock: Mutex::new(()),
             }),
+        }
+    }
+
+    fn snapshot_for_sync_save(&self, index: &CacheIndex) -> (u64, PersistedIndex) {
+        let seq = self.inner.index_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        (
+            seq,
+            PersistedIndex {
+                entries: index.entries.clone(),
+            },
+        )
+    }
+
+    fn write_snapshot_sync(&self, seq: u64, persisted: &PersistedIndex) {
+        let _io_guard = self.inner.index_io_lock.lock();
+        if self.inner.index_save_seq.load(Ordering::SeqCst) == seq
+            && write_persisted_index(&self.inner.cache_dir, persisted)
+            && self.inner.index_save_seq.load(Ordering::SeqCst) == seq
+        {
+            self.inner.index_dirty.store(false, Ordering::Release);
+        }
+    }
+
+    fn schedule_index_flush(&self) {
+        let debounce_seq = self.inner.index_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.index_dirty.store(true, Ordering::Release);
+
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            let (write_seq, persisted) = {
+                let index = self.inner.index.lock();
+                if self.inner.index_save_seq.load(Ordering::SeqCst) != debounce_seq
+                    || !self.inner.index_dirty.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                self.snapshot_for_sync_save(&index)
+            };
+            self.write_snapshot_sync(write_seq, &persisted);
+            return;
+        };
+
+        let inner = Arc::clone(&self.inner);
+        rt.spawn(async move {
+            tokio::time::sleep(INDEX_FLUSH_DEBOUNCE).await;
+            if inner.index_save_seq.load(Ordering::SeqCst) != debounce_seq {
+                return;
+            }
+            let (write_seq, persisted) = {
+                let index = inner.index.lock();
+                if inner.index_save_seq.load(Ordering::SeqCst) != debounce_seq
+                    || !inner.index_dirty.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                let write_seq = inner.index_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    write_seq,
+                    PersistedIndex {
+                        entries: index.entries.clone(),
+                    },
+                )
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                let _io_guard = inner.index_io_lock.lock();
+                if inner.index_save_seq.load(Ordering::SeqCst) == write_seq
+                    && write_persisted_index(&inner.cache_dir, &persisted)
+                    && inner.index_save_seq.load(Ordering::SeqCst) == write_seq
+                {
+                    inner.index_dirty.store(false, Ordering::Release);
+                }
+            })
+            .await;
+        });
+    }
+
+    pub fn flush_index_if_dirty(&self) {
+        if !self.inner.index_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let (seq, persisted) = {
+            let index = self.inner.index.lock();
+            if !self.inner.index_dirty.load(Ordering::Acquire) {
+                return;
+            }
+            self.snapshot_for_sync_save(&index)
+        };
+        let _io_guard = self.inner.index_io_lock.lock();
+        if !self.inner.index_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        if self.inner.index_save_seq.load(Ordering::SeqCst) == seq
+            && write_persisted_index(&self.inner.cache_dir, &persisted)
+            && self.inner.index_save_seq.load(Ordering::SeqCst) == seq
+        {
+            self.inner.index_dirty.store(false, Ordering::Release);
         }
     }
 
@@ -365,34 +487,35 @@ impl AudioCache {
             return None;
         }
 
-        let mut index = self.inner.index.lock();
-        let file_name = index.entries.get(video_id)?.file_name.clone();
-        if !is_safe_cache_file_name(video_id, &file_name) {
-            index.entries.remove(video_id);
-            save_index(&self.inner.cache_dir, &index);
-            return None;
-        }
-
-        let path = self.inner.cache_dir.join(&file_name);
-        let file_len = match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => meta.len(),
-            _ => {
-                // Self-heal missing or zero-length backing files.
+        let resolved_hit = {
+            let mut index = self.inner.index.lock();
+            let file_name = index.entries.get(video_id)?.file_name.clone();
+            if !is_safe_cache_file_name(video_id, &file_name) {
                 index.entries.remove(video_id);
-                save_index(&self.inner.cache_dir, &index);
-                return None;
+                None
+            } else {
+                let path = self.inner.cache_dir.join(&file_name);
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                        let file_len = meta.len();
+                        let next_ts = index.next_timestamp();
+                        let entry = index.entries.get_mut(video_id)?;
+                        entry.last_accessed_unix = next_ts;
+                        entry.size_bytes = file_len;
+                        let resolved = build_cached_resolved_stream(entry, file_len);
+                        Some((path, resolved))
+                    }
+                    _ => {
+                        // Self-heal missing or zero-length backing files.
+                        index.entries.remove(video_id);
+                        None
+                    }
+                }
             }
         };
 
-        let next_ts = index.next_timestamp();
-        let entry = index.entries.get_mut(video_id)?;
-        entry.last_accessed_unix = next_ts;
-        entry.size_bytes = file_len;
-
-        let resolved = build_cached_resolved_stream(entry, file_len);
-
-        save_index(&self.inner.cache_dir, &index);
-        Some((path, resolved))
+        self.schedule_index_flush();
+        resolved_hit
     }
 
     pub fn get_for_quality(&self, video_id: &str, quality: &QualityChangerConfig) -> CacheLookup {
@@ -400,48 +523,67 @@ impl AudioCache {
             return CacheLookup::Miss;
         }
 
-        let mut index = self.inner.index.lock();
-        let Some(file_name) = index.entries.get(video_id).map(|e| e.file_name.clone()) else {
-            return CacheLookup::Miss;
-        };
-        if !is_safe_cache_file_name(video_id, &file_name) {
-            index.entries.remove(video_id);
-            save_index(&self.inner.cache_dir, &index);
-            return CacheLookup::Miss;
+        enum LookupStep {
+            MissNoSave,
+            MissDirty,
+            ExactHit(PathBuf, ResolvedAudioStream),
+            StaleHit(PathBuf, ResolvedAudioStream),
         }
 
-        let path = self.inner.cache_dir.join(&file_name);
-        let file_len = match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => meta.len(),
-            _ => {
-                // Self-heal missing or zero-length backing files.
-                index.entries.remove(video_id);
-                save_index(&self.inner.cache_dir, &index);
+        let step = {
+            let mut index = self.inner.index.lock();
+            let Some(file_name) = index.entries.get(video_id).map(|e| e.file_name.clone()) else {
                 return CacheLookup::Miss;
+            };
+            if !is_safe_cache_file_name(video_id, &file_name) {
+                index.entries.remove(video_id);
+                LookupStep::MissDirty
+            } else {
+                let path = self.inner.cache_dir.join(&file_name);
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                        let file_len = meta.len();
+                        let is_exact = index
+                            .entries
+                            .get(video_id)
+                            .is_some_and(|meta| matches_quality_prefs(meta, quality));
+                        if is_exact {
+                            let next_ts = index.next_timestamp();
+                            if let Some(entry) = index.entries.get_mut(video_id) {
+                                entry.last_accessed_unix = next_ts;
+                                entry.size_bytes = file_len;
+                                let resolved = build_cached_resolved_stream(entry, file_len);
+                                LookupStep::ExactHit(path, resolved)
+                            } else {
+                                LookupStep::MissNoSave
+                            }
+                        } else if let Some(entry) = index.entries.get(video_id) {
+                            let resolved = build_cached_resolved_stream(entry, file_len);
+                            LookupStep::StaleHit(path, resolved)
+                        } else {
+                            LookupStep::MissNoSave
+                        }
+                    }
+                    _ => {
+                        // Self-heal missing or zero-length backing files.
+                        index.entries.remove(video_id);
+                        LookupStep::MissDirty
+                    }
+                }
             }
         };
 
-        let is_exact = index
-            .entries
-            .get(video_id)
-            .is_some_and(|meta| matches_quality_prefs(meta, quality));
-
-        if is_exact {
-            let next_ts = index.next_timestamp();
-            let Some(entry) = index.entries.get_mut(video_id) else {
-                return CacheLookup::Miss;
-            };
-            entry.last_accessed_unix = next_ts;
-            entry.size_bytes = file_len;
-            let resolved = build_cached_resolved_stream(entry, file_len);
-            save_index(&self.inner.cache_dir, &index);
-            CacheLookup::ExactHit(path, resolved)
-        } else {
-            let Some(entry) = index.entries.get(video_id) else {
-                return CacheLookup::Miss;
-            };
-            let resolved = build_cached_resolved_stream(entry, file_len);
-            CacheLookup::StaleQualityHit(path, resolved)
+        match step {
+            LookupStep::MissNoSave => CacheLookup::Miss,
+            LookupStep::MissDirty => {
+                self.schedule_index_flush();
+                CacheLookup::Miss
+            }
+            LookupStep::ExactHit(path, resolved) => {
+                self.schedule_index_flush();
+                CacheLookup::ExactHit(path, resolved)
+            }
+            LookupStep::StaleHit(path, resolved) => CacheLookup::StaleQualityHit(path, resolved),
         }
     }
 
@@ -537,43 +679,46 @@ impl AudioCache {
 
         atomic_write_file(&target_path, bytes)?;
 
-        let mut index = self.inner.index.lock();
-        if let Some(epoch) = expected_epoch {
-            if !self.inner.enabled.load(Ordering::SeqCst)
-                || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch
-            {
-                let _ = std::fs::remove_file(&target_path);
-                return Ok(false);
+        let (save_seq, persisted) = {
+            let mut index = self.inner.index.lock();
+            if let Some(epoch) = expected_epoch {
+                if !self.inner.enabled.load(Ordering::SeqCst)
+                    || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch
+                {
+                    let _ = std::fs::remove_file(&target_path);
+                    return Ok(false);
+                }
             }
-        }
 
-        if let Some(prev) = index.entries.get(video_id) {
-            if prev.file_name != file_name
-                && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
-            {
-                let _ = std::fs::remove_file(self.inner.cache_dir.join(&prev.file_name));
+            if let Some(prev) = index.entries.get(video_id) {
+                if prev.file_name != file_name
+                    && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
+                {
+                    let _ = std::fs::remove_file(self.inner.cache_dir.join(&prev.file_name));
+                }
             }
-        }
 
-        let ts = index.next_timestamp();
-        index.entries.insert(
-            video_id.to_string(),
-            CachedTrackMeta {
-                video_id: video_id.to_string(),
-                file_name,
-                mime_type: stream.mime_type.clone(),
-                info: stream.info.clone(),
-                duration_secs: stream.duration_secs,
-                size_bytes: byte_len,
-                last_accessed_unix: ts,
-                preference: Some(preference),
-                codec_preference: Some(codec_preference),
-                loudness_db: stream.loudness_db,
-            },
-        );
+            let ts = index.next_timestamp();
+            index.entries.insert(
+                video_id.to_string(),
+                CachedTrackMeta {
+                    video_id: video_id.to_string(),
+                    file_name,
+                    mime_type: stream.mime_type.clone(),
+                    info: stream.info.clone(),
+                    duration_secs: stream.duration_secs,
+                    size_bytes: byte_len,
+                    last_accessed_unix: ts,
+                    preference: Some(preference),
+                    codec_preference: Some(codec_preference),
+                    loudness_db: stream.loudness_db,
+                },
+            );
 
-        evict_to_budget(&self.inner.cache_dir, &mut index, Some(video_id));
-        save_index(&self.inner.cache_dir, &index);
+            evict_to_budget(&self.inner.cache_dir, &mut index, Some(video_id));
+            self.snapshot_for_sync_save(&index)
+        };
+        self.write_snapshot_sync(save_seq, &persisted);
         Ok(true)
     }
 
@@ -581,22 +726,30 @@ impl AudioCache {
         if !is_valid_youtube_id(video_id) {
             return false;
         }
-        let mut index = self.inner.index.lock();
-        let Some(removed) = index.entries.remove(video_id) else {
+        let Some((save_seq, persisted)) = ({
+            let mut index = self.inner.index.lock();
+            let Some(removed) = index.entries.remove(video_id) else {
+                return false;
+            };
+            if is_safe_cache_file_name(&removed.video_id, &removed.file_name) {
+                let _ = std::fs::remove_file(self.inner.cache_dir.join(&removed.file_name));
+            }
+            Some(self.snapshot_for_sync_save(&index))
+        }) else {
             return false;
         };
-        if is_safe_cache_file_name(&removed.video_id, &removed.file_name) {
-            let _ = std::fs::remove_file(self.inner.cache_dir.join(&removed.file_name));
-        }
-        save_index(&self.inner.cache_dir, &index);
+        self.write_snapshot_sync(save_seq, &persisted);
         true
     }
 
     pub fn set_max_bytes(&self, max_bytes: u64) {
-        let mut index = self.inner.index.lock();
-        index.max_bytes = max_bytes;
-        evict_to_budget(&self.inner.cache_dir, &mut index, None);
-        save_index(&self.inner.cache_dir, &index);
+        let (save_seq, persisted) = {
+            let mut index = self.inner.index.lock();
+            index.max_bytes = max_bytes;
+            evict_to_budget(&self.inner.cache_dir, &mut index, None);
+            self.snapshot_for_sync_save(&index)
+        };
+        self.write_snapshot_sync(save_seq, &persisted);
     }
 
     pub fn stats(&self) -> AudioCacheStats {
@@ -610,36 +763,41 @@ impl AudioCache {
     }
 
     pub fn clear(&self) -> AudioCacheStats {
-        let mut index = self.inner.index.lock();
-        self.inner.clear_epoch.fetch_add(1, Ordering::SeqCst);
-        for entry in index.entries.values() {
-            if is_safe_cache_file_name(&entry.video_id, &entry.file_name) {
-                let _ = std::fs::remove_file(self.inner.cache_dir.join(&entry.file_name));
+        let (save_seq, persisted, stats) = {
+            let mut index = self.inner.index.lock();
+            self.inner.clear_epoch.fetch_add(1, Ordering::SeqCst);
+            for entry in index.entries.values() {
+                if is_safe_cache_file_name(&entry.video_id, &entry.file_name) {
+                    let _ = std::fs::remove_file(self.inner.cache_dir.join(&entry.file_name));
+                }
             }
-        }
-        // Also remove any orphaned cached audio files left directly inside cache_dir.
-        if let Ok(read_dir) = std::fs::read_dir(&self.inner.cache_dir) {
-            for item in read_dir.flatten() {
-                let path = item.path();
-                if path.is_file() {
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(str::to_ascii_lowercase);
-                    if matches!(ext.as_deref(), Some("webm" | "m4a")) {
-                        let _ = std::fs::remove_file(&path);
+            // Also remove any orphaned cached audio files left directly inside cache_dir.
+            if let Ok(read_dir) = std::fs::read_dir(&self.inner.cache_dir) {
+                for item in read_dir.flatten() {
+                    let path = item.path();
+                    if path.is_file() {
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(str::to_ascii_lowercase);
+                        if matches!(ext.as_deref(), Some("webm" | "m4a" | "tmp")) {
+                            let _ = std::fs::remove_file(&path);
+                        }
                     }
                 }
             }
-        }
-        index.entries.clear();
-        save_index(&self.inner.cache_dir, &index);
-        AudioCacheStats {
-            entry_count: 0,
-            total_bytes: 0,
-            max_bytes: index.max_bytes,
-            cache_dir: self.inner.cache_dir.to_string_lossy().into_owned(),
-        }
+            index.entries.clear();
+            let (save_seq, persisted) = self.snapshot_for_sync_save(&index);
+            let stats = AudioCacheStats {
+                entry_count: 0,
+                total_bytes: 0,
+                max_bytes: index.max_bytes,
+                cache_dir: self.inner.cache_dir.to_string_lossy().into_owned(),
+            };
+            (save_seq, persisted, stats)
+        };
+        self.write_snapshot_sync(save_seq, &persisted);
+        stats
     }
 
     pub fn try_begin_download(&self, video_id: &str) -> Option<DownloadGuard> {
@@ -711,7 +869,7 @@ impl AudioCache {
             req = req.header(reqwest::header::USER_AGENT, ua.as_str());
         }
 
-        let mut resp = match req.send().await {
+        let resp = match req.send().await {
             Ok(r) => r,
             Err(err) => {
                 tracing::debug!("Audio cache download request failed for {video_id}: {err}");
@@ -719,12 +877,38 @@ impl AudioCache {
             }
         };
 
+        self.download_and_store_from_response(
+            &video_id,
+            &stream,
+            preference,
+            codec_preference,
+            start_epoch,
+            max_allowed,
+            resp,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_and_store_from_response(
+        &self,
+        video_id: &str,
+        stream: &ResolvedAudioStream,
+        preference: QualityPreference,
+        codec_preference: CodecPreference,
+        start_epoch: u64,
+        max_allowed: u64,
+        mut resp: reqwest::Response,
+    ) -> bool {
+        if !is_valid_youtube_id(video_id) {
+            return false;
+        }
         if !resp.status().is_success() {
             tracing::debug!(
                 "Audio cache download HTTP {} for {video_id}",
                 resp.status().as_u16()
             );
-            return;
+            return false;
         }
 
         let content_type = resp
@@ -737,7 +921,7 @@ impl AudioCache {
                 tracing::debug!(
                     "Skipping audio cache download for {video_id}: unexpected Content-Type '{ct}'"
                 );
-                return;
+                return false;
             }
         }
 
@@ -747,66 +931,272 @@ impl AudioCache {
                 tracing::debug!(
                     "Skipping audio cache download for {video_id}: response length {cl} exceeds limit {max_allowed}"
                 );
-                return;
+                return false;
             }
         }
         let expected_len = resp_content_len
             .or_else(|| (stream.content_length > 0).then_some(stream.content_length));
 
-        let initial_cap = resp_content_len
-            .unwrap_or(stream.content_length)
-            .min(max_allowed)
-            .min(MAX_INITIAL_DOWNLOAD_PREALLOC_BYTES) as usize;
-        let mut buf = Vec::with_capacity(initial_cap);
+        let ext = safe_extension_for_mime(&stream.mime_type);
+        let Ok(min_hdr) = min_header_bytes_for_ext(ext) else {
+            return false;
+        };
+
+        enum StreamWriteMsg {
+            Chunk(Vec<u8>),
+            Finish,
+        }
+
+        let tmp_seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .inner
+            .cache_dir
+            .join(format!(".{video_id}.{}.{tmp_seq}.tmp", std::process::id()));
+        let tmp_for_writer = tmp_path.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamWriteMsg>(2);
+
+        let writer_task = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+            if let Some(parent) = tmp_for_writer.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let file = std::fs::File::create(&tmp_for_writer)?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            while let Some(msg) = rx.blocking_recv() {
+                match msg {
+                    StreamWriteMsg::Chunk(bytes) => {
+                        if let Err(err) = writer.write_all(&bytes) {
+                            drop(writer);
+                            let _ = std::fs::remove_file(&tmp_for_writer);
+                            return Err(err);
+                        }
+                    }
+                    StreamWriteMsg::Finish => {
+                        if let Err(err) = writer.flush() {
+                            drop(writer);
+                            let _ = std::fs::remove_file(&tmp_for_writer);
+                            return Err(err);
+                        }
+                        let file = match writer.into_inner() {
+                            Ok(f) => f,
+                            Err(err) => {
+                                let io_err = err.into_error();
+                                let _ = std::fs::remove_file(&tmp_for_writer);
+                                return Err(io_err);
+                            }
+                        };
+                        if let Err(err) = file.sync_all() {
+                            drop(file);
+                            let _ = std::fs::remove_file(&tmp_for_writer);
+                            return Err(err);
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp_for_writer);
+            Ok(false)
+        });
+
+        let mut total_bytes = 0u64;
+        let mut header_buf = [0u8; 12];
+        let mut header_len = 0usize;
+        let mut header_validated = false;
+        let mut aborted = false;
 
         loop {
             if !self.inner.enabled.load(Ordering::SeqCst)
                 || self.inner.clear_epoch.load(Ordering::SeqCst) != start_epoch
             {
-                return;
+                aborted = true;
+                break;
             }
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_allowed {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if total_bytes.saturating_add(chunk.len() as u64) > max_allowed {
                         tracing::debug!(
                             "Aborting audio cache download for {video_id}: exceeded limit {max_allowed}"
                         );
-                        return;
+                        aborted = true;
+                        break;
                     }
-                    buf.extend_from_slice(&chunk);
+                    if !header_validated {
+                        let need = 12usize.saturating_sub(header_len);
+                        let copy_len = need.min(chunk.len());
+                        header_buf[header_len..header_len + copy_len]
+                            .copy_from_slice(&chunk[..copy_len]);
+                        header_len += copy_len;
+                        if header_len >= min_hdr {
+                            if let Err(reason) =
+                                validate_container_header(&header_buf[..header_len], ext)
+                            {
+                                tracing::debug!(
+                                    "Rejecting downloaded audio cache payload for {video_id}: {reason}"
+                                );
+                                aborted = true;
+                                break;
+                            }
+                            header_validated = true;
+                        }
+                    }
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if tx
+                        .send(StreamWriteMsg::Chunk(chunk.to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        aborted = true;
+                        break;
+                    }
                 }
                 Ok(None) => break,
                 Err(err) => {
                     tracing::debug!("Audio cache stream read failed for {video_id}: {err}");
-                    return;
+                    aborted = true;
+                    break;
                 }
             }
         }
 
-        let ext = safe_extension_for_mime(&stream.mime_type);
-        if let Err(reason) =
-            validate_downloaded_payload(content_type.as_deref(), expected_len, &buf, ext)
-        {
-            tracing::debug!("Rejecting downloaded audio cache payload for {video_id}: {reason}");
-            return;
+        if !aborted {
+            if total_bytes == 0 {
+                tracing::debug!(
+                    "Rejecting downloaded audio cache payload for {video_id}: Audio payload is empty"
+                );
+                aborted = true;
+            } else if !header_validated {
+                if let Err(reason) = validate_container_header(&header_buf[..header_len], ext) {
+                    tracing::debug!(
+                        "Rejecting downloaded audio cache payload for {video_id}: {reason}"
+                    );
+                    aborted = true;
+                }
+            } else if let Some(expected) = expected_len {
+                if expected > 0 && total_bytes != expected {
+                    tracing::debug!(
+                        "Rejecting downloaded audio cache payload for {video_id}: Downloaded payload length does not match expected Content-Length"
+                    );
+                    aborted = true;
+                }
+            }
         }
 
-        match self.put_bytes_guarded(
-            &video_id,
-            &stream,
-            &buf,
-            preference,
-            codec_preference,
-            Some(start_epoch),
-        ) {
-            Ok(true) => {}
-            Ok(false) => {
+        if aborted {
+            drop(tx);
+            let _ = writer_task.await;
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+
+        if tx.send(StreamWriteMsg::Finish).await.is_err() {
+            drop(tx);
+            let _ = writer_task.await;
+            let _ = std::fs::remove_file(&tmp_path);
+            return false;
+        }
+        drop(tx);
+        match writer_task.await {
+            Ok(Ok(true)) => {}
+            _ => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return false;
+            }
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let vid = video_id.to_string();
+        let stream_cloned = stream.clone();
+        let tmp_commit = tmp_path.clone();
+        let commit_res = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+            let cleanup_tmp = || {
+                let _ = std::fs::remove_file(&tmp_commit);
+            };
+            if !inner.enabled.load(Ordering::SeqCst)
+                || inner.clear_epoch.load(Ordering::SeqCst) != start_epoch
+            {
+                cleanup_tmp();
+                return Ok(false);
+            }
+            let file_name = format!("{vid}.{ext}");
+            let target_path = inner.cache_dir.join(&file_name);
+            if let Err(err) = std::fs::rename(&tmp_commit, &target_path) {
+                cleanup_tmp();
+                return Err(err);
+            }
+
+            let (save_seq, persisted) = {
+                let mut index = inner.index.lock();
+                if !inner.enabled.load(Ordering::SeqCst)
+                    || inner.clear_epoch.load(Ordering::SeqCst) != start_epoch
+                {
+                    let _ = std::fs::remove_file(&target_path);
+                    return Ok(false);
+                }
+                if let Some(prev) = index.entries.get(&vid) {
+                    if prev.file_name != file_name
+                        && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
+                    {
+                        let _ = std::fs::remove_file(inner.cache_dir.join(&prev.file_name));
+                    }
+                }
+                let ts = index.next_timestamp();
+                index.entries.insert(
+                    vid.clone(),
+                    CachedTrackMeta {
+                        video_id: vid.clone(),
+                        file_name,
+                        mime_type: stream_cloned.mime_type,
+                        info: stream_cloned.info,
+                        duration_secs: stream_cloned.duration_secs,
+                        size_bytes: total_bytes,
+                        last_accessed_unix: ts,
+                        preference: Some(preference),
+                        codec_preference: Some(codec_preference),
+                        loudness_db: stream_cloned.loudness_db,
+                    },
+                );
+                evict_to_budget(&inner.cache_dir, &mut index, Some(&vid));
+                let save_seq = inner.index_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    save_seq,
+                    PersistedIndex {
+                        entries: index.entries.clone(),
+                    },
+                )
+            };
+            let _io_guard = inner.index_io_lock.lock();
+            if inner.index_save_seq.load(Ordering::SeqCst) == save_seq
+                && write_persisted_index(&inner.cache_dir, &persisted)
+                && inner.index_save_seq.load(Ordering::SeqCst) == save_seq
+            {
+                inner.index_dirty.store(false, Ordering::Release);
+            }
+            Ok(true)
+        })
+        .await;
+
+        match commit_res {
+            Ok(Ok(true)) => true,
+            Ok(Ok(false)) => {
                 tracing::debug!(
                     "Discarded in-flight audio cache download for {video_id}: cache was cleared or disabled"
                 );
+                false
+            }
+            Ok(Err(err)) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                tracing::debug!("Failed to store cached audio for {video_id}: {err}");
+                false
             }
             Err(err) => {
-                tracing::debug!("Failed to store cached audio for {video_id}: {err}");
+                let _ = std::fs::remove_file(&tmp_path);
+                tracing::debug!("Failed to join audio cache store task for {video_id}: {err}");
+                false
             }
         }
     }
@@ -1470,6 +1860,317 @@ mod tests {
         assert!(dir.join("dQw4w9WgXcQ.webm").exists());
         assert_eq!(reloaded.stats().entry_count, 1);
         assert!(reloaded.get("dQw4w9WgXcQ").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn has_any_tmp_files(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+            })
+    }
+
+    #[tokio::test]
+    async fn streaming_download_and_store_enforces_cap_incrementally_and_cleans_tmp_on_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = make_temp_dir("streaming-cap");
+        let cache = AudioCache::new(dir.clone(), 1024);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback streaming test server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    if first_line.contains("/valid-chunked") {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let mut c1 = vec![0x1A, 0x45, 0xDF, 0xA3];
+                        c1.extend_from_slice(&[0x11u8; 252]);
+                        let c2 = vec![0x22u8; 256];
+                        for chunk in [c1, c2] {
+                            let len_line = format!("{:x}\r\n", chunk.len());
+                            let _ = socket.write_all(len_line.as_bytes()).await;
+                            let _ = socket.write_all(&chunk).await;
+                            let _ = socket.write_all(b"\r\n").await;
+                        }
+                        let _ = socket.write_all(b"0\r\n\r\n").await;
+                    } else if first_line.contains("/oversized-chunked") {
+                        // No Content-Length header: exceeds 1024-byte cap across 3 chunks
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let mut c1 = vec![0x1A, 0x45, 0xDF, 0xA3];
+                        c1.extend_from_slice(&[0xAAu8; 508]);
+                        let c2 = vec![0xBBu8; 512];
+                        let c3 = vec![0xCCu8; 64]; // pushes total to 1088 > 1024
+                        for chunk in [c1, c2, c3] {
+                            let len_line = format!("{:x}\r\n", chunk.len());
+                            let _ = socket.write_all(len_line.as_bytes()).await;
+                            let _ = socket.write_all(&chunk).await;
+                            let _ = socket.write_all(b"\r\n").await;
+                        }
+                        let _ = socket.write_all(b"0\r\n\r\n").await;
+                    } else if first_line.contains("/bad-magic") {
+                        let body = b"<html><body>Not WebM</body></html>";
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(body).await;
+                    } else if first_line.contains("/truncated") {
+                        let mut body = vec![0x1A, 0x45, 0xDF, 0xA3];
+                        body.extend_from_slice(&[0x33u8; 60]);
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nContent-Length: 512\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build client");
+        let stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+
+        // 1. Oversized chunked stream aborts incrementally and leaves zero .tmp files
+        let resp_over = client
+            .get(format!("http://{addr}/oversized-chunked"))
+            .send()
+            .await
+            .expect("send oversized-chunked");
+        assert!(
+            !cache
+                .download_and_store_from_response(
+                    "dQw4w9WgXcQ",
+                    &stream,
+                    QualityPreference::Best,
+                    CodecPreference::Opus,
+                    0,
+                    1024,
+                    resp_over,
+                )
+                .await
+        );
+        assert_eq!(cache.stats().entry_count, 0);
+        assert!(!dir.join("dQw4w9WgXcQ.webm").exists());
+        assert!(!has_any_tmp_files(&dir));
+
+        // 2. Invalid container magic bytes fail early and clean up .tmp
+        let resp_bad = client
+            .get(format!("http://{addr}/bad-magic"))
+            .send()
+            .await
+            .expect("send bad-magic");
+        assert!(
+            !cache
+                .download_and_store_from_response(
+                    "dQw4w9WgXcQ",
+                    &stream,
+                    QualityPreference::Best,
+                    CodecPreference::Opus,
+                    0,
+                    1024,
+                    resp_bad,
+                )
+                .await
+        );
+        assert_eq!(cache.stats().entry_count, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        // 3. Truncated Content-Length stream fails and cleans up .tmp
+        let resp_trunc = client
+            .get(format!("http://{addr}/truncated"))
+            .send()
+            .await
+            .expect("send truncated");
+        assert!(
+            !cache
+                .download_and_store_from_response(
+                    "dQw4w9WgXcQ",
+                    &stream,
+                    QualityPreference::Best,
+                    CodecPreference::Opus,
+                    0,
+                    1024,
+                    resp_trunc,
+                )
+                .await
+        );
+        assert_eq!(cache.stats().entry_count, 0);
+        assert!(!has_any_tmp_files(&dir));
+
+        // 4. Valid chunked stream writes directly to .tmp, renames atomically, updates index, and leaves no .tmp
+        let resp_ok = client
+            .get(format!("http://{addr}/valid-chunked"))
+            .send()
+            .await
+            .expect("send valid-chunked");
+        assert!(
+            cache
+                .download_and_store_from_response(
+                    "dQw4w9WgXcQ",
+                    &stream,
+                    QualityPreference::Best,
+                    CodecPreference::Opus,
+                    0,
+                    1024,
+                    resp_ok,
+                )
+                .await
+        );
+        assert_eq!(cache.stats().entry_count, 1);
+        assert_eq!(cache.stats().total_bytes, 512);
+        assert!(dir.join("dQw4w9WgXcQ.webm").exists());
+        assert!(!has_any_tmp_files(&dir));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_for_quality_updates_lru_immediately_and_flushes_index_async() {
+        let dir = make_temp_dir("async-index-flush");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+        let stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+
+        cache
+            .put_bytes_with_prefs(
+                "dQw4w9WgXcQ",
+                &stream,
+                &[0x1A, 0x45, 0xDF, 0xA3, 1, 2, 3, 4],
+                QualityPreference::Best,
+                CodecPreference::Opus,
+            )
+            .expect("put track");
+
+        let before_ts = cache
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("entry exists")
+            .last_accessed_unix;
+
+        let q = QualityChangerConfig {
+            preference: QualityPreference::Best,
+            codec_preference: CodecPreference::Opus,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.get_for_quality("dQw4w9WgXcQ", &q),
+            CacheLookup::ExactHit(_, _)
+        ));
+
+        let mem_ts = cache
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("entry exists")
+            .last_accessed_unix;
+        assert!(mem_ts > before_ts);
+
+        tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        let reloaded = AudioCache::new(dir.clone(), 1024 * 1024);
+        let disk_ts = reloaded
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("reloaded entry exists")
+            .last_accessed_unix;
+        assert_eq!(disk_ts, mem_ts);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flush_index_if_dirty_persists_pending_debounced_lru_hit_before_timer_fires() {
+        let dir = make_temp_dir("shutdown-dirty-flush");
+        let cache = AudioCache::new(dir.clone(), 1024 * 1024);
+        let stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
+
+        cache
+            .put_bytes_with_prefs(
+                "dQw4w9WgXcQ",
+                &stream,
+                &[0x1A, 0x45, 0xDF, 0xA3, 1, 2, 3, 4],
+                QualityPreference::Best,
+                CodecPreference::Opus,
+            )
+            .expect("put track");
+
+        let before_ts = cache
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("entry exists")
+            .last_accessed_unix;
+
+        let q = QualityChangerConfig {
+            preference: QualityPreference::Best,
+            codec_preference: CodecPreference::Opus,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.get_for_quality("dQw4w9WgXcQ", &q),
+            CacheLookup::ExactHit(_, _)
+        ));
+        assert!(
+            cache.inner.index_dirty.load(Ordering::Acquire),
+            "index_dirty must remain true until index.json is actually persisted on disk"
+        );
+
+        let mem_ts = cache
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("entry exists")
+            .last_accessed_unix;
+        assert!(mem_ts > before_ts);
+
+        // Immediately flush synchronously (simulating shutdown before the 500ms debounce timer fires)
+        cache.flush_index_if_dirty();
+        assert!(!cache.inner.index_dirty.load(Ordering::Acquire));
+
+        let reloaded = AudioCache::new(dir.clone(), 1024 * 1024);
+        let disk_ts = reloaded
+            .inner
+            .index
+            .lock()
+            .entries
+            .get("dQw4w9WgXcQ")
+            .expect("reloaded entry exists")
+            .last_accessed_unix;
+        assert_eq!(disk_ts, mem_ts);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

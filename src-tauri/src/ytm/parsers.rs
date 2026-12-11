@@ -1,5 +1,6 @@
 use crate::models::{ShelfItem, TrackItem};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     best_json_thumbnail, extract_artist_id_from_runs, extract_text, is_valid_youtube_id,
@@ -9,6 +10,19 @@ use super::{
 /// Recursively extract track tiles (`tileRenderer`, `gridVideoRenderer`, `playlistVideoRenderer`, `videoRenderer`)
 /// from any `TVHTML5` browse JSON response.
 pub fn extract_tv_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let mut seen: HashSet<String> = out.iter().map(|t| t.video_id.clone()).collect();
+    extract_tv_tracks_inner(val, out, &mut seen, limit);
+}
+
+fn extract_tv_tracks_inner(
+    val: &Value,
+    out: &mut Vec<TrackItem>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
     if out.len() >= limit {
         return;
     }
@@ -33,7 +47,7 @@ pub fn extract_tv_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
                         tile.pointer("/header/tileHeaderRenderer/thumbnail/thumbnails")
                             .unwrap_or(&Value::Null),
                     );
-                    if !title.is_empty() && !out.iter().any(|t| t.video_id == vid) {
+                    if !title.is_empty() && seen.insert(vid.to_string()) {
                         out.push(TrackItem {
                             video_id: vid.to_string(),
                             title,
@@ -70,7 +84,7 @@ pub fn extract_tv_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
                         let thumb = best_json_thumbnail(
                             vr.pointer("/thumbnail/thumbnails").unwrap_or(&Value::Null),
                         );
-                        if !title.is_empty() && !out.iter().any(|t| t.video_id == vid) {
+                        if !title.is_empty() && seen.insert(vid.to_string()) {
                             out.push(TrackItem {
                                 video_id: vid.to_string(),
                                 title,
@@ -99,7 +113,7 @@ pub fn extract_tv_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
                 if out.len() >= limit {
                     break;
                 }
-                extract_tv_tracks(child, out, limit);
+                extract_tv_tracks_inner(child, out, seen, limit);
             }
         }
         Value::Array(arr) => {
@@ -107,7 +121,7 @@ pub fn extract_tv_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
                 if out.len() >= limit {
                     break;
                 }
-                extract_tv_tracks(item, out, limit);
+                extract_tv_tracks_inner(item, out, seen, limit);
             }
         }
         _ => {}
@@ -116,6 +130,19 @@ pub fn extract_tv_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
 
 /// Recursively extract user playlists from `TVHTML5` library browse responses.
 pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let mut seen: HashSet<String> = out.iter().map(|p| p.id.clone()).collect();
+    extract_tv_playlists_inner(val, out, &mut seen, limit);
+}
+
+fn extract_tv_playlists_inner(
+    val: &Value,
+    out: &mut Vec<ShelfItem>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
     if out.len() >= limit {
         return;
     }
@@ -141,7 +168,7 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                         );
                         if !title.is_empty()
                             && clean_id != "WL"
-                            && !out.iter().any(|p| p.id == clean_id)
+                            && seen.insert(clean_id.to_string())
                         {
                             out.push(ShelfItem {
                                 id: clean_id.to_string(),
@@ -170,7 +197,7 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                             .or_else(|| pl.pointer("/thumbnails/0/thumbnails"))
                             .unwrap_or(&Value::Null),
                     );
-                    if !title.is_empty() && !out.iter().any(|p| p.id == pid) {
+                    if !title.is_empty() && seen.insert(pid.to_string()) {
                         out.push(ShelfItem {
                             id: pid.to_string(),
                             title,
@@ -193,7 +220,7 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                 if out.len() >= limit {
                     break;
                 }
-                extract_tv_playlists(child, out, limit);
+                extract_tv_playlists_inner(child, out, seen, limit);
             }
         }
         Value::Array(arr) => {
@@ -201,7 +228,7 @@ pub fn extract_tv_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit: usize)
                 if out.len() >= limit {
                     break;
                 }
-                extract_tv_playlists(item, out, limit);
+                extract_tv_playlists_inner(item, out, seen, limit);
             }
         }
         _ => {}
@@ -398,14 +425,12 @@ pub(super) fn artist_tokens(raw_artist: &str) -> Vec<String> {
     tokens
 }
 
-fn artists_overlap(a: &str, b: &str) -> bool {
-    let ta = artist_tokens(a);
-    let tb = artist_tokens(b);
+fn artist_token_slices_overlap(ta: &[String], tb: &[String]) -> bool {
     if ta.is_empty() || tb.is_empty() {
         return false;
     }
-    for x in &ta {
-        for y in &tb {
+    for x in ta {
+        for y in tb {
             if x == y {
                 return true;
             }
@@ -417,6 +442,12 @@ fn artists_overlap(a: &str, b: &str) -> bool {
         }
     }
     false
+}
+
+fn artists_overlap(a: &str, b: &str) -> bool {
+    let ta = artist_tokens(a);
+    let tb = artist_tokens(b);
+    artist_token_slices_overlap(&ta, &tb)
 }
 
 /// Canonicalize a track title by removing non-musical YouTube noise tags
@@ -546,8 +577,94 @@ pub fn is_duplicate_track(existing: &[TrackItem], cand: &TrackItem) -> bool {
     existing.iter().any(|q| tracks_are_duplicate(q, cand))
 }
 
+struct IndexedTrackKey {
+    artist_tokens: Vec<String>,
+    duration_secs: u32,
+    distinctive_title: bool,
+}
+
+/// Deduplicate radio `candidates` against `existing` and within `candidates`,
+/// preserving 100% of `is_duplicate_track` semantics in O(N + M) time.
+pub fn dedupe_radio_candidates(
+    existing: &[TrackItem],
+    candidates: Vec<TrackItem>,
+) -> Vec<TrackItem> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(existing.len() + candidates.len());
+    let mut by_title: HashMap<String, Vec<IndexedTrackKey>> =
+        HashMap::with_capacity(existing.len() + candidates.len());
+
+    for track in existing {
+        seen_ids.insert(track.video_id.clone());
+        let canon = canonical_track_title(&track.title, &track.artist);
+        if !canon.is_empty() {
+            let distinctive_title = is_distinctive_title(&canon);
+            by_title.entry(canon).or_default().push(IndexedTrackKey {
+                artist_tokens: artist_tokens(&track.artist),
+                duration_secs: track.duration_secs,
+                distinctive_title,
+            });
+        }
+    }
+
+    let mut surviving = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        if seen_ids.contains(&cand.video_id) {
+            continue;
+        }
+        let canon = canonical_track_title(&cand.title, &cand.artist);
+        let cand_tokens = artist_tokens(&cand.artist);
+        let is_dup = if canon.is_empty() {
+            false
+        } else if let Some(bucket) = by_title.get(&canon) {
+            bucket.iter().any(|entry| {
+                artist_token_slices_overlap(&entry.artist_tokens, &cand_tokens)
+                    || (entry.distinctive_title
+                        && entry.duration_secs > 0
+                        && cand.duration_secs > 0
+                        && entry.duration_secs.abs_diff(cand.duration_secs) <= 8)
+            })
+        } else {
+            false
+        };
+
+        if is_dup {
+            continue;
+        }
+
+        seen_ids.insert(cand.video_id.clone());
+        if !canon.is_empty() {
+            let distinctive_title = is_distinctive_title(&canon);
+            by_title.entry(canon).or_default().push(IndexedTrackKey {
+                artist_tokens: cand_tokens,
+                duration_secs: cand.duration_secs,
+                distinctive_title,
+            });
+        }
+        surviving.push(cand);
+    }
+
+    surviving
+}
+
 /// Recursively extract `musicResponsiveListItemRenderer` tracks from any `WEB_REMIX` browse / continuation JSON.
 pub fn extract_web_remix_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let mut seen: HashSet<String> = out.iter().map(|t| t.video_id.clone()).collect();
+    extract_web_remix_tracks_inner(val, out, &mut seen, limit);
+}
+
+fn extract_web_remix_tracks_inner(
+    val: &Value,
+    out: &mut Vec<TrackItem>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
     if out.len() >= limit {
         return;
     }
@@ -555,7 +672,7 @@ pub fn extract_web_remix_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: us
         Value::Object(map) => {
             if let Some(row) = map.get("musicResponsiveListItemRenderer") {
                 if let Some(track) = parse_music_responsive_track(row) {
-                    if !out.iter().any(|t| t.video_id == track.video_id) {
+                    if seen.insert(track.video_id.clone()) {
                         out.push(track);
                         return;
                     }
@@ -565,7 +682,7 @@ pub fn extract_web_remix_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: us
                 if out.len() >= limit {
                     break;
                 }
-                extract_web_remix_tracks(child, out, limit);
+                extract_web_remix_tracks_inner(child, out, seen, limit);
             }
         }
         Value::Array(arr) => {
@@ -573,7 +690,7 @@ pub fn extract_web_remix_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: us
                 if out.len() >= limit {
                     break;
                 }
-                extract_web_remix_tracks(item, out, limit);
+                extract_web_remix_tracks_inner(item, out, seen, limit);
             }
         }
         _ => {}
@@ -750,6 +867,19 @@ pub fn extract_web_remix_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit:
     if out.len() >= limit {
         return;
     }
+    let mut seen: HashSet<String> = out.iter().map(|p| p.id.clone()).collect();
+    extract_web_remix_playlists_inner(val, out, &mut seen, limit);
+}
+
+fn extract_web_remix_playlists_inner(
+    val: &Value,
+    out: &mut Vec<ShelfItem>,
+    seen: &mut HashSet<String>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
     match val {
         Value::Object(map) => {
             if let Some(card) = map.get("musicTwoRowItemRenderer") {
@@ -781,7 +911,7 @@ pub fn extract_web_remix_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit:
                                 )
                                 .unwrap_or(&Value::Null),
                             );
-                            if !title.is_empty() && !out.iter().any(|p| p.id == clean_id) {
+                            if !title.is_empty() && seen.insert(clean_id.to_string()) {
                                 out.push(ShelfItem {
                                     id: clean_id.to_string(),
                                     title,
@@ -806,7 +936,7 @@ pub fn extract_web_remix_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit:
                 if out.len() >= limit {
                     break;
                 }
-                extract_web_remix_playlists(child, out, limit);
+                extract_web_remix_playlists_inner(child, out, seen, limit);
             }
         }
         Value::Array(arr) => {
@@ -814,7 +944,7 @@ pub fn extract_web_remix_playlists(val: &Value, out: &mut Vec<ShelfItem>, limit:
                 if out.len() >= limit {
                     break;
                 }
-                extract_web_remix_playlists(item, out, limit);
+                extract_web_remix_playlists_inner(item, out, seen, limit);
             }
         }
         _ => {}
@@ -1313,5 +1443,189 @@ mod tests {
         let stay_a = mk("v20", "Stay", "The Kid LAROI", 141);
         let stay_b = mk("v21", "Stay", "Rihanna", 145);
         assert!(!is_duplicate_track(&[stay_a], &stay_b));
+    }
+
+    #[test]
+    fn dedupe_radio_candidates_matches_is_duplicate_track_on_1000_track_queue() {
+        let mk = |id: &str, title: &str, artist: &str, dur: u32| TrackItem {
+            video_id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: dur,
+            thumbnail_url: String::new(),
+        };
+
+        let existing: Vec<TrackItem> = (0..1000)
+            .map(|i| {
+                mk(
+                    &format!("ex_{i:04}"),
+                    &format!("Existing Track Number {i}"),
+                    if i % 3 == 0 {
+                        "Artist Alpha, Artist Beta"
+                    } else if i % 3 == 1 {
+                        "Artist Gamma & DJ Mustard"
+                    } else {
+                        "Solo Performer"
+                    },
+                    150 + (i as u32 % 120),
+                )
+            })
+            .collect();
+
+        let candidates = vec![
+            // Exact video_id match with existing
+            mk("ex_0042", "Completely Different", "Other", 200),
+            // Official Audio + Artist prefix + feat/reordered artist dupes of existing
+            mk(
+                "cand_dup_1",
+                "Existing Track Number 0 (Official Audio)",
+                "Artist Beta & Artist Alpha",
+                155,
+            ),
+            mk(
+                "cand_dup_2",
+                "Artist Gamma - Existing Track Number 1",
+                "Artist Gamma ft. Mustard",
+                151,
+            ),
+            // Cross-channel fan re-upload duplicate (distinctive title, <= 8s duration diff)
+            mk(
+                "cand_fan_reupload",
+                "Existing Track Number 500",
+                "Random Reuploader",
+                (150 + (500 % 120)) + 5,
+            ),
+            // Genuinely distinct new candidate #1
+            mk("cand_keep_1", "Fresh Song One", "New Artist", 190),
+            // Intra-candidate duplicate by video_id of Fresh Song One
+            mk("cand_keep_1", "Fresh Song One", "New Artist", 190),
+            // Intra-candidate duplicate by canonical title + overlapping artist
+            mk(
+                "cand_keep_1_mv",
+                "Fresh Song One (Official Music Video)",
+                "New Artist",
+                193,
+            ),
+            // Musical variants must NOT be deduplicated against Fresh Song One
+            mk(
+                "cand_keep_slowed",
+                "Fresh Song One (slowed)",
+                "New Artist",
+                230,
+            ),
+            mk(
+                "cand_keep_remix",
+                "Fresh Song One (Remix)",
+                "New Artist",
+                195,
+            ),
+            // Short generic 1-word title across different artists must NOT be deduplicated
+            mk("cand_stay_1", "Stay", "Artist One", 180),
+            mk("cand_stay_2", "Stay", "Artist Two", 182),
+            // Distinctive title outside 8s duration window across different artists must NOT be deduplicated
+            mk(
+                "cand_diff_dur",
+                "Existing Track Number 500",
+                "Another Unrelated Artist",
+                (150 + (500 % 120)) + 25,
+            ),
+        ];
+
+        // Reference sequential evaluation using `is_duplicate_track`
+        let mut ref_combined = existing.clone();
+        let mut expected = Vec::new();
+        for cand in candidates.clone() {
+            if !is_duplicate_track(&ref_combined, &cand) {
+                ref_combined.push(cand.clone());
+                expected.push(cand);
+            }
+        }
+
+        let actual = dedupe_radio_candidates(&existing, candidates);
+        let actual_ids: Vec<&str> = actual.iter().map(|t| t.video_id.as_str()).collect();
+        let expected_ids: Vec<&str> = expected.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(actual_ids, expected_ids);
+        assert_eq!(
+            actual_ids,
+            vec![
+                "cand_keep_1",
+                "cand_keep_slowed",
+                "cand_keep_remix",
+                "cand_stay_1",
+                "cand_stay_2",
+                "cand_diff_dur",
+            ]
+        );
+    }
+
+    #[test]
+    fn extractors_deduplicate_duplicate_ids_and_prepopulated_outputs() {
+        let tv_json = json!({
+            "items": [
+                {
+                    "videoRenderer": {
+                        "videoId": "tv_1",
+                        "title": { "simpleText": "Track One" },
+                        "shortBylineText": { "simpleText": "Artist" },
+                        "lengthText": { "simpleText": "3:00" }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "tv_1",
+                        "title": { "simpleText": "Track One Duplicate" },
+                        "shortBylineText": { "simpleText": "Artist" },
+                        "lengthText": { "simpleText": "3:00" }
+                    }
+                },
+                {
+                    "videoRenderer": {
+                        "videoId": "tv_2",
+                        "title": { "simpleText": "Track Two" },
+                        "shortBylineText": { "simpleText": "Artist" },
+                        "lengthText": { "simpleText": "2:30" }
+                    }
+                },
+                {
+                    "playlistRenderer": {
+                        "playlistId": "PL_1",
+                        "title": { "simpleText": "Playlist One" }
+                    }
+                },
+                {
+                    "playlistRenderer": {
+                        "playlistId": "PL_1",
+                        "title": { "simpleText": "Playlist One Dup" }
+                    }
+                }
+            ]
+        });
+
+        let mut tv_tracks = vec![TrackItem {
+            video_id: "tv_2".into(),
+            title: "Preexisting".into(),
+            artist: "Artist".into(),
+            artist_id: None,
+            album: None,
+            album_id: None,
+            duration_secs: 150,
+            thumbnail_url: String::new(),
+        }];
+        extract_tv_tracks(&tv_json, &mut tv_tracks, 10);
+        assert_eq!(
+            tv_tracks
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tv_2", "tv_1"]
+        );
+
+        let mut tv_playlists = Vec::new();
+        extract_tv_playlists(&tv_json, &mut tv_playlists, 10);
+        assert_eq!(tv_playlists.len(), 1);
+        assert_eq!(tv_playlists[0].id, "PL_1");
     }
 }

@@ -13,6 +13,7 @@ import type {
   HomeShelf,
   LyricsProviderId,
   LyricsResult,
+  PlayerControlsPatch,
   PlayerStateSnapshot,
   PrivacyStats,
   QualityPreference,
@@ -75,15 +76,15 @@ export const bragiApi = {
   clearUpcomingQueue: () => invoke<PlayerStateSnapshot>('clear_upcoming_queue'),
   setTrackLike: (videoId: string, liked: boolean) =>
     invoke<boolean>('set_track_like', { videoId, liked }),
-  togglePlayPause: () => invoke<PlayerStateSnapshot>('toggle_play_pause'),
-  seekTo: (seconds: number) => invoke<PlayerStateSnapshot>('seek_to', { seconds }),
+  togglePlayPause: () => invoke<PlayerControlsPatch>('toggle_play_pause'),
+  seekTo: (seconds: number) => invoke<PlayerControlsPatch>('seek_to', { seconds }),
   setVolume: (volumePercent: number, muted?: boolean) =>
-    invoke<PlayerStateSnapshot>('set_volume', {
+    invoke<PlayerControlsPatch>('set_volume', {
       volumePercent,
       muted: muted ?? null,
     }),
   stepPreciseVolume: (increase: boolean) =>
-    invoke<number>('step_precise_volume', { increase }),
+    invoke<PlayerControlsPatch>('step_precise_volume', { increase }),
   undoSponsorSkip: (uuid: string, fromSecs: number) =>
     invoke<void>('undo_sponsor_skip', { uuid, fromSecs }),
   switchAudioQuality: (preference: QualityPreference) =>

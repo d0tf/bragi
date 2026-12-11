@@ -4,6 +4,7 @@ import type {
   AuthState,
   EqualizerConfig,
   LyricsResult,
+  PlayerControlsPatch,
   PlayerStateSnapshot,
   PrivacyStats,
   TrackItem,
@@ -92,6 +93,21 @@ const TRACK_C: TrackItem = {
   duration_secs: 220,
   thumbnail_url: 'https://img.example/c.jpg',
 };
+
+function makeControlsPatch(overrides: Partial<PlayerControlsPatch> = {}): PlayerControlsPatch {
+  return {
+    is_playing: false,
+    is_buffering: false,
+    position_secs: 0,
+    duration_secs: 0,
+    volume_percent: 65,
+    is_muted: false,
+    repeat_mode: 'off',
+    shuffle: false,
+    error_message: null,
+    ...overrides,
+  };
+}
 
 function makePlayer(overrides: Partial<PlayerStateSnapshot> = {}): PlayerStateSnapshot {
   return {
@@ -291,15 +307,58 @@ describe('useAppStore', () => {
     mockBragiApi.playNextTrack.mockImplementation(async () => useAppStore.getState().player);
     mockBragiApi.playPreviousTrack.mockImplementation(async () => useAppStore.getState().player);
     mockBragiApi.seekTo.mockImplementation(async (seconds: number) =>
-      makePlayer({
-        ...useAppStore.getState().player,
+      makeControlsPatch({
+        is_playing: useAppStore.getState().player.is_playing,
+        is_buffering: useAppStore.getState().player.is_buffering,
         position_secs: seconds,
+        duration_secs: useAppStore.getState().player.duration_secs,
+        volume_percent: useAppStore.getState().player.volume_percent,
+        is_muted: useAppStore.getState().player.is_muted,
+        repeat_mode: useAppStore.getState().player.repeat_mode,
+        shuffle: useAppStore.getState().player.shuffle,
+        error_message: useAppStore.getState().player.error_message,
       }),
     );
     mockBragiApi.togglePlayPause.mockImplementation(async () =>
-      makePlayer({
-        ...useAppStore.getState().player,
+      makeControlsPatch({
         is_playing: !useAppStore.getState().player.is_playing,
+        is_buffering: useAppStore.getState().player.is_buffering,
+        position_secs: useAppStore.getState().player.position_secs,
+        duration_secs: useAppStore.getState().player.duration_secs,
+        volume_percent: useAppStore.getState().player.volume_percent,
+        is_muted: useAppStore.getState().player.is_muted,
+        repeat_mode: useAppStore.getState().player.repeat_mode,
+        shuffle: useAppStore.getState().player.shuffle,
+        error_message: useAppStore.getState().player.error_message,
+      }),
+    );
+    mockBragiApi.setVolume.mockImplementation(async (volumePercent: number, muted?: boolean) =>
+      makeControlsPatch({
+        is_playing: useAppStore.getState().player.is_playing,
+        is_buffering: useAppStore.getState().player.is_buffering,
+        position_secs: useAppStore.getState().player.position_secs,
+        duration_secs: useAppStore.getState().player.duration_secs,
+        volume_percent: volumePercent,
+        is_muted: muted ?? useAppStore.getState().player.is_muted,
+        repeat_mode: useAppStore.getState().player.repeat_mode,
+        shuffle: useAppStore.getState().player.shuffle,
+        error_message: useAppStore.getState().player.error_message,
+      }),
+    );
+    mockBragiApi.stepPreciseVolume.mockImplementation(async (increase: boolean) =>
+      makeControlsPatch({
+        is_playing: useAppStore.getState().player.is_playing,
+        is_buffering: useAppStore.getState().player.is_buffering,
+        position_secs: useAppStore.getState().player.position_secs,
+        duration_secs: useAppStore.getState().player.duration_secs,
+        volume_percent: Math.max(
+          0,
+          Math.min(100, useAppStore.getState().player.volume_percent + (increase ? 2 : -2)),
+        ),
+        is_muted: false,
+        repeat_mode: useAppStore.getState().player.repeat_mode,
+        shuffle: useAppStore.getState().player.shuffle,
+        error_message: useAppStore.getState().player.error_message,
       }),
     );
     mockBragiApi.setRepeatShuffle.mockImplementation(
@@ -794,10 +853,10 @@ describe('useAppStore', () => {
       }),
     });
 
-    let resolveSeek!: (value: PlayerStateSnapshot) => void;
+    let resolveSeek!: (value: PlayerControlsPatch) => void;
     mockBragiApi.seekTo.mockImplementationOnce(
       () =>
-        new Promise<PlayerStateSnapshot>((resolve) => {
+        new Promise<PlayerControlsPatch>((resolve) => {
           resolveSeek = resolve;
         }),
     );
@@ -816,8 +875,7 @@ describe('useAppStore', () => {
     expect(useAppStore.getState().player.position_secs).toBe(120);
 
     resolveSeek(
-      makePlayer({
-        current_track: TRACK_A,
+      makeControlsPatch({
         position_secs: 120,
         duration_secs: 200,
         is_playing: true,
@@ -922,7 +980,7 @@ describe('useAppStore', () => {
     const initialConfig = makeConfig();
     expect(initialConfig.precise_volume.saved_volume).toBe(65);
     mockBragiApi.getConfig.mockResolvedValue(initialConfig);
-    mockBragiApi.setVolume.mockResolvedValueOnce(makePlayer({ volume_percent: 28 }));
+    mockBragiApi.setVolume.mockResolvedValueOnce(makeControlsPatch({ volume_percent: 28 }));
 
     await useAppStore.getState().init();
     await useAppStore.getState().setVolume(28);
@@ -1506,5 +1564,63 @@ describe('useAppStore', () => {
 
     expect(mockBragiApi.getHomeFeed).toHaveBeenCalledTimes(1);
     expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(1);
+  });
+
+  it('player:controls and scalar controls commands update scalar fields while keeping player.queue strictly referentially identical', async () => {
+    const initialQueue = [TRACK_A, TRACK_B, TRACK_C];
+    mockBragiApi.getPlayerState.mockResolvedValueOnce(
+      makePlayer({
+        current_track: TRACK_A,
+        queue: initialQueue,
+        queue_index: 0,
+        duration_secs: 200,
+        volume_percent: 65,
+      }),
+    );
+
+    await useAppStore.getState().init();
+    expect(eventHandlers.has('player:controls')).toBe(true);
+    expect(useAppStore.getState().player.queue).toBe(initialQueue);
+
+    // 1. player:controls backend event updates scalar fields & config volume without replacing queue ref
+    eventHandlers.get('player:controls')?.({
+      payload: makeControlsPatch({
+        is_playing: true,
+        is_buffering: false,
+        position_secs: 42.5,
+        duration_secs: 200,
+        volume_percent: 33.5,
+        is_muted: true,
+        repeat_mode: 'all',
+        shuffle: true,
+        error_message: null,
+      }),
+    });
+    expect(useAppStore.getState().player.is_playing).toBe(true);
+    expect(useAppStore.getState().player.position_secs).toBe(42.5);
+    expect(useAppStore.getState().player.volume_percent).toBe(33.5);
+    expect(useAppStore.getState().player.is_muted).toBe(true);
+    expect(useAppStore.getState().player.repeat_mode).toBe('all');
+    expect(useAppStore.getState().player.shuffle).toBe(true);
+    expect(useAppStore.getState().config?.precise_volume.saved_volume).toBe(33.5);
+    expect(useAppStore.getState().player.queue).toBe(initialQueue);
+
+    // 2. setVolume / seekTo / togglePlayPause / stepVolume all preserve exact queue reference identity
+    await useAppStore.getState().setVolume(72, false);
+    expect(useAppStore.getState().player.volume_percent).toBe(72);
+    expect(useAppStore.getState().player.is_muted).toBe(false);
+    expect(useAppStore.getState().player.queue).toBe(initialQueue);
+
+    await useAppStore.getState().seekTo(95);
+    expect(useAppStore.getState().player.position_secs).toBe(95);
+    expect(useAppStore.getState().player.queue).toBe(initialQueue);
+
+    await useAppStore.getState().togglePlayPause();
+    expect(useAppStore.getState().player.is_playing).toBe(false);
+    expect(useAppStore.getState().player.queue).toBe(initialQueue);
+
+    await useAppStore.getState().stepVolume(true);
+    expect(useAppStore.getState().player.volume_percent).toBe(74);
+    expect(useAppStore.getState().player.queue).toBe(initialQueue);
   });
 });

@@ -152,6 +152,35 @@ pub struct PlayerStateSnapshot {
     pub error_message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerControlsPatch {
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub volume_percent: f32,
+    pub is_muted: bool,
+    pub repeat_mode: String,
+    pub shuffle: bool,
+    pub error_message: Option<String>,
+}
+
+impl PlayerStateSnapshot {
+    pub fn controls_patch(&self) -> PlayerControlsPatch {
+        PlayerControlsPatch {
+            is_playing: self.is_playing,
+            is_buffering: self.is_buffering,
+            position_secs: self.position_secs,
+            duration_secs: self.duration_secs,
+            volume_percent: self.volume_percent,
+            is_muted: self.is_muted,
+            repeat_mode: self.repeat_mode.clone(),
+            shuffle: self.shuffle,
+            error_message: self.error_message.clone(),
+        }
+    }
+}
+
 impl Default for PlayerStateSnapshot {
     fn default() -> Self {
         Self {

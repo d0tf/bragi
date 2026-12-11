@@ -207,6 +207,18 @@ export interface SponsorSegment {
   end: number;
 }
 
+export interface PlayerControlsPatch {
+  is_playing: boolean;
+  is_buffering: boolean;
+  position_secs: number;
+  duration_secs: number;
+  volume_percent: number;
+  is_muted: boolean;
+  repeat_mode: 'off' | 'all' | 'one';
+  shuffle: boolean;
+  error_message: string | null;
+}
+
 export interface PlayerStateSnapshot {
   current_track: TrackItem | null;
   is_playing: boolean;

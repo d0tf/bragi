@@ -5,8 +5,8 @@ use crate::models::{AudioOutputDevice, ResolvedAudioStream, SponsorSegment, Spon
 use crate::plugins::precise_volume::volume_percent_to_gain;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -257,9 +257,142 @@ struct InitialAudioSettings {
     output_device: Option<String>,
 }
 
+struct SpscPcmRing {
+    buf: Box<[AtomicU32]>,
+    capacity: usize,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    discard_before: AtomicUsize,
+    consumer_attached: AtomicBool,
+}
+
+impl SpscPcmRing {
+    fn new(min_capacity: usize) -> Self {
+        let capacity = min_capacity.max(2).next_power_of_two();
+        let buf: Vec<AtomicU32> = (0..capacity).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            buf: buf.into_boxed_slice(),
+            capacity,
+            mask: capacity - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            discard_before: AtomicUsize::new(0),
+            consumer_attached: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn set_consumer_attached(&self, attached: bool) {
+        self.consumer_attached.store(attached, Ordering::Release);
+    }
+
+    fn len(&self) -> usize {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        let d = self.discard_before.load(Ordering::Relaxed);
+        t.wrapping_sub(h).min(t.wrapping_sub(d))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn push_slice(&self, samples: &[f32]) -> usize {
+        if samples.is_empty() {
+            return 0;
+        }
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        let used = t.wrapping_sub(h);
+        let free = self.capacity.saturating_sub(used);
+        let to_write = samples.len().min(free);
+        if to_write == 0 {
+            return 0;
+        }
+        for (i, &sample) in samples[..to_write].iter().enumerate() {
+            self.buf[t.wrapping_add(i) & self.mask].store(sample.to_bits(), Ordering::Relaxed);
+        }
+        let new_t = t.wrapping_add(to_write);
+        let d = self.discard_before.load(Ordering::Relaxed);
+        if new_t.wrapping_sub(d) > self.capacity {
+            self.discard_before
+                .store(new_t.wrapping_sub(self.capacity), Ordering::Release);
+        }
+        self.tail.store(new_t, Ordering::Release);
+        to_write
+    }
+
+    fn clear_from_producer(&self) {
+        let t = self.tail.load(Ordering::Relaxed);
+        self.discard_before.store(t, Ordering::Release);
+        if !self.consumer_attached.load(Ordering::Acquire) {
+            self.head.store(t, Ordering::Release);
+        }
+    }
+
+    fn clear_detached(&self) {
+        let t = self.tail.load(Ordering::Acquire);
+        self.discard_before.store(t, Ordering::Release);
+        self.head.store(t, Ordering::Release);
+    }
+
+    fn drain_to_vec(&self) -> Vec<f32> {
+        let t = self.tail.load(Ordering::Acquire);
+        let mut h = self.head.load(Ordering::Acquire);
+        let d = self.discard_before.load(Ordering::Acquire);
+        if t.wrapping_sub(h) > t.wrapping_sub(d) {
+            h = d;
+        }
+        let count = t.wrapping_sub(h);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push(f32::from_bits(
+                self.buf[h.wrapping_add(i) & self.mask].load(Ordering::Relaxed),
+            ));
+        }
+        self.head.store(t, Ordering::Release);
+        self.discard_before.store(t, Ordering::Release);
+        out
+    }
+
+    #[inline]
+    fn sync_consumer(&self) -> (usize, usize) {
+        let t = self.tail.load(Ordering::Acquire);
+        let mut h = self.head.load(Ordering::Relaxed);
+        let d = self.discard_before.load(Ordering::Acquire);
+        if t.wrapping_sub(h) > t.wrapping_sub(d) {
+            h = d;
+        }
+        (h, t)
+    }
+
+    #[inline]
+    fn pop_stereo_frame(&self, head: &mut usize, tail: usize) -> Option<(f32, f32)> {
+        if tail.wrapping_sub(*head) < 2 {
+            return None;
+        }
+        let l = f32::from_bits(self.buf[*head & self.mask].load(Ordering::Relaxed));
+        let r = f32::from_bits(self.buf[head.wrapping_add(1) & self.mask].load(Ordering::Relaxed));
+        *head = head.wrapping_add(2);
+        Some((l, r))
+    }
+
+    #[inline]
+    fn commit_consumer_head(&self, head: usize) {
+        self.head.store(head, Ordering::Release);
+    }
+}
+
 struct SharedAudioPipe {
-    pcm_queue: Mutex<VecDeque<f32>>,
-    eq: Mutex<EqualizerDsp>,
+    pcm: SpscPcmRing,
+    pending_eq_cfg: Mutex<Option<EqualizerConfig>>,
+    eq_dirty: AtomicBool,
+    eq_reset_pending: AtomicBool,
     is_playing: AtomicBool,
     target_gain_bits: AtomicU64,
     samples_played: AtomicU64,
@@ -267,6 +400,19 @@ struct SharedAudioPipe {
 }
 
 impl SharedAudioPipe {
+    fn new(default_sample_rate: u32, initial_gain: f64) -> Self {
+        Self {
+            pcm: SpscPcmRing::new(MAX_PCM_BUFFER_SAMPLES),
+            pending_eq_cfg: Mutex::new(None),
+            eq_dirty: AtomicBool::new(false),
+            eq_reset_pending: AtomicBool::new(false),
+            is_playing: AtomicBool::new(false),
+            target_gain_bits: AtomicU64::new(initial_gain.to_bits()),
+            samples_played: AtomicU64::new(0),
+            output_sample_rate: AtomicU32::new(default_sample_rate),
+        }
+    }
+
     fn set_target_gain(&self, gain: f64) {
         self.target_gain_bits
             .store(gain.to_bits(), Ordering::Relaxed);
@@ -276,10 +422,41 @@ impl SharedAudioPipe {
         f64::from_bits(self.target_gain_bits.load(Ordering::Relaxed))
     }
 
+    fn request_eq_update(&self, cfg: EqualizerConfig) {
+        let mut slot = self.pending_eq_cfg.lock();
+        *slot = Some(cfg);
+        self.eq_dirty.store(true, Ordering::Release);
+    }
+
+    fn clear_pending_eq(&self) {
+        let mut slot = self.pending_eq_cfg.lock();
+        *slot = None;
+        self.eq_dirty.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn try_apply_pending_eq(&self, eq: &mut EqualizerDsp) -> bool {
+        if !self.eq_dirty.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(mut slot) = self.pending_eq_cfg.try_lock() else {
+            return false;
+        };
+        let cfg = slot.take();
+        self.eq_dirty.store(false, Ordering::Release);
+        drop(slot);
+        if let Some(cfg) = cfg {
+            eq.apply_config(&cfg, false);
+            true
+        } else {
+            false
+        }
+    }
+
     fn clear_playback_state(&self) {
         self.is_playing.store(false, Ordering::Relaxed);
-        self.pcm_queue.lock().clear();
-        self.eq.lock().reset_state();
+        self.pcm.clear_from_producer();
+        self.eq_reset_pending.store(true, Ordering::Release);
         self.samples_played.store(0, Ordering::Relaxed);
     }
 }
@@ -469,21 +646,30 @@ fn open_output_stream(
     pipe: &Arc<SharedAudioPipe>,
     stream_error: &Arc<AtomicBool>,
     preferred_device: Option<&str>,
+    eq_cfg: &EqualizerConfig,
 ) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let preferred = find_preferred_output_device(&host, preferred_device);
-    open_with_default_fallback(
+    pipe.clear_pending_eq();
+    pipe.eq_reset_pending.store(false, Ordering::Release);
+    pipe.pcm.set_consumer_attached(true);
+    let res = open_with_default_fallback(
         preferred,
         || default_output_device_with_name(&host),
-        |dev| open_stream_on_device(&dev, pipe, stream_error),
+        |dev| open_stream_on_device(&dev, pipe, stream_error, eq_cfg),
     )
-    .map(|(res, _used_fallback)| res)
+    .map(|(res, _used_fallback)| res);
+    if res.is_err() {
+        pipe.pcm.set_consumer_attached(false);
+    }
+    res
 }
 
 fn open_stream_on_device(
     device: &cpal::Device,
     pipe: &Arc<SharedAudioPipe>,
     stream_error: &Arc<AtomicBool>,
+    eq_cfg: &EqualizerConfig,
 ) -> Result<(cpal::Stream, u32), String> {
     let supported_cfg = device
         .default_output_config()
@@ -496,31 +682,38 @@ fn open_stream_on_device(
     let err_flag = Arc::clone(stream_error);
     let smooth_vol_alpha = 1.0 - (-1.0 / (0.012 * out_sample_rate.max(1) as f64)).exp();
     let mut current_gain = pipe_cb.target_gain();
+    let mut eq = EqualizerDsp::new(out_sample_rate as f64, eq_cfg);
 
     let stream_config: cpal::StreamConfig = supported_cfg.into();
     let stream = device
         .build_output_stream(
             stream_config,
             move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                let (mut head, tail) = pipe_cb.pcm.sync_consumer();
                 let playing = pipe_cb.is_playing.load(Ordering::Relaxed);
                 if !playing {
+                    pipe_cb.pcm.commit_consumer_head(head);
                     data.fill(0.0);
                     return;
                 }
 
+                if pipe_cb.eq_reset_pending.swap(false, Ordering::AcqRel) {
+                    eq.reset_state();
+                }
+                let _ = pipe_cb.try_apply_pending_eq(&mut eq);
+
                 let target_gain = pipe_cb.target_gain();
-                let mut q = pipe_cb.pcm_queue.lock();
-                let mut eq = pipe_cb.eq.lock();
                 let frames = data.len() / out_channels.max(1);
                 let mut consumed_frames = 0u64;
 
                 for frame_idx in 0..frames {
-                    let (raw_l, raw_r) = if q.len() >= 2 {
-                        consumed_frames += 1;
-                        (q.pop_front().unwrap_or(0.0), q.pop_front().unwrap_or(0.0))
-                    } else {
-                        (0.0, 0.0)
-                    };
+                    let (raw_l, raw_r) =
+                        if let Some(pair) = pipe_cb.pcm.pop_stereo_frame(&mut head, tail) {
+                            consumed_frames += 1;
+                            pair
+                        } else {
+                            (0.0, 0.0)
+                        };
 
                     current_gain += (target_gain - current_gain) * smooth_vol_alpha;
                     let (eq_l, eq_r) = eq.process_stereo(raw_l, raw_r);
@@ -539,6 +732,7 @@ fn open_stream_on_device(
                     }
                 }
 
+                pipe_cb.pcm.commit_consumer_head(head);
                 if consumed_frames > 0 {
                     pipe_cb
                         .samples_played
@@ -900,7 +1094,7 @@ fn seek_or_reopen_active_decoder(
             dec.base_position_secs = dec.duration_secs;
             dec.eof_reached = true;
             dec.consecutive_errors = 0;
-            pipe.pcm_queue.lock().clear();
+            pipe.pcm.clear_from_producer();
             pipe.samples_played.store(0, Ordering::Relaxed);
             return Ok(SeekOutcome::ReachedEnd);
         }
@@ -918,7 +1112,7 @@ fn seek_or_reopen_active_decoder(
                 dec.eof_reached = false;
                 dec.ended_emitted = false;
                 dec.consecutive_errors = 0;
-                pipe.pcm_queue.lock().clear();
+                pipe.pcm.clear_from_producer();
                 pipe.samples_played.store(0, Ordering::Relaxed);
                 return Ok(SeekOutcome::Seeked(actual_pos));
             }
@@ -927,7 +1121,7 @@ fn seek_or_reopen_active_decoder(
                 dec.base_position_secs = dec.duration_secs;
                 dec.eof_reached = true;
                 dec.consecutive_errors = 0;
-                pipe.pcm_queue.lock().clear();
+                pipe.pcm.clear_from_producer();
                 pipe.samples_played.store(0, Ordering::Relaxed);
                 return Ok(SeekOutcome::ReachedEnd);
             }
@@ -958,7 +1152,7 @@ fn seek_or_reopen_active_decoder(
     ) {
         Ok(dec) => dec,
         Err(OpenDecoderError::OutOfRange) if clamped > 0.25 => {
-            pipe.pcm_queue.lock().clear();
+            pipe.pcm.clear_from_producer();
             pipe.samples_played.store(0, Ordering::Relaxed);
             return Ok(SeekOutcome::ReachedEnd);
         }
@@ -972,7 +1166,7 @@ fn seek_or_reopen_active_decoder(
 
     let actual_start = reopened.base_position_secs;
     *active = Some(reopened);
-    pipe.pcm_queue.lock().clear();
+    pipe.pcm.clear_from_producer();
     pipe.samples_played.store(0, Ordering::Relaxed);
     Ok(SeekOutcome::Seeked(actual_start))
 }
@@ -993,17 +1187,9 @@ fn run_audio_thread(
     let mut active_loudness_db: Option<f32> = None;
     let mut preferred_output_device: Option<String> = initial.output_device;
     let default_sample_rate = 48_000u32;
-    let pipe = Arc::new(SharedAudioPipe {
-        pcm_queue: Mutex::new(VecDeque::with_capacity(MAX_PCM_BUFFER_SAMPLES)),
-        eq: Mutex::new(EqualizerDsp::new(default_sample_rate as f64, &eq_cfg)),
-        is_playing: AtomicBool::new(false),
-        target_gain_bits: AtomicU64::new(
-            compute_effective_gain(base_volume_gain, loudness_norm_enabled, active_loudness_db)
-                .to_bits(),
-        ),
-        samples_played: AtomicU64::new(0),
-        output_sample_rate: AtomicU32::new(default_sample_rate),
-    });
+    let initial_gain =
+        compute_effective_gain(base_volume_gain, loudness_norm_enabled, active_loudness_db);
+    let pipe = Arc::new(SharedAudioPipe::new(default_sample_rate, initial_gain));
 
     let stream_error_flag = Arc::new(AtomicBool::new(false));
     let mut recovery = OutputRecoveryTracker::new();
@@ -1011,10 +1197,10 @@ fn run_audio_thread(
         &pipe,
         &stream_error_flag,
         preferred_output_device.as_deref(),
+        &eq_cfg,
     ) {
         Ok((stream, rate)) => {
             pipe.output_sample_rate.store(rate, Ordering::Relaxed);
-            *pipe.eq.lock() = EqualizerDsp::new(rate as f64, &eq_cfg);
             Some(stream)
         }
         Err(err) => {
@@ -1148,7 +1334,7 @@ fn run_audio_thread(
                         continue;
                     }
                     let needs_rewind = active.as_ref().is_some_and(|dec| {
-                        dec.ended_emitted || (dec.eof_reached && pipe.pcm_queue.lock().is_empty())
+                        dec.ended_emitted || (dec.eof_reached && pipe.pcm.is_empty())
                     });
                     if needs_rewind {
                         if let Some(generation) = active.as_ref().map(|dec| dec.generation) {
@@ -1256,7 +1442,7 @@ fn run_audio_thread(
                                             dec.ended_emitted = true;
                                         }
                                         pipe.is_playing.store(false, Ordering::Relaxed);
-                                        pipe.pcm_queue.lock().clear();
+                                        pipe.pcm.clear_from_producer();
                                         event_cb(AudioEvent::TrackEnded { generation });
                                     } else if let Some(dec) = active.as_ref() {
                                         event_cb(AudioEvent::Position {
@@ -1310,39 +1496,42 @@ fn run_audio_thread(
                     preferred_output_device = next_device;
                     // Drop the active CPAL stream first so Windows WASAPI releases the previous
                     // endpoint handle cleanly and no audio callback can advance `samples_played`
-                    // or pop from `pcm_queue` while we snapshot position and update the pipe.
+                    // or pop from the ring buffer while we snapshot position and update the pipe.
                     drop(output_stream.take());
+                    pipe.pcm.set_consumer_attached(false);
 
                     let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1);
                     let played = pipe.samples_played.swap(0, Ordering::Relaxed);
-                    if let Some(dec) = active.as_mut() {
+                    let pending_pcm = if let Some(dec) = active.as_mut() {
                         dec.base_position_secs += played as f64 / (prev_rate as f64);
+                        pipe.pcm.drain_to_vec()
                     } else {
-                        pipe.pcm_queue.lock().clear();
-                        pipe.eq.lock().reset_state();
-                    }
+                        pipe.pcm.clear_detached();
+                        pipe.eq_reset_pending.store(true, Ordering::Release);
+                        Vec::new()
+                    };
 
                     recovery.reset();
                     stream_error_flag.store(false, Ordering::Release);
+                    let was_playing = pipe.is_playing.swap(false, Ordering::SeqCst);
 
                     match open_output_stream(
                         &pipe,
                         &stream_error_flag,
                         preferred_output_device.as_deref(),
+                        &eq_cfg,
                     ) {
                         Ok((new_stream, new_rate)) => {
                             pipe.output_sample_rate.store(new_rate, Ordering::Relaxed);
-                            if new_rate != prev_rate {
-                                *pipe.eq.lock() = EqualizerDsp::new(new_rate as f64, &eq_cfg);
-                                if active.is_some() {
-                                    let mut q = pipe.pcm_queue.lock();
-                                    resample_pcm_queue_for_rate_change(&mut q, prev_rate, new_rate);
-                                } else {
-                                    pipe.pcm_queue.lock().clear();
-                                }
-                            } else if active.is_none() {
-                                pipe.pcm_queue.lock().clear();
+                            if !pending_pcm.is_empty() && active.is_some() {
+                                let converted = resample_pcm_vec_for_rate_change(
+                                    pending_pcm,
+                                    prev_rate,
+                                    new_rate,
+                                );
+                                pipe.pcm.push_slice(&converted);
                             }
+                            pipe.is_playing.store(was_playing, Ordering::SeqCst);
                             output_stream = Some(new_stream);
                             tracing::info!(
                                 "Switched audio output device to {:?} ({new_rate} Hz)",
@@ -1350,6 +1539,10 @@ fn run_audio_thread(
                             );
                         }
                         Err(e) => {
+                            if !pending_pcm.is_empty() && active.is_some() {
+                                pipe.pcm.push_slice(&pending_pcm);
+                            }
+                            pipe.is_playing.store(was_playing, Ordering::SeqCst);
                             let _ = recovery.record_failure(Instant::now());
                             tracing::warn!(
                                 "Failed to switch audio output device to {:?}: {e}",
@@ -1359,8 +1552,8 @@ fn run_audio_thread(
                     }
                 }
                 AudioCommand::UpdateEq(new_cfg) => {
-                    eq_cfg = new_cfg;
-                    pipe.eq.lock().apply_config(&eq_cfg, false);
+                    eq_cfg = new_cfg.clone();
+                    pipe.request_eq_update(new_cfg);
                 }
                 AudioCommand::SetSponsorSegments {
                     generation,
@@ -1408,7 +1601,7 @@ fn run_audio_thread(
                                         dec.ended_emitted = true;
                                     }
                                     pipe.is_playing.store(false, Ordering::Relaxed);
-                                    pipe.pcm_queue.lock().clear();
+                                    pipe.pcm.clear_from_producer();
                                     event_cb(AudioEvent::TrackEnded { generation });
                                 }
                             }
@@ -1446,13 +1639,14 @@ fn run_audio_thread(
         let had_stream_error = stream_error_flag.swap(false, Ordering::AcqRel);
         if had_stream_error {
             drop(output_stream.take());
+            pipe.pcm.set_consumer_attached(false);
             let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1);
             let played = pipe.samples_played.swap(0, Ordering::Relaxed);
             if let Some(dec) = active.as_mut() {
                 dec.base_position_secs += played as f64 / (prev_rate as f64);
             } else {
-                pipe.pcm_queue.lock().clear();
-                pipe.eq.lock().reset_state();
+                pipe.pcm.clear_detached();
+                pipe.eq_reset_pending.store(true, Ordering::Release);
             }
         }
 
@@ -1460,32 +1654,37 @@ fn run_audio_thread(
             && (had_stream_error || (active.is_some() && pipe.is_playing.load(Ordering::Relaxed)))
             && recovery.can_attempt_at(now)
         {
+            let prev_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1);
+            let pending_pcm = if active.is_some() {
+                pipe.pcm.drain_to_vec()
+            } else {
+                pipe.pcm.clear_detached();
+                Vec::new()
+            };
+            let was_playing = pipe.is_playing.swap(false, Ordering::SeqCst);
             match open_output_stream(
                 &pipe,
                 &stream_error_flag,
                 preferred_output_device.as_deref(),
+                &eq_cfg,
             ) {
                 Ok((new_stream, new_rate)) => {
-                    let prev_rate = pipe
-                        .output_sample_rate
-                        .swap(new_rate, Ordering::Relaxed)
-                        .max(1);
-                    if new_rate != prev_rate {
-                        *pipe.eq.lock() = EqualizerDsp::new(new_rate as f64, &eq_cfg);
-                        if active.is_some() {
-                            let mut q = pipe.pcm_queue.lock();
-                            resample_pcm_queue_for_rate_change(&mut q, prev_rate, new_rate);
-                        } else {
-                            pipe.pcm_queue.lock().clear();
-                        }
-                    } else if active.is_none() {
-                        pipe.pcm_queue.lock().clear();
+                    pipe.output_sample_rate.store(new_rate, Ordering::Relaxed);
+                    if !pending_pcm.is_empty() && active.is_some() {
+                        let converted =
+                            resample_pcm_vec_for_rate_change(pending_pcm, prev_rate, new_rate);
+                        pipe.pcm.push_slice(&converted);
                     }
+                    pipe.is_playing.store(was_playing, Ordering::SeqCst);
                     output_stream = Some(new_stream);
                     recovery.record_success();
                     tracing::info!("Audio output stream recovered at {new_rate} Hz");
                 }
                 Err(err) => {
+                    if !pending_pcm.is_empty() && active.is_some() {
+                        pipe.pcm.push_slice(&pending_pcm);
+                    }
+                    pipe.is_playing.store(was_playing, Ordering::SeqCst);
                     tracing::warn!("Audio output recovery attempt failed: {err}");
                     if recovery.record_failure(now) {
                         pipe.is_playing.store(false, Ordering::Relaxed);
@@ -1511,7 +1710,7 @@ fn run_audio_thread(
             if !is_generation_current(&latest_generation, dec.generation) {
                 stale_active = true;
             } else if !dec.ended_emitted {
-                let queued = pipe.pcm_queue.lock().len();
+                let queued = pipe.pcm.len();
                 if !dec.eof_reached && queued < MAX_PCM_BUFFER_SAMPLES / 2 {
                     match dec.format.next_packet() {
                         Ok(Some(packet)) => {
@@ -1542,9 +1741,7 @@ fn run_audio_thread(
                                                     if dec.src_channels == 2
                                                         && dec.src_rate == out_rate
                                                     {
-                                                        pipe.pcm_queue.lock().extend(
-                                                            scratch_interleaved.iter().copied(),
-                                                        );
+                                                        pipe.pcm.push_slice(&scratch_interleaved);
                                                     } else {
                                                         convert_and_resample_to_stereo_into(
                                                             &scratch_interleaved,
@@ -1553,9 +1750,7 @@ fn run_audio_thread(
                                                             out_rate,
                                                             &mut scratch_stereo,
                                                         );
-                                                        pipe.pcm_queue
-                                                            .lock()
-                                                            .extend(scratch_stereo.iter().copied());
+                                                        pipe.pcm.push_slice(&scratch_stereo);
                                                     }
                                                 } else {
                                                     stale_active = true;
@@ -1629,7 +1824,7 @@ fn run_audio_thread(
                                 pipe.is_playing.load(Ordering::Relaxed),
                                 dec.eof_reached,
                                 dec.ended_emitted,
-                                pipe.pcm_queue.lock().len(),
+                                pipe.pcm.len(),
                             )
                         {
                             dec.ended_emitted = true;
@@ -1711,7 +1906,7 @@ fn run_audio_thread(
                                     dec.ended_emitted = true;
                                 }
                                 pipe.is_playing.store(false, Ordering::Relaxed);
-                                pipe.pcm_queue.lock().clear();
+                                pipe.pcm.clear_from_producer();
                                 event_cb(AudioEvent::TrackEnded { generation });
                             } else {
                                 stale_active = true;
@@ -1757,7 +1952,7 @@ fn run_audio_thread(
             && !active.as_ref().is_some_and(|d| d.ended_emitted)
             && (pipe.is_playing.load(Ordering::Relaxed)
                 || (!active.as_ref().is_some_and(|d| d.eof_reached)
-                    && pipe.pcm_queue.lock().len() < MAX_PCM_BUFFER_SAMPLES / 2)))
+                    && pipe.pcm.len() < MAX_PCM_BUFFER_SAMPLES / 2)))
             || (output_stream.is_none() && recovery.can_attempt_at(Instant::now()))
             || stream_error_flag.load(Ordering::Acquire);
         let wait_dur = if needs_active_loop {
@@ -1862,18 +2057,16 @@ fn convert_and_resample_to_stereo(
 }
 
 /// Preserve queued interleaved stereo PCM across same-rate output switches, or resample
-/// it in-place when switching between endpoints with different sample rates.
-pub(crate) fn resample_pcm_queue_for_rate_change(
-    pcm_queue: &mut VecDeque<f32>,
+/// it when switching between endpoints with different sample rates.
+pub(crate) fn resample_pcm_vec_for_rate_change(
+    pcm: Vec<f32>,
     prev_rate: u32,
     new_rate: u32,
-) {
-    if prev_rate == new_rate || prev_rate == 0 || new_rate == 0 || pcm_queue.is_empty() {
-        return;
+) -> Vec<f32> {
+    if prev_rate == new_rate || prev_rate == 0 || new_rate == 0 || pcm.is_empty() {
+        return pcm;
     }
-    let old_pcm: Vec<f32> = pcm_queue.drain(..).collect();
-    let resampled = convert_and_resample_to_stereo(&old_pcm, 2, prev_rate, new_rate);
-    pcm_queue.extend(resampled);
+    convert_and_resample_to_stereo(&pcm, 2, prev_rate, new_rate)
 }
 
 #[cfg(test)]
@@ -1908,14 +2101,7 @@ mod tests {
 
     #[test]
     fn play_without_active_decoder_leaves_is_playing_false() {
-        let pipe = SharedAudioPipe {
-            pcm_queue: Mutex::new(VecDeque::new()),
-            eq: Mutex::new(EqualizerDsp::new(48_000.0, &EqualizerConfig::default())),
-            is_playing: AtomicBool::new(false),
-            target_gain_bits: AtomicU64::new(1.0_f64.to_bits()),
-            samples_played: AtomicU64::new(0),
-            output_sample_rate: AtomicU32::new(48_000),
-        };
+        let pipe = SharedAudioPipe::new(48_000, 1.0);
         let active: Option<ActiveDecoder> = None;
         apply_play_without_rewind(&active, &pipe);
         assert!(
@@ -2244,14 +2430,9 @@ mod tests {
             codec_registry: &codec_registry,
             latest_generation: &latest_generation,
         };
-        let pipe = SharedAudioPipe {
-            pcm_queue: Mutex::new(VecDeque::from([0.1_f32, -0.1_f32])),
-            eq: Mutex::new(EqualizerDsp::new(48_000.0, &EqualizerConfig::default())),
-            is_playing: AtomicBool::new(false),
-            target_gain_bits: AtomicU64::new(1.0_f64.to_bits()),
-            samples_played: AtomicU64::new(4096),
-            output_sample_rate: AtomicU32::new(48_000),
-        };
+        let pipe = SharedAudioPipe::new(48_000, 1.0);
+        pipe.pcm.push_slice(&[0.1_f32, -0.1_f32]);
+        pipe.samples_played.store(4096, Ordering::Relaxed);
         let stream = ResolvedAudioStream {
             url: String::new(),
             mime_type: "audio/webm; codecs=\"opus\"".into(),
@@ -2319,7 +2500,7 @@ mod tests {
         let rewound_outcome = seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 0.0)
             .expect("seek_or_reopen_active_decoder should cleanly recover from MKV EOF");
         assert_eq!(rewound_outcome, SeekOutcome::Seeked(0.0));
-        assert!(pipe.pcm_queue.lock().is_empty());
+        assert!(pipe.pcm.is_empty());
         assert_eq!(pipe.samples_played.load(Ordering::Relaxed), 0);
 
         // Verify the reopened decoder starts cleanly from packet 0 and decodes both frames again.
@@ -2508,30 +2689,28 @@ mod tests {
     fn resample_pcm_queue_preserves_same_rate_and_rescales_rate_change() {
         // Same-rate switch leaves buffered stereo PCM untouched
         let original = vec![0.1_f32, -0.1, 0.25, -0.25, 0.5, -0.5];
-        let mut same_rate_q = VecDeque::from(original.clone());
-        resample_pcm_queue_for_rate_change(&mut same_rate_q, 48_000, 48_000);
-        assert_eq!(same_rate_q.into_iter().collect::<Vec<f32>>(), original);
+        let same_rate = resample_pcm_vec_for_rate_change(original.clone(), 48_000, 48_000);
+        assert_eq!(same_rate, original);
 
-        // Empty queue remains empty across rate change
-        let mut empty_q = VecDeque::new();
-        resample_pcm_queue_for_rate_change(&mut empty_q, 48_000, 44_100);
-        assert!(empty_q.is_empty());
+        // Empty buffer remains empty across rate change
+        let empty = resample_pcm_vec_for_rate_change(Vec::new(), 48_000, 44_100);
+        assert!(empty.is_empty());
 
         // 10ms stereo sine @ 48 kHz (480 frames) -> 44.1 kHz (~441 frames)
-        let mut rate_change_q: VecDeque<f32> = (0..480)
+        let rate_change_in: Vec<f32> = (0..480)
             .flat_map(|i| {
                 let s = (std::f64::consts::TAU * 1_000.0 * i as f64 / 48_000.0).sin() as f32;
                 [s, -s]
             })
             .collect();
-        resample_pcm_queue_for_rate_change(&mut rate_change_q, 48_000, 44_100);
-        assert_eq!(rate_change_q.len() % 2, 0);
-        let out_frames = rate_change_q.len() / 2;
+        let rate_change_out = resample_pcm_vec_for_rate_change(rate_change_in, 48_000, 44_100);
+        assert_eq!(rate_change_out.len() % 2, 0);
+        let out_frames = rate_change_out.len() / 2;
         assert!(
             (439..=443).contains(&out_frames),
             "expected ~441 resampled frames for 48kHz -> 44.1kHz, got {out_frames}"
         );
-        assert!(rate_change_q.iter().all(|s| s.is_finite()));
+        assert!(rate_change_out.iter().all(|s| s.is_finite()));
     }
 
     #[test]
@@ -2694,14 +2873,10 @@ mod tests {
             codec_registry: &codec_registry,
             latest_generation: &latest_generation,
         };
-        let pipe = SharedAudioPipe {
-            pcm_queue: Mutex::new(VecDeque::from([0.1_f32, -0.1_f32])),
-            eq: Mutex::new(EqualizerDsp::new(48_000.0, &EqualizerConfig::default())),
-            is_playing: AtomicBool::new(true),
-            target_gain_bits: AtomicU64::new(1.0_f64.to_bits()),
-            samples_played: AtomicU64::new(512),
-            output_sample_rate: AtomicU32::new(48_000),
-        };
+        let pipe = SharedAudioPipe::new(48_000, 1.0);
+        pipe.pcm.push_slice(&[0.1_f32, -0.1_f32]);
+        pipe.is_playing.store(true, Ordering::Relaxed);
+        pipe.samples_played.store(512, Ordering::Relaxed);
         let stream = ResolvedAudioStream {
             url: String::new(),
             mime_type: "audio/webm; codecs=\"opus\"".into(),
@@ -2736,7 +2911,7 @@ mod tests {
         let near_end = seek_or_reopen_active_decoder(&ctx, &mut active, &pipe, 212.8)
             .expect("near-end seek must resolve cleanly");
         assert_eq!(near_end, SeekOutcome::ReachedEnd);
-        assert!(pipe.pcm_queue.lock().is_empty());
+        assert!(pipe.pcm.is_empty());
 
         // Reset EOF flag to exercise the in-place demuxer OutOfRange path when metadata duration
         // exceeds the actual last audio frame (40ms file vs 10.0s target).
@@ -2977,5 +3152,114 @@ mod tests {
             !saw_stale_skip,
             "stale SetSponsorSegments from generation 11 must never trigger skips on generation 12"
         );
+    }
+
+    #[test]
+    fn spsc_ring_enforces_full_empty_bounds_and_wrap_around() {
+        let ring = SpscPcmRing::new(8);
+        assert_eq!(ring.capacity(), 8);
+        assert!(ring.is_empty());
+        assert_eq!(ring.len(), 0);
+
+        let (mut head, tail) = ring.sync_consumer();
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), None);
+
+        // Push 10 samples into an 8-sample ring -> capped at 8
+        let first_push: Vec<f32> = (0..10).map(|i| i as f32).collect();
+        assert_eq!(ring.push_slice(&first_push), 8);
+        assert_eq!(ring.len(), 8);
+        assert_eq!(ring.push_slice(&[99.0, 100.0]), 0);
+
+        // Pop 3 stereo frames (6 samples)
+        let (mut head, tail) = ring.sync_consumer();
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((0.0, 1.0)));
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((2.0, 3.0)));
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((4.0, 5.0)));
+        ring.commit_consumer_head(head);
+        assert_eq!(ring.len(), 2);
+
+        // Push 6 more samples -> wraps around end of backing buffer
+        assert_eq!(
+            ring.push_slice(&[10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0]),
+            6
+        );
+        assert_eq!(ring.len(), 8);
+
+        // Pop all 4 stereo frames -> exact FIFO order preserved across wrap-around
+        let (mut head, tail) = ring.sync_consumer();
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((6.0, 7.0)));
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((10.0, 11.0)));
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((12.0, 13.0)));
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((14.0, 15.0)));
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), None);
+        ring.commit_consumer_head(head);
+        assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn spsc_ring_clear_and_drain_handle_detached_and_attached_consumers() {
+        let ring = SpscPcmRing::new(8);
+
+        // Advance cursor first so drain exercises wrap-around
+        assert_eq!(ring.push_slice(&[1.0, 2.0, 3.0, 4.0]), 4);
+        let (mut head, tail) = ring.sync_consumer();
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((1.0, 2.0)));
+        ring.commit_consumer_head(head);
+
+        assert_eq!(ring.push_slice(&[5.0, 6.0, 7.0, 8.0, 9.0, 10.0]), 6);
+        let drained = ring.drain_to_vec();
+        assert_eq!(drained, vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]);
+        assert!(ring.is_empty());
+
+        // Detached clear restores full capacity
+        assert_eq!(ring.push_slice(&[1.0; 8]), 8);
+        ring.clear_detached();
+        assert!(ring.is_empty());
+        assert_eq!(ring.push_slice(&[2.0; 8]), 8);
+        ring.clear_detached();
+
+        // Attached consumer clear: len() immediately drops to 0, consumer skips pre-clear samples
+        ring.set_consumer_attached(true);
+        assert_eq!(ring.push_slice(&[10.0, 20.0, 30.0, 40.0]), 4);
+        ring.clear_from_producer();
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.push_slice(&[50.0, 60.0]), 2);
+        assert_eq!(ring.len(), 2);
+
+        let (mut head, tail) = ring.sync_consumer();
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), Some((50.0, 60.0)));
+        assert_eq!(ring.pop_stereo_frame(&mut head, tail), None);
+        ring.commit_consumer_head(head);
+        assert_eq!(ring.len(), 0);
+    }
+
+    #[test]
+    fn shared_audio_pipe_eq_handoff_is_non_blocking_when_pending_slot_is_locked() {
+        let pipe = SharedAudioPipe::new(48_000, 1.0);
+        let flat_no_limiter = EqualizerConfig {
+            limiter_enabled: false,
+            ..Default::default()
+        };
+        let mut eq = EqualizerDsp::new(48_000.0, &flat_no_limiter);
+        assert!(eq.is_flat_settled());
+
+        let boosted_cfg = EqualizerConfig {
+            preamp_db: 6.0,
+            limiter_enabled: false,
+            ..Default::default()
+        };
+        pipe.request_eq_update(boosted_cfg);
+
+        // Simulate producer holding pending_eq_cfg lock: callback must return false without blocking
+        let held_guard = pipe.pending_eq_cfg.lock();
+        assert!(!pipe.try_apply_pending_eq(&mut eq));
+        assert!(eq.is_flat_settled());
+        drop(held_guard);
+
+        // Once unlocked, callback applies the pending EQ config cleanly
+        assert!(pipe.try_apply_pending_eq(&mut eq));
+        assert!(!eq.is_flat_settled());
+        // Subsequent callback sees clean eq_dirty flag and skips work
+        assert!(!pipe.try_apply_pending_eq(&mut eq));
     }
 }

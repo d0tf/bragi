@@ -356,7 +356,7 @@ pub struct AppState {
     pub smtc: Mutex<Option<souvlaki::MediaControls>>,
     pub playback_generation: PlaybackGeneration,
     pub radio_expand_lock: tokio::sync::Mutex<()>,
-    pub config_save_seq: AtomicU64,
+    pub config_save_seq: Arc<AtomicU64>,
     pub quality_switch_seq: AtomicU64,
     pub sponsorblock_seq: AtomicU64,
     pub window_visible: AtomicBool,
@@ -464,10 +464,37 @@ impl AppState {
         self.playback_generation.advance_if_current(expected)
     }
 
+    fn config_write_lock() -> &'static Mutex<()> {
+        static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+        &CONFIG_WRITE_LOCK
+    }
+
     pub fn persist_config(&self) {
+        let _guard = Self::config_write_lock().lock();
+        self.config_save_seq.fetch_add(1, Ordering::SeqCst);
         let cfg = self.config.lock().clone();
         if let Err(e) = cfg.save_to_file(&self.config_path) {
             tracing::warn!("Failed to persist config: {e}");
+        }
+    }
+
+    pub fn persist_config_async(&self) {
+        let (seq, cfg) = {
+            let guard = self.config.lock();
+            let seq = self.config_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            (seq, guard.clone())
+        };
+        let seq_ref = Arc::clone(&self.config_save_seq);
+        let path = self.config_path.clone();
+        let task = move || {
+            write_config_if_current(&cfg, &path, &seq_ref, seq);
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(task);
+        } else if cfg!(not(test)) {
+            tauri::async_runtime::spawn_blocking(task);
+        } else {
+            task();
         }
     }
 
@@ -477,13 +504,28 @@ impl AppState {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(350)).await;
             if st.config_save_seq.load(Ordering::SeqCst) == seq {
-                st.persist_config();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if st.config_save_seq.load(Ordering::SeqCst) == seq {
+                        let cfg = {
+                            let guard = st.config.lock();
+                            if st.config_save_seq.load(Ordering::SeqCst) != seq {
+                                return;
+                            }
+                            guard.clone()
+                        };
+                        write_config_if_current(&cfg, &st.config_path, &st.config_save_seq, seq);
+                    }
+                })
+                .await;
             }
         });
     }
 
     pub fn persist_session(&self) {
+        Self::session_save_seq().fetch_add(1, Ordering::SeqCst);
+        self.audio_cache.flush_index_if_dirty();
         let resume_enabled = self.config.lock().general.resume_last_session;
+        let _guard = Self::session_write_lock().lock();
         if !resume_enabled {
             let _ = std::fs::remove_file(&self.session_path);
             return;
@@ -502,15 +544,94 @@ impl AppState {
         }
     }
 
-    pub fn push_recent(&self, track: TrackItem) {
-        let mut recent = self.local_recent.lock();
-        recent.retain(|t| t.video_id != track.video_id);
-        recent.insert(0, track);
-        recent.truncate(30);
-        if let Ok(json) = serde_json::to_string_pretty(&*recent) {
-            if let Err(e) = crate::config::atomic_write_file(&self.recent_path, json.as_bytes()) {
-                tracing::warn!("Failed to persist recent tracks: {e}");
+    fn session_save_seq() -> &'static AtomicU64 {
+        static SESSION_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        &SESSION_SAVE_SEQ
+    }
+
+    fn session_write_lock() -> &'static Mutex<()> {
+        static SESSION_WRITE_LOCK: Mutex<()> = Mutex::new(());
+        &SESSION_WRITE_LOCK
+    }
+
+    pub fn persist_session_async(&self) {
+        let resume_enabled = self.config.lock().general.resume_last_session;
+        let seq = Self::session_save_seq().fetch_add(1, Ordering::SeqCst) + 1;
+        let path = self.session_path.clone();
+
+        if !resume_enabled {
+            let task = move || {
+                let _guard = Self::session_write_lock().lock();
+                if Self::session_save_seq().load(Ordering::SeqCst) == seq {
+                    let _ = std::fs::remove_file(&path);
+                }
+            };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(task);
+            } else if cfg!(not(test)) {
+                tauri::async_runtime::spawn_blocking(task);
+            } else {
+                task();
             }
+            return;
+        }
+
+        let session_opt = {
+            let ps = self.player_state.lock();
+            build_last_session_snapshot(&ps)
+        };
+        let Some(session) = session_opt else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&session) {
+            let task = move || {
+                let _guard = Self::session_write_lock().lock();
+                if Self::session_save_seq().load(Ordering::SeqCst) == seq {
+                    if let Err(e) = crate::config::atomic_write_file(&path, json.as_bytes()) {
+                        tracing::warn!("Failed to persist session: {e}");
+                    }
+                }
+            };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(task);
+            } else if cfg!(not(test)) {
+                tauri::async_runtime::spawn_blocking(task);
+            } else {
+                task();
+            }
+        }
+    }
+
+    pub fn push_recent(&self, track: TrackItem) {
+        static RECENT_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        static RECENT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+        let json = {
+            let mut recent = self.local_recent.lock();
+            recent.retain(|t| t.video_id != track.video_id);
+            recent.insert(0, track);
+            recent.truncate(30);
+            serde_json::to_string_pretty(&*recent).ok()
+        };
+        let Some(json) = json else {
+            return;
+        };
+        let seq = RECENT_SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let path = self.recent_path.clone();
+        let task = move || {
+            let _guard = RECENT_WRITE_LOCK.lock();
+            if RECENT_SAVE_SEQ.load(Ordering::SeqCst) == seq {
+                if let Err(e) = crate::config::atomic_write_file(&path, json.as_bytes()) {
+                    tracing::warn!("Failed to persist recent tracks: {e}");
+                }
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(task);
+        } else if cfg!(not(test)) {
+            tauri::async_runtime::spawn_blocking(task);
+        } else {
+            task();
         }
     }
 
@@ -592,6 +713,22 @@ impl AppState {
             muted,
         });
     }
+}
+
+pub(crate) fn write_config_if_current(
+    cfg: &AppConfig,
+    path: &Path,
+    seq_counter: &AtomicU64,
+    expected_seq: u64,
+) -> bool {
+    let _guard = AppState::config_write_lock().lock();
+    if seq_counter.load(Ordering::SeqCst) != expected_seq {
+        return false;
+    }
+    if let Err(e) = cfg.save_to_file(path) {
+        tracing::warn!("Failed to persist config: {e}");
+    }
+    true
 }
 
 pub type SharedAppState = Arc<AppState>;
@@ -1618,5 +1755,52 @@ mod tests {
         // clear() wipes home cache
         cache.clear();
         assert!(cache.get_home().is_none());
+    }
+
+    #[tokio::test]
+    async fn superseded_async_config_write_does_not_overwrite_newer_persist_config() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bragi-state-config-seq-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("bragi-settings.json");
+
+        let seq_counter = Arc::new(AtomicU64::new(0));
+        let mut stale_cfg = crate::config::AppConfig::default();
+        stale_cfg.precise_volume.saved_volume = 11.0;
+
+        let mut fresh_cfg = crate::config::AppConfig::default();
+        fresh_cfg.precise_volume.saved_volume = 88.0;
+
+        let stale_seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let fresh_seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+        // Newer write completes first
+        assert!(super::write_config_if_current(
+            &fresh_cfg,
+            &cfg_path,
+            &seq_counter,
+            fresh_seq
+        ));
+
+        // Superseded async task (stale_seq) runs afterwards and MUST NOT overwrite fresh_cfg
+        let stale_path = cfg_path.clone();
+        let stale_seq_ref = Arc::clone(&seq_counter);
+        let stale_wrote = tokio::task::spawn_blocking(move || {
+            super::write_config_if_current(&stale_cfg, &stale_path, &stale_seq_ref, stale_seq)
+        })
+        .await
+        .expect("join stale config write");
+        assert!(!stale_wrote);
+
+        let loaded = crate::config::AppConfig::load_from_file(&cfg_path);
+        assert_eq!(loaded.precise_volume.saved_volume, 88.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

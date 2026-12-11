@@ -631,7 +631,7 @@ pub fn run() {
                 smtc: Mutex::new(None),
                 playback_generation,
                 radio_expand_lock: tokio::sync::Mutex::new(()),
-                config_save_seq: AtomicU64::new(0),
+                config_save_seq: Arc::new(AtomicU64::new(0)),
                 quality_switch_seq: AtomicU64::new(0),
                 sponsorblock_seq: AtomicU64::new(0),
                 window_visible: AtomicBool::new(true),

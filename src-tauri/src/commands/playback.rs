@@ -4,7 +4,8 @@ use crate::config::{
     DoNotTrackConfig, QualityChangerConfig, QualityPreference, SponsorBlockConfig,
 };
 use crate::models::{
-    AudioStreamInfo, PlayerStateSnapshot, ResolvedAudioStream, SponsorSegment, TrackItem,
+    AudioStreamInfo, PlayerControlsPatch, PlayerStateSnapshot, ResolvedAudioStream, SponsorSegment,
+    TrackItem,
 };
 use crate::plugins::precise_volume::step_volume;
 use crate::plugins::sponsorblock;
@@ -772,31 +773,16 @@ async fn resolve_and_load_prepared_track(
                         &seed_vid,
                     )
                     .await;
-                    if !related.is_empty() && st.is_playback_generation_current(generation) {
-                        let snap = {
-                            let mut ps = st.player_state.lock();
-                            if !st.is_playback_generation_current(generation) {
-                                return;
-                            }
-                            let mut added = 0usize;
-                            for cand in related {
-                                if !ytm::is_duplicate_track(&ps.queue, &cand) {
-                                    ps.queue.push(cand);
-                                    added += 1;
-                                }
-                            }
-                            if added == 0 {
-                                return;
-                            }
-                            ps.clone()
-                        };
+                    let (_, snap_opt) =
+                        merge_radio_candidates_and_snapshot(&st, generation, related, true);
+                    if let Some(snap) = snap_opt {
                         let _ = app_h.emit("player:state", snap);
                     }
                 });
             }
 
             let snap = state.player_state.lock().clone();
-            state.persist_session();
+            state.persist_session_async();
             let _ = app.emit("player:state", snap.clone());
             Ok(snap)
         }
@@ -863,6 +849,63 @@ pub async fn play_track(
     play_track_internal(app, state.inner().clone(), track, queue, queue_index).await
 }
 
+fn merge_radio_tracks_into_queue(
+    queue: &mut Vec<TrackItem>,
+    existing_snapshot: &[TrackItem],
+    surviving: Vec<TrackItem>,
+) -> usize {
+    let queue_unchanged = queue.len() == existing_snapshot.len()
+        && queue
+            .iter()
+            .zip(existing_snapshot.iter())
+            .all(|(a, b)| a.video_id == b.video_id);
+    if queue_unchanged {
+        let count = surviving.len();
+        queue.extend(surviving);
+        count
+    } else {
+        let filtered = ytm::dedupe_radio_candidates(queue, surviving);
+        let count = filtered.len();
+        queue.extend(filtered);
+        count
+    }
+}
+
+fn merge_radio_candidates_and_snapshot(
+    state: &SharedAppState,
+    expected_generation: u64,
+    related: Vec<TrackItem>,
+    with_snapshot: bool,
+) -> (usize, Option<PlayerStateSnapshot>) {
+    if related.is_empty() {
+        return (0, None);
+    }
+    let existing_snapshot = {
+        let ps = state.player_state.lock();
+        if !state.is_playback_generation_current(expected_generation) {
+            return (0, None);
+        }
+        ps.queue.clone()
+    };
+
+    let surviving = ytm::dedupe_radio_candidates(&existing_snapshot, related);
+    if surviving.is_empty() {
+        return (0, None);
+    }
+
+    let mut ps = state.player_state.lock();
+    if !state.is_playback_generation_current(expected_generation) {
+        return (0, None);
+    }
+    let added = merge_radio_tracks_into_queue(&mut ps.queue, &existing_snapshot, surviving);
+    let snap = if added > 0 && with_snapshot {
+        Some(ps.clone())
+    } else {
+        None
+    };
+    (added, snap)
+}
+
 pub(crate) async fn load_more_radio_internal(
     app: AppHandle,
     state: SharedAppState,
@@ -885,19 +928,14 @@ pub(crate) async fn load_more_radio_internal(
     let related =
         ytm::fetch_radio_up_next(&state.http, &state.rustypipe, ytm_cookie.as_deref(), &seed).await;
 
-    let snap = {
-        let mut ps = state.player_state.lock();
-        if !state.is_playback_generation_current(generation) {
-            return Ok(ps.clone());
+    let (_, snap_opt) = merge_radio_candidates_and_snapshot(&state, generation, related, true);
+    let snap = match snap_opt {
+        Some(s) => {
+            let _ = app.emit("player:state", s.clone());
+            s
         }
-        for cand in related {
-            if !ytm::is_duplicate_track(&ps.queue, &cand) {
-                ps.queue.push(cand);
-            }
-        }
-        ps.clone()
+        None => state.player_state.lock().clone(),
     };
-    let _ = app.emit("player:state", snap.clone());
     Ok(snap)
 }
 
@@ -1237,16 +1275,9 @@ pub async fn advance_playback_next(
                 if !state.is_playback_generation_current(generation) {
                     return Ok(state.player_state.lock().clone());
                 }
-                if !related.is_empty() {
-                    let mut ps = state.player_state.lock();
-                    if !state.is_playback_generation_current(generation) {
-                        return Ok(ps.clone());
-                    }
-                    for cand in related {
-                        if !ytm::is_duplicate_track(&ps.queue, &cand) {
-                            ps.queue.push(cand);
-                        }
-                    }
+                let _ = merge_radio_candidates_and_snapshot(&state, generation, related, false);
+                if !state.is_playback_generation_current(generation) {
+                    return Ok(state.player_state.lock().clone());
                 }
             }
 
@@ -1333,7 +1364,7 @@ pub async fn advance_playback_previous(
                     .discord
                     .update_track(track, playing, clamped, duration_secs);
             }
-            state.persist_session();
+            state.persist_session_async();
             let _ = app.emit("player:state", snap.clone());
             Ok(snap)
         }
@@ -1388,7 +1419,7 @@ pub fn enqueue_track(
         apply_enqueue_track(&mut ps, track, play_next);
         ps.clone()
     };
-    state.persist_session();
+    state.persist_session_async();
     let _ = app.emit("player:state", snap.clone());
     Ok(snap)
 }
@@ -1405,7 +1436,7 @@ pub fn remove_from_queue(
         (mutated, ps.clone())
     };
     if mutated {
-        state.persist_session();
+        state.persist_session_async();
         let _ = app.emit("player:state", snap.clone());
     }
     snap
@@ -1424,7 +1455,7 @@ pub fn reorder_queue(
         (mutated, ps.clone())
     };
     if mutated {
-        state.persist_session();
+        state.persist_session_async();
         let _ = app.emit("player:state", snap.clone());
     }
     snap
@@ -1441,7 +1472,7 @@ pub fn clear_upcoming_queue(
         (mutated, ps.clone())
     };
     if mutated {
-        state.persist_session();
+        state.persist_session_async();
         let _ = app.emit("player:state", snap.clone());
     }
     snap
@@ -1619,7 +1650,7 @@ pub async fn resume_restored_track(
             state
                 .discord
                 .update_track(track, true, clamped_start, snap.duration_secs);
-            state.persist_session();
+            state.persist_session_async();
             let _ = app.emit("player:state", snap);
         }
         Err(err) => {
@@ -1648,12 +1679,12 @@ pub async fn resume_restored_track(
 }
 
 #[tauri::command]
-pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
+pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> PlayerControlsPatch {
     let needs_cold_load = state.current_streams.lock().is_empty();
-    let (transition, cold_load_generation, snap) = {
+    let (transition, cold_load_generation, patch) = {
         let mut ps = state.player_state.lock();
         let Some(transition) = apply_toggle_play_pause_state(&mut ps, needs_cold_load) else {
-            return ps.clone();
+            return ps.controls_patch();
         };
         let cold_gen = if transition.next_playing && needs_cold_load {
             Some(state.next_playback_generation())
@@ -1663,7 +1694,7 @@ pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> Pl
             }
             None
         };
-        (transition, cold_gen, ps.clone())
+        (transition, cold_gen, ps.controls_patch())
     };
 
     if let Some(generation) = cold_load_generation {
@@ -1688,12 +1719,12 @@ pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> Pl
             transition.duration_secs,
         );
         if !transition.next_playing {
-            state.persist_session();
+            state.persist_session_async();
         }
     }
 
-    let _ = app.emit("player:state", snap.clone());
-    snap
+    let _ = app.emit("player:controls", patch.clone());
+    patch
 }
 
 #[tauri::command]
@@ -1701,11 +1732,12 @@ pub fn seek_to(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     seconds: f64,
-) -> PlayerStateSnapshot {
+) -> PlayerControlsPatch {
     let has_loaded_stream = !state.current_streams.lock().is_empty();
-    let (clamped, playing, track_opt, dur) = {
+    let (clamped, playing, track_opt, dur, patch) = {
         let mut ps = state.player_state.lock();
-        apply_seek_state(&mut ps, seconds)
+        let (clamped, playing, track_opt, dur) = apply_seek_state(&mut ps, seconds);
+        (clamped, playing, track_opt, dur, ps.controls_patch())
     };
     if has_loaded_stream {
         state.audio.send(AudioCommand::Seek(clamped));
@@ -1714,10 +1746,9 @@ pub fn seek_to(
     if let Some(track) = track_opt {
         state.discord.update_track(track, playing, clamped, dur);
     }
-    state.persist_session();
-    let snap = state.player_state.lock().clone();
-    let _ = app.emit("player:state", snap.clone());
-    snap
+    state.persist_session_async();
+    let _ = app.emit("player:controls", patch.clone());
+    patch
 }
 
 #[tauri::command]
@@ -1726,13 +1757,13 @@ pub fn set_volume(
     state: State<'_, SharedAppState>,
     volume_percent: f32,
     muted: Option<bool>,
-) -> PlayerStateSnapshot {
+) -> PlayerControlsPatch {
     let is_muted = muted.unwrap_or_else(|| state.player_state.lock().is_muted);
     state.apply_volume(volume_percent, is_muted);
     state.inner().schedule_persist_config();
-    let snap = state.player_state.lock().clone();
-    let _ = app.emit("player:state", snap.clone());
-    snap
+    let patch = state.player_state.lock().controls_patch();
+    let _ = app.emit("player:controls", patch.clone());
+    patch
 }
 
 #[tauri::command]
@@ -1740,7 +1771,7 @@ pub fn step_precise_volume(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     increase: bool,
-) -> f32 {
+) -> PlayerControlsPatch {
     let (cur, step) = {
         let ps = state.player_state.lock();
         let cfg = state.config.lock();
@@ -1749,9 +1780,10 @@ pub fn step_precise_volume(
     let next = step_volume(cur, step, increase);
     state.apply_volume(next, false);
     state.inner().schedule_persist_config();
+    let patch = state.player_state.lock().controls_patch();
     let _ = app.emit("volume:hud", next);
-    let _ = app.emit("player:state", state.player_state.lock().clone());
-    next
+    let _ = app.emit("player:controls", patch.clone());
+    patch
 }
 
 #[tauri::command]
@@ -1798,7 +1830,7 @@ pub async fn switch_audio_quality(
         (seq, cfg.quality_changer.clone(), cfg.clone())
     };
     state.next_prefetch.lock().clear();
-    state.persist_config();
+    state.persist_config_async();
     let _ = app.emit("config:updated", updated_cfg);
 
     let track_opt = state.player_state.lock().current_track.clone();
@@ -1907,7 +1939,7 @@ pub fn set_repeat_shuffle(
         apply_repeat_shuffle_state(&mut ps, repeat_mode, shuffle);
     }
     let snap = state.player_state.lock().clone();
-    state.persist_session();
+    state.persist_session_async();
     let _ = app.emit("player:state", snap.clone());
     snap
 }
@@ -2750,5 +2782,29 @@ mod tests {
             Some(PreparedNextAction::PlayPrepared { .. })
         ));
         assert_eq!(ps.queue_index, 1);
+    }
+
+    #[test]
+    fn merge_radio_tracks_detects_interior_queue_mutation_with_same_len_and_endpoints() {
+        let t_first = make_track("first000000", 180);
+        let t_mid_old = make_track("midold00000", 180);
+        let t_mid_new = make_track("midnew00000", 180);
+        let t_last = make_track("last0000000", 180);
+        let t_fresh = make_track("fresh000000", 180);
+
+        let snapshot = vec![t_first.clone(), t_mid_old, t_last.clone()];
+        // Mutate only the middle element while keeping len(), first(), and last() identical.
+        let mut live_queue = vec![t_first, t_mid_new.clone(), t_last];
+        let surviving = vec![t_mid_new, t_fresh];
+
+        let added = super::merge_radio_tracks_into_queue(&mut live_queue, &snapshot, surviving);
+        assert_eq!(added, 1);
+        assert_eq!(
+            live_queue
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first000000", "midnew00000", "last0000000", "fresh000000"]
+        );
     }
 }

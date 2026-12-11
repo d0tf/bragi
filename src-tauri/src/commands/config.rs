@@ -111,7 +111,7 @@ pub fn update_config(
         };
         (merged, effects, sb_seq)
     };
-    state.persist_config();
+    state.persist_config_async();
 
     // Sync Equalizer DSP live only when EQ settings actually changed
     if effects.eq_changed {
@@ -308,8 +308,9 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
                 let next = step_volume(cur, step, true);
                 st.apply_volume(next, muted && next <= 0.0);
                 st.schedule_persist_config();
+                let patch = st.player_state.lock().controls_patch();
                 let _ = app_h.emit("volume:hud", next);
-                let _ = app_h.emit("player:state", st.player_state.lock().clone());
+                let _ = app_h.emit("player:controls", patch);
             }
         });
     }
@@ -332,8 +333,9 @@ pub fn sync_global_volume_shortcuts(app: &AppHandle, state: &SharedAppState, cfg
                 let next = step_volume(cur, step, false);
                 st.apply_volume(next, muted && next <= 0.0);
                 st.schedule_persist_config();
+                let patch = st.player_state.lock().controls_patch();
                 let _ = app_h.emit("volume:hud", next);
-                let _ = app_h.emit("player:state", st.player_state.lock().clone());
+                let _ = app_h.emit("player:controls", patch);
             }
         });
     }

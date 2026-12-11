@@ -234,10 +234,14 @@ pub fn get_audio_cache_stats(state: State<'_, SharedAppState>) -> AudioCacheStat
 }
 
 #[tauri::command]
-pub fn clear_audio_cache(state: State<'_, SharedAppState>) -> AudioCacheStats {
-    let stats = state.audio_cache.clear();
+pub async fn clear_audio_cache(
+    state: State<'_, SharedAppState>,
+) -> Result<AudioCacheStats, String> {
     state.next_prefetch.lock().clear();
-    stats
+    let cache = state.audio_cache.clone();
+    tokio::task::spawn_blocking(move || cache.clear())
+        .await
+        .map_err(|e| format!("Failed to clear audio cache: {e}"))
 }
 
 // --- Deep Links (`bragi://play?v|list|browse|channel=...`) ---
