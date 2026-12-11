@@ -23,6 +23,7 @@ export function SearchPage() {
   const currentVideoId = useAppStore((s) => s.player.current_track?.video_id ?? null);
   const isPlaying = useAppStore((s) => s.player.is_playing);
   const playTrack = useAppStore((s) => s.playTrack);
+  const togglePlayPause = useAppStore((s) => s.togglePlayPause);
   const openCollection = useAppStore((s) => s.openCollection);
   const openArtist = useAppStore((s) => s.openArtist);
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
@@ -195,8 +196,18 @@ export function SearchPage() {
                           currentVideoId === topTrack.video_id &&
                           isPlaying
                         }
-                        label={`Play ${topTrack.title}`}
-                        onClick={() => void playTrack(topTrack, tracks, 0)}
+                        label={
+                          currentVideoId === topTrack.video_id && isPlaying
+                            ? `Pause ${topTrack.title}`
+                            : `Play ${topTrack.title}`
+                        }
+                        onClick={() => {
+                          if (currentVideoId === topTrack.video_id) {
+                            void togglePlayPause();
+                          } else {
+                            void playTrack(topTrack, [topTrack], 0);
+                          }
+                        }}
                       />
                     </div>
                   </Card>
@@ -263,7 +274,7 @@ export function SearchPage() {
                         fallbackThumbnailUrl={trackThumbnailFallbackUrl(track.video_id)}
                         playing={isCurrent}
                         paused={!isPlaying}
-                        onClick={() => void playTrack(track, tracks, idx)}
+                        onClick={() => void playTrack(track, [track], 0)}
                         onArtistClick={() => void openArtist(track.artist, track.artist_id)}
                         onContextMenu={() => setContextMenuTarget({ track })}
                       />
