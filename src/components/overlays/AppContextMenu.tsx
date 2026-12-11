@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -69,33 +69,7 @@ function isEditableInput(el: EventTarget | null): HTMLInputElement | HTMLTextAre
  * and provides native-feeling Navigation, Refresh, Playback, and Text Edit actions.
  */
 export function AppContextMenu() {
-  const navIndex = useAppStore((s) => s.navIndex);
-  const navHistoryLen = useAppStore((s) => s.navHistory.length);
-  const lyricsOpen = useAppStore((s) => s.lyricsOpen);
-  const stageMode = useAppStore((s) => s.stageMode);
-  const queueOpen = useAppStore((s) => s.queueOpen);
-  const currentTrack = useAppStore((s) => s.player.current_track);
-  const hasCurrentTrack = Boolean(currentTrack);
-  const isPlaying = useAppStore((s) => s.player.is_playing);
-  const queueIndex = useAppStore((s) => s.player.queue_index);
-  const configShortcuts = useAppStore((s) => s.config?.shortcuts);
-  const navigateBack = useAppStore((s) => s.navigateBack);
-  const navigateForward = useAppStore((s) => s.navigateForward);
-  const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
-  const openStage = useAppStore((s) => s.openStage);
-  const setQueueOpen = useAppStore((s) => s.setQueueOpen);
-  const togglePlayPause = useAppStore((s) => s.togglePlayPause);
-  const playPrev = useAppStore((s) => s.playPrev);
-  const playNext = useAppStore((s) => s.playNext);
-  const playNextInQueue = useAppStore((s) => s.playNextInQueue);
-  const addToQueue = useAppStore((s) => s.addToQueue);
-  const removeFromQueue = useAppStore((s) => s.removeFromQueue);
-  const copyShareLink = useAppStore((s) => s.copyShareLink);
-  const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
-  const refreshCurrentView = useAppStore((s) => s.refreshCurrentView);
-
   const [menu, setMenu] = useState<MenuState | null>(null);
-  const [coords, setCoords] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -119,7 +93,6 @@ export function AppContextMenu() {
         selectedText = window.getSelection()?.toString() ?? '';
       }
 
-      setCoords({ left: e.clientX, top: e.clientY });
       setMenu({
         x: e.clientX,
         y: e.clientY,
@@ -169,10 +142,62 @@ export function AppContextMenu() {
     };
   }, []);
 
+  if (!menu) return null;
+
+  return (
+    <AppContextMenuPanel
+      menu={menu}
+      menuRef={menuRef}
+      onClose={() => {
+        useAppStore.getState().setContextMenuTarget(null);
+        setMenu(null);
+      }}
+    />
+  );
+}
+
+function AppContextMenuPanel({
+  menu,
+  menuRef,
+  onClose,
+}: {
+  menu: MenuState;
+  menuRef: RefObject<HTMLDivElement | null>;
+  onClose: () => void;
+}) {
+  const navIndex = useAppStore((s) => s.navIndex);
+  const navHistoryLen = useAppStore((s) => s.navHistory.length);
+  const lyricsOpen = useAppStore((s) => s.lyricsOpen);
+  const stageMode = useAppStore((s) => s.stageMode);
+  const queueOpen = useAppStore((s) => s.queueOpen);
+  const currentTrack = useAppStore((s) => s.player.current_track);
+  const hasCurrentTrack = Boolean(currentTrack);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
+  const queueIndex = useAppStore((s) => s.player.queue_index);
+  const configShortcuts = useAppStore((s) => s.config?.shortcuts);
+  const navigateBack = useAppStore((s) => s.navigateBack);
+  const navigateForward = useAppStore((s) => s.navigateForward);
+  const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
+  const openStage = useAppStore((s) => s.openStage);
+  const setQueueOpen = useAppStore((s) => s.setQueueOpen);
+  const togglePlayPause = useAppStore((s) => s.togglePlayPause);
+  const playPrev = useAppStore((s) => s.playPrev);
+  const playNext = useAppStore((s) => s.playNext);
+  const playNextInQueue = useAppStore((s) => s.playNextInQueue);
+  const addToQueue = useAppStore((s) => s.addToQueue);
+  const removeFromQueue = useAppStore((s) => s.removeFromQueue);
+  const copyShareLink = useAppStore((s) => s.copyShareLink);
+  const refreshCurrentView = useAppStore((s) => s.refreshCurrentView);
+
+  const [coords, setCoords] = useState<{ left: number; top: number }>({
+    left: menu.x,
+    top: menu.y,
+  });
+
   // Clamp menu position inside viewport & play subtle GSAP pop from click point
   useLayoutEffect(() => {
-    if (!menu || !menuRef.current) return;
     const el = menuRef.current;
+    if (!el) return;
     const rect = el.getBoundingClientRect();
     const pad = 10;
     const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
@@ -198,13 +223,10 @@ export function AppContextMenu() {
         },
       );
     }
-  }, [menu]);
-
-  if (!menu) return null;
+  }, [menu, menuRef]);
 
   const run = (fn: () => void) => {
-    setContextMenuTarget(null);
-    setMenu(null);
+    onClose();
     fn();
   };
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   SkipBack,
   SkipForward,
@@ -35,9 +35,68 @@ import {
 import { useSeekScrubber } from '@/lib/useSeekScrubber';
 import { useAppStore, type StageMode } from '@/stores/appStore';
 import type { LyricsProviderId } from '@/types/bragi';
-import { AmbientBackdrop } from './lyrics/AmbientBackdrop';
+import { AmbientBackdrop, type AmbientBackdropProps } from './lyrics/AmbientBackdrop';
 import { InstrumentalDots, KaraokeLineText } from './lyrics/KaraokeLine';
 import { LyricsToolbar } from './lyrics/LyricsToolbar';
+
+const MemoLyricsToolbar = memo(LyricsToolbar);
+
+function StageAmbientBackdrop(props: Omit<AmbientBackdropProps, 'positionSecs'>) {
+  const positionSecs = useAppStore((s) =>
+    props.open && props.ambientEnabled && !props.reducedMotion ? s.player.position_secs : 0,
+  );
+  return <AmbientBackdrop {...props} positionSecs={positionSecs} />;
+}
+
+/** Isolated 12 Hz stage seekbar + time readout so LyricsStageContent never re-renders on player:tick. */
+function StageSeekBar() {
+  const trackDurationSecs = useAppStore((s) => s.player.current_track?.duration_secs ?? 0);
+  const positionSecs = useAppStore((s) => s.player.position_secs);
+  const durationSecs = useAppStore((s) => s.player.duration_secs);
+  const seekPreviewSecs = useAppStore((s) => s.seekPreviewSecs);
+  const seekTo = useAppStore((s) => s.seekTo);
+  const setSeekPreviewSecs = useAppStore((s) => s.setSeekPreviewSecs);
+
+  const { rangeProps: seekRangeProps } = useSeekScrubber({ seekTo, setSeekPreviewSecs });
+
+  const rawDuration = Math.max(durationSecs, trackDurationSecs);
+  const hasDuration = rawDuration > 0.5;
+  const duration = hasDuration ? rawDuration : 0;
+  const rawPos = seekPreviewSecs ?? positionSecs;
+  const currentPos = hasDuration ? Math.min(duration, Math.max(0, rawPos)) : Math.max(0, rawPos);
+  const progressPct = hasDuration ? Math.min(100, Math.max(0, (currentPos / duration) * 100)) : 0;
+
+  return (
+    <div className="space-y-1.5 w-full">
+      <div className="group relative h-4 flex items-center cursor-pointer">
+        <div className="w-full h-1 group-hover:h-1.5 rounded-full bg-bg-raised overflow-hidden transition-[height] duration-150">
+          <div style={{ width: `${progressPct}%` }} className="h-full bg-accent rounded-full" />
+        </div>
+        <input
+          type="range"
+          aria-label="Seek position"
+          min={0}
+          max={hasDuration ? duration : 1}
+          step={0.1}
+          value={hasDuration ? currentPos : 0}
+          disabled={!hasDuration}
+          {...seekRangeProps}
+          className="bragi-range absolute inset-0 w-full opacity-0 cursor-pointer"
+        />
+      </div>
+      <div className="flex items-center justify-between">
+        <Mono tone="muted">{formatTime(currentPos)}</Mono>
+        <Mono tone="muted">{hasDuration ? formatTime(duration) : '--:--'}</Mono>
+      </div>
+    </div>
+  );
+}
+
+function LiveInterludeDots({ startMs, durationMs }: { startMs: number; durationMs: number }) {
+  const currentMs = useAppStore((s) => (s.seekPreviewSecs ?? s.player.position_secs) * 1000);
+  const progress = Math.min(1, Math.max(0, (currentMs - startMs) / Math.max(1, durationMs)));
+  return <InstrumentalDots progress={progress} />;
+}
 
 /**
  * Full-stage Now Playing & Karaoke Lyrics overlay (DESIGN.md v2).
@@ -75,8 +134,14 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   const setOpen = useAppStore((s) => s.setLyricsOpen);
   const openStage = useAppStore((s) => s.openStage);
   const openArtist = useAppStore((s) => s.openArtist);
-  const player = useAppStore((s) => s.player);
-  const config = useAppStore((s) => s.config);
+  const track = useAppStore((s) => s.player.current_track);
+  const isPlaying = useAppStore((s) => s.player.is_playing);
+  const isBuffering = useAppStore((s) => s.player.is_buffering);
+  const repeatMode = useAppStore((s) => s.player.repeat_mode);
+  const shuffle = useAppStore((s) => s.player.shuffle);
+  const showTimeCodes = useAppStore((s) => s.config?.synced_lyrics.show_time_codes ?? false);
+  const ambientEnabled = useAppStore((s) => s.config?.synced_lyrics.ambient_backdrop ?? false);
+  const showRomanization = useAppStore((s) => s.config?.synced_lyrics.show_romanization ?? true);
   const libraryData = useAppStore((s) => s.libraryData);
   const lyrics = useAppStore((s) => s.lyrics);
   const lyricsLoading = useAppStore((s) => s.lyricsLoading);
@@ -84,8 +149,6 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   const copyShareLink = useAppStore((s) => s.copyShareLink);
   const updateConfig = useAppStore((s) => s.updateConfig);
   const seekTo = useAppStore((s) => s.seekTo);
-  const seekPreviewSecs = useAppStore((s) => s.seekPreviewSecs);
-  const setSeekPreviewSecs = useAppStore((s) => s.setSeekPreviewSecs);
   const togglePlayPause = useAppStore((s) => s.togglePlayPause);
   const toggleLikeTrack = useAppStore((s) => s.toggleLikeTrack);
   const toggleShuffle = useAppStore((s) => s.toggleShuffle);
@@ -107,13 +170,6 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   const [userScrolled, setUserScrolled] = useState(false);
   const [selectedProvider, setSelectedProvider] = useState<LyricsProviderId | null>(null);
   const [reducedMotion, setReducedMotion] = useState(() => prefersReducedMotion());
-
-  const { rangeProps: seekRangeProps } = useSeekScrubber({ seekTo, setSeekPreviewSecs });
-
-  const track = player.current_track;
-  const showTimeCodes = config?.synced_lyrics.show_time_codes ?? false;
-  const ambientEnabled = config?.synced_lyrics.ambient_backdrop ?? false;
-  const showRomanization = config?.synced_lyrics.show_romanization ?? true;
 
   const highResCover = useMemo(
     () => upgradeArtworkUrl(track?.thumbnail_url, 1200),
@@ -138,48 +194,51 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  const handleStageModeSwitch = (nextMode: StageMode) => {
-    if (nextMode === stageMode) return;
-    const seq = ++modeSwitchSeqRef.current;
+  const handleStageModeSwitch = useCallback(
+    (nextMode: StageMode) => {
+      if (nextMode === stageMode) return;
+      const seq = ++modeSwitchSeqRef.current;
 
-    const reduce = reducedMotion || prefersReducedMotion();
-    if (reduce) {
-      openStage(nextMode);
-      return;
-    }
-
-    // Begin fading the fixed 400/440px left panel veil immediately on click
-    if (leftPanelBgRef.current) {
-      gsap.to(leftPanelBgRef.current, {
-        autoAlpha: nextMode === 'lyrics' && !queueOpen ? 1 : 0,
-        duration: 0.26,
-        ease: 'power2.inOut',
-        overwrite: 'auto',
-      });
-    }
-
-    const outgoing = [
-      infoInnerRef.current,
-      asciiWrapRef.current,
-      stageMode === 'lyrics' ? lyricsPaneRef.current : null,
-    ].filter(Boolean) as HTMLElement[];
-
-    if (outgoing.length === 0) {
-      openStage(nextMode);
-      return;
-    }
-
-    gsap.to(outgoing, {
-      opacity: 0,
-      duration: 0.11,
-      ease: 'power2.in',
-      overwrite: 'auto',
-      onComplete: () => {
-        if (modeSwitchSeqRef.current !== seq) return;
+      const reduce = reducedMotion || prefersReducedMotion();
+      if (reduce) {
         openStage(nextMode);
-      },
-    });
-  };
+        return;
+      }
+
+      // Begin fading the fixed 400/440px left panel veil immediately on click
+      if (leftPanelBgRef.current) {
+        gsap.to(leftPanelBgRef.current, {
+          autoAlpha: nextMode === 'lyrics' && !queueOpen ? 1 : 0,
+          duration: 0.26,
+          ease: 'power2.inOut',
+          overwrite: 'auto',
+        });
+      }
+
+      const outgoing = [
+        infoInnerRef.current,
+        asciiWrapRef.current,
+        stageMode === 'lyrics' ? lyricsPaneRef.current : null,
+      ].filter(Boolean) as HTMLElement[];
+
+      if (outgoing.length === 0) {
+        openStage(nextMode);
+        return;
+      }
+
+      gsap.to(outgoing, {
+        opacity: 0,
+        duration: 0.11,
+        ease: 'power2.in',
+        overwrite: 'auto',
+        onComplete: () => {
+          if (modeSwitchSeqRef.current !== seq) return;
+          openStage(nextMode);
+        },
+      });
+    },
+    [stageMode, queueOpen, reducedMotion, openStage],
+  );
 
   // Symmetric Show & Close stage animation (replaces instant unmount on close)
   useGSAP(
@@ -319,19 +378,37 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     { dependencies: [open, stageMode, queueOpen, reducedMotion], scope: stageRef },
   );
 
-  const toggleAmbientBackdrop = () => {
-    if (!config) return;
-    const next = structuredClone(config);
+  const toggleAmbientBackdrop = useCallback(() => {
+    const cfg = useAppStore.getState().config;
+    if (!cfg) return;
+    const next = structuredClone(cfg);
     next.synced_lyrics.ambient_backdrop = !ambientEnabled;
     void updateConfig(next);
-  };
+  }, [ambientEnabled, updateConfig]);
 
-  const toggleRomanization = () => {
-    if (!config) return;
-    const next = structuredClone(config);
+  const toggleRomanization = useCallback(() => {
+    const cfg = useAppStore.getState().config;
+    if (!cfg) return;
+    const next = structuredClone(cfg);
     next.synced_lyrics.show_romanization = !showRomanization;
     void updateConfig(next);
-  };
+  }, [showRomanization, updateConfig]);
+
+  const handleSelectProvider = useCallback(
+    (pid: LyricsProviderId) => {
+      setSelectedProvider(pid);
+      void loadLyrics(pid);
+    },
+    [loadLyrics],
+  );
+
+  const handleReloadLyrics = useCallback(() => {
+    void loadLyrics(selectedProvider ?? lyrics?.provider ?? null);
+  }, [loadLyrics, selectedProvider, lyrics?.provider]);
+
+  const handleClose = useCallback(() => {
+    setOpen(false);
+  }, [setOpen]);
 
   const isLiked = useMemo(() => {
     if (!track || !libraryData) return false;
@@ -343,38 +420,38 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     [lyrics],
   );
 
-  const currentMs = (seekPreviewSecs ?? player.position_secs) * 1000;
-
-  const activeIndex = useMemo(() => {
-    if (!lyrics?.synced || lyrics.lines.length === 0) return -1;
+  const activeIndex = useAppStore((s) => {
+    if (!open || s.stageMode === 'cover' || !s.lyrics?.synced || s.lyrics.lines.length === 0) {
+      return -1;
+    }
+    const ms = (s.seekPreviewSecs ?? s.player.position_secs) * 1000;
+    const lines = s.lyrics.lines;
     let idx = -1;
-    for (let i = 0; i < lyrics.lines.length; i++) {
-      if (currentMs >= lyrics.lines[i].time_ms) {
+    for (let i = 0; i < lines.length; i++) {
+      if (ms >= lines[i].time_ms) {
         idx = i;
       } else {
         break;
       }
     }
     return idx;
-  }, [lyrics, currentMs]);
+  });
 
-  const interludeInfo = useMemo(() => {
-    if (!lyrics?.synced || lyrics.lines.length === 0) return null;
-    const first = lyrics.lines[0];
-    if (activeIndex === -1 && first.time_ms >= 5000 && currentMs < first.time_ms) {
-      return { afterIndex: -1, progress: Math.min(1, Math.max(0, currentMs / first.time_ms)) };
-    }
-    if (activeIndex >= 0) {
-      const cur = lyrics.lines[activeIndex];
-      if (cur.text.trim() === '' && cur.duration_ms >= 4500) {
-        return {
-          afterIndex: activeIndex,
-          progress: Math.min(1, Math.max(0, (currentMs - cur.time_ms) / Math.max(1, cur.duration_ms))),
-        };
-      }
-    }
-    return null;
-  }, [lyrics, activeIndex, currentMs]);
+  const showIntroInterlude = Boolean(
+    lyrics?.synced &&
+      lyrics.lines.length > 0 &&
+      activeIndex === -1 &&
+      lyrics.lines[0].time_ms >= 5000,
+  );
+
+  const plainLines = useMemo(
+    () => (lyrics?.plain_text ? lyrics.plain_text.split(/\r?\n/) : []),
+    [lyrics?.plain_text],
+  );
+  const plainRomanizedLines = useMemo(
+    () => (lyrics?.romanized_plain_text ? lyrics.romanized_plain_text.split(/\r?\n/) : []),
+    [lyrics?.romanized_plain_text],
+  );
 
   const scrollToActive = useCallback(
     (smooth = true) => {
@@ -439,13 +516,6 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
 
   const isCover = stageMode === 'cover';
   const showTrackProfile = isCover || !queueOpen;
-  const rawDuration = Math.max(player.duration_secs, track.duration_secs ?? 0);
-  const hasDuration = rawDuration > 0.5;
-  const duration = hasDuration ? rawDuration : 0;
-  const currentPos = hasDuration
-    ? Math.min(duration, Math.max(0, seekPreviewSecs ?? player.position_secs))
-    : Math.max(0, seekPreviewSecs ?? player.position_secs);
-  const progressPct = hasDuration ? Math.min(100, Math.max(0, (currentPos / duration) * 100)) : 0;
 
   const markManualScroll = () => {
     if (lyrics?.synced && !userScrolled) {
@@ -474,11 +544,6 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     }
   };
 
-  const plainLines = lyrics?.plain_text ? lyrics.plain_text.split(/\r?\n/) : [];
-  const plainRomanizedLines = lyrics?.romanized_plain_text
-    ? lyrics.romanized_plain_text.split(/\r?\n/)
-    : [];
-
   return (
     <div
       ref={stageRef}
@@ -491,15 +556,14 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
     >
       {/* Persistent Stationary Ambient Music Video Backdrop:
           Stays mounted & playing uninterrupted across Cover <-> Lyrics fades */}
-      <AmbientBackdrop
+      <StageAmbientBackdrop
         open={open}
         isCover={isCover}
         ambientEnabled={ambientEnabled}
         reducedMotion={reducedMotion}
         highResCover={highResCover}
         track={track}
-        isPlaying={player.is_playing}
-        positionSecs={player.position_secs}
+        isPlaying={isPlaying}
       />
 
       {/* Fixed-width Left Lyrics Panel Veil: fades cleanly 0 <-> 1 over left 400/440px
@@ -511,7 +575,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
       />
 
       {/* Top-right tools: Cover | Lyrics · Video backdrop · Lyrics source & Romaji · Close */}
-      <LyricsToolbar
+      <MemoLyricsToolbar
         stageMode={stageMode}
         isCover={isCover}
         ambientEnabled={ambientEnabled}
@@ -522,13 +586,10 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
         lyricsLoading={lyricsLoading}
         onStageModeSwitch={handleStageModeSwitch}
         onToggleAmbient={toggleAmbientBackdrop}
-        onSelectProvider={(pid) => {
-          setSelectedProvider(pid);
-          void loadLyrics(pid);
-        }}
+        onSelectProvider={handleSelectProvider}
         onToggleRomanization={toggleRomanization}
-        onReloadLyrics={() => void loadLyrics(selectedProvider ?? lyrics?.provider ?? null)}
-        onClose={() => setOpen(false)}
+        onReloadLyrics={handleReloadLyrics}
+        onClose={handleClose}
       />
 
       {/* Track Info Column (hidden in Lyrics mode while QueueDrawer is open so Lyrics + Queue breathe cleanly) */}
@@ -557,8 +618,8 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
         >
           <button
             type="button"
-            aria-label={player.is_playing ? 'Pause' : 'Play'}
-            title={player.is_playing ? 'Pause' : 'Play'}
+            aria-label={isPlaying ? 'Pause' : 'Play'}
+            title={isPlaying ? 'Pause' : 'Play'}
             onClick={() => void togglePlayPause()}
             className={`group relative block w-full ${isCover ? 'max-w-[360px]' : 'max-w-[320px]'} rounded-xl cursor-pointer bragi-pressable focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-accent`}
           >
@@ -573,13 +634,13 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
             <span
               aria-hidden="true"
               className={`pointer-events-none absolute inset-0 rounded-xl flex items-center justify-center transition-opacity duration-200 ${
-                player.is_playing
+                isPlaying
                   ? 'bg-bg-deep/30 opacity-0 group-hover:opacity-100'
                   : 'bg-bg-deep/40 opacity-100'
               }`}
             >
               <span className="h-14 w-14 rounded-full bg-bg-card/85 text-ink-primary bragi-floating flex items-center justify-center backdrop-blur-sm">
-                {player.is_playing ? (
+                {isPlaying ? (
                   <Pause size={24} fill="currentColor" strokeWidth={0} />
                 ) : (
                   <Play size={24} fill="currentColor" strokeWidth={0} className="translate-x-0.5" />
@@ -632,36 +693,15 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
             </div>
           </div>
 
-          {/* Seek slider */}
-          <div className="space-y-1.5 w-full">
-            <div className="group relative h-4 flex items-center cursor-pointer">
-              <div className="w-full h-1 group-hover:h-1.5 rounded-full bg-bg-raised overflow-hidden transition-[height] duration-150">
-                <div style={{ width: `${progressPct}%` }} className="h-full bg-accent rounded-full" />
-              </div>
-              <input
-                type="range"
-                aria-label="Seek position"
-                min={0}
-                max={hasDuration ? duration : 1}
-                step={0.1}
-                value={hasDuration ? currentPos : 0}
-                disabled={!hasDuration}
-                {...seekRangeProps}
-                className="bragi-range absolute inset-0 w-full opacity-0 cursor-pointer"
-              />
-            </div>
-            <div className="flex items-center justify-between">
-              <Mono tone="muted">{formatTime(currentPos)}</Mono>
-              <Mono tone="muted">{hasDuration ? formatTime(duration) : '--:--'}</Mono>
-            </div>
-          </div>
+          {/* Seek slider (isolated from LyricsStageContent re-renders) */}
+          <StageSeekBar />
 
           {/* Transport controls */}
           {isCover ? (
             <div className="flex items-center justify-center gap-3">
               <IconButton
                 label="Shuffle"
-                pressed={player.shuffle}
+                pressed={shuffle}
                 onClick={() => void toggleShuffle()}
               >
                 <Shuffle size={18} strokeWidth={1.75} />
@@ -671,19 +711,19 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
               </IconButton>
               <PlayButton
                 size="md"
-                playing={player.is_playing}
-                loading={player.is_buffering}
+                playing={isPlaying}
+                loading={isBuffering}
                 onClick={() => void togglePlayPause()}
               />
               <IconButton label="Next" variant="raised" onClick={() => void playNext()}>
                 <SkipForward size={19} strokeWidth={1.75} />
               </IconButton>
               <IconButton
-                label={`Repeat: ${player.repeat_mode}`}
-                pressed={player.repeat_mode !== 'off'}
+                label={`Repeat: ${repeatMode}`}
+                pressed={repeatMode !== 'off'}
                 onClick={() => void cycleRepeat()}
               >
-                {player.repeat_mode === 'one' ? (
+                {repeatMode === 'one' ? (
                   <Repeat1 size={18} strokeWidth={1.75} />
                 ) : (
                   <Repeat size={18} strokeWidth={1.75} />
@@ -698,8 +738,8 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
                 </IconButton>
                 <PlayButton
                   size="md"
-                  playing={player.is_playing}
-                  loading={player.is_buffering}
+                  playing={isPlaying}
+                  loading={isBuffering}
                   onClick={() => void togglePlayPause()}
                 />
                 <IconButton label="Next" variant="raised" onClick={() => void playNext()}>
@@ -773,8 +813,8 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
               onKeyDown={handleLyricsKeyDown}
               className="lyrics-eased-mask flex-1 overflow-y-auto px-12 py-[28vh] space-y-5"
             >
-              {interludeInfo && interludeInfo.afterIndex === -1 && (
-                <InstrumentalDots progress={interludeInfo.progress} />
+              {showIntroInterlude && (
+                <LiveInterludeDots startMs={0} durationMs={lyrics.lines[0].time_ms} />
               )}
 
               {lyrics.lines.map((line, idx) => {
@@ -784,10 +824,10 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
                 const isNeighbor = distance === 1;
 
                 if (line.text.trim() === '') {
-                  if (interludeInfo && interludeInfo.afterIndex === idx) {
+                  if (activeIndex === idx && line.duration_ms >= 4500) {
                     return (
                       <div key={idx} className="py-2">
-                        <InstrumentalDots progress={interludeInfo.progress} />
+                        <LiveInterludeDots startMs={line.time_ms} durationMs={line.duration_ms} />
                       </div>
                     );
                   }
@@ -841,8 +881,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
                           isActive={isActive}
                           isNeighbor={isNeighbor}
                           isPast={isPast}
-                          currentMs={currentMs}
-                          isPlaying={open && stageMode === 'lyrics' && player.is_playing && seekPreviewSecs === null}
+                          isPlaying={open && stageMode === 'lyrics' && isPlaying}
                           videoId={track.video_id}
                         />
                         {showRomanization &&

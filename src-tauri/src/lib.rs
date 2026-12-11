@@ -286,6 +286,7 @@ pub fn run() {
                     .http
                     .get(&stream.url)
                     .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
                     .timeout(std::time::Duration::from_secs(10));
                 if let Some(ref ua) = stream.user_agent {
                     req = req.header(reqwest::header::USER_AGENT, ua.as_str());

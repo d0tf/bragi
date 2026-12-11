@@ -42,13 +42,19 @@ import type { EqBandConfig, EqPreset, FilterType } from '@/types/bragi';
 
 const SAMPLE_RATE = 48000;
 
-function computeBiquadMagDb(
-  band: EqBandConfig,
-  freqHz: number,
-  sampleRate: number,
-): number {
+export interface BiquadCoeffs {
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+const IDENTITY_BIQUAD: BiquadCoeffs = { b0: 1, b1: 0, b2: 0, a1: 0, a2: 0 };
+
+export function designBiquadCoeffs(band: EqBandConfig, sampleRate: number): BiquadCoeffs {
   const gainDb = band.gain_db;
-  if (Math.abs(gainDb) < 1e-4) return 0;
+  if (Math.abs(gainDb) < 1e-4) return IDENTITY_BIQUAD;
   const fc = Math.max(20, Math.min(band.freq_hz, sampleRate * 0.47));
   const q = Math.max(0.25, Math.min(band.q_factor, 12));
   const a = Math.pow(10, gainDb / 40);
@@ -89,12 +95,22 @@ function computeBiquadMagDb(
     a2 = a + 1 - (a - 1) * cosW0 - t;
   }
 
-  b0 /= a0;
-  b1 /= a0;
-  b2 /= a0;
-  a1 /= a0;
-  a2 /= a0;
+  return {
+    b0: b0 / a0,
+    b1: b1 / a0,
+    b2: b2 / a0,
+    a1: a1 / a0,
+    a2: a2 / a0,
+  };
+}
 
+export function evalBiquadMagDb(
+  coeffs: BiquadCoeffs,
+  freqHz: number,
+  sampleRate: number,
+): number {
+  const { b0, b1, b2, a1, a2 } = coeffs;
+  if (b0 === 1 && b1 === 0 && b2 === 0 && a1 === 0 && a2 === 0) return 0;
   const w = (2 * Math.PI * freqHz) / sampleRate;
   const c1 = Math.cos(w),
     s1 = Math.sin(w),
@@ -222,6 +238,7 @@ export function EqualizerPage() {
     const toY = (db: number) => H / 2 - (Math.max(-14, Math.min(14, db)) / 14) * (H / 2 - 14);
 
     const active = eq.enabled && !eq.bypass;
+    const designedBands = active ? eq.bands.map((b) => designBiquadCoeffs(b, SAMPLE_RATE)) : [];
     const maxBoostDb = eq.bands.reduce((max, b) => Math.max(max, b.gain_db), 0);
     const autoTrimDb = eq.auto_preamp && maxBoostDb > 1 ? -Math.min(maxBoostDb * 0.45, 6) : 0;
     const effectivePreampDb = Math.max(-18, Math.min(12, eq.preamp_db + autoTrimDb));
@@ -233,8 +250,8 @@ export function EqualizerPage() {
       let db = 0;
       if (active) {
         db = effectivePreampDb;
-        for (const band of eq.bands) {
-          db += computeBiquadMagDb(band, f, SAMPLE_RATE);
+        for (const coeffs of designedBands) {
+          db += evalBiquadMagDb(coeffs, f, SAMPLE_RATE);
         }
       }
       points.push([toX(f), toY(db)]);
@@ -249,8 +266,8 @@ export function EqualizerPage() {
       let db = 0;
       if (active) {
         db = effectivePreampDb;
-        for (const other of eq.bands) {
-          db += computeBiquadMagDb(other, b.freq_hz, SAMPLE_RATE);
+        for (const coeffs of designedBands) {
+          db += evalBiquadMagDb(coeffs, b.freq_hz, SAMPLE_RATE);
         }
       }
       return { x: toX(b.freq_hz), y: toY(db) };

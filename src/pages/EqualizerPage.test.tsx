@@ -19,7 +19,9 @@ vi.mock('@/lib/tauri', async (importOriginal) => {
 });
 
 const { useAppStore } = await import('@/stores/appStore');
-const { EqualizerPage } = await import('@/pages/EqualizerPage');
+const { EqualizerPage, designBiquadCoeffs, evalBiquadMagDb } = await import(
+  '@/pages/EqualizerPage'
+);
 
 const DEFAULT_BANDS: EqBandConfig[] = STANDARD_EQ_FREQS.map((freq_hz, idx) => ({
   freq_hz,
@@ -348,5 +350,43 @@ describe('EqualizerPage', () => {
     expect(saved.active_preset).toBe('warm studio');
     expect(saved.custom_presets).toHaveLength(1);
     expect(saved.custom_presets[0].name).toBe('warm studio');
+  });
+
+  it('renders identical EQ frequency response SVG paths and dots using precomputed biquad coefficients', () => {
+    const cfg = makeConfig();
+    cfg.equalizer.enabled = true;
+    cfg.equalizer.preamp_db = -1.5;
+    cfg.equalizer.bands[0].gain_db = 4.5;
+    cfg.equalizer.bands[3].gain_db = -3.0;
+    cfg.equalizer.bands[9].gain_db = 2.5;
+    useAppStore.setState({ config: cfg });
+
+    const { container } = render(<EqualizerPage />);
+    const svg = container.querySelector('svg[aria-label="Equalizer frequency response curve"]');
+    expect(svg).not.toBeNull();
+    const paths = svg!.querySelectorAll('path');
+    const circles = svg!.querySelectorAll('circle');
+    expect(paths).toHaveLength(2);
+    expect(circles).toHaveLength(cfg.equalizer.bands.length);
+
+    const W = 760;
+    const H = 190;
+    const minLog = Math.log10(20);
+    const maxLog = Math.log10(20000);
+    const toX = (f: number) =>
+      ((Math.log10(Math.max(20, Math.min(20000, f))) - minLog) / (maxLog - minLog)) * W;
+    const toY = (db: number) => H / 2 - (Math.max(-14, Math.min(14, db)) / 14) * (H / 2 - 14);
+    const designed = cfg.equalizer.bands.map((b) => designBiquadCoeffs(b, 48000));
+    const expectedLine = Array.from({ length: 141 }, (_, i) => {
+      const f = Math.pow(10, minLog + (i / 140) * (maxLog - minLog));
+      let db = cfg.equalizer.preamp_db;
+      for (const c of designed) db += evalBiquadMagDb(c, f, 48000);
+      return `${i === 0 ? 'M' : 'L'}${toX(f).toFixed(1)},${toY(db).toFixed(1)}`;
+    }).join(' ');
+
+    expect(paths[0].getAttribute('d')).toBe(`${expectedLine} L760,95 L0,95 Z`);
+    expect(paths[1].getAttribute('d')).toBe(expectedLine);
+    expect(Number(circles[0].getAttribute('cy'))).toBeLessThan(95);
+    expect(Number(circles[3].getAttribute('cy'))).toBeGreaterThan(95);
   });
 });

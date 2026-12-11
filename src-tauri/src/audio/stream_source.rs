@@ -1,4 +1,4 @@
-use reqwest::header::{RANGE, USER_AGENT};
+use reqwest::header::{ACCEPT_ENCODING, RANGE, USER_AGENT};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use symphonia::core::io::MediaSource;
@@ -127,6 +127,7 @@ fn fetch_range(
         let mut req = client
             .get(&url)
             .header(RANGE, range_header)
+            .header(ACCEPT_ENCODING, "identity")
             .timeout(std::time::Duration::from_secs(12));
         if let Some(ua_val) = ua {
             req = req.header(USER_AGENT, ua_val);

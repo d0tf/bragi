@@ -396,6 +396,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     let configUpdatedByEvent = false;
     let authUpdatedByEvent = false;
+    let authReloadTriggeredByEvent = false;
     let playerUpdatedByEvent = false;
 
     const drainPendingDeepLink = async () => {
@@ -480,9 +481,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
       listen<AuthState>('auth:state-changed', (ev) => {
         authUpdatedByEvent = true;
-        set({ auth: ev.payload, libraryHydrated: false });
-        void get().loadHome(true);
-        void get().loadLibrary(true);
+        const prevAuth = get().auth;
+        const identityChanged =
+          prevAuth.is_logged_in !== ev.payload.is_logged_in ||
+          (prevAuth.account_handle ?? null) !== (ev.payload.account_handle ?? null);
+        if (identityChanged) {
+          authReloadTriggeredByEvent = true;
+          set({ auth: ev.payload, libraryHydrated: false });
+          void get().loadHome(true);
+          void get().loadLibrary(true);
+        } else {
+          set({ auth: ev.payload });
+        }
       }),
 
       listen<SponsorSkipEvent>('sponsorblock:skipped', (ev) => {
@@ -530,7 +540,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       console.error('Failed to bootstrap Bragi state:', e);
     }
 
-    if (!authUpdatedByEvent) {
+    if (!authReloadTriggeredByEvent) {
       void get().loadHome();
       void get().loadLibrary();
     }
@@ -847,7 +857,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const seq = ++homeRequestSeq;
     set({ homeLoading: true, homeSyncError: null });
     try {
-      const shelves = await bragiApi.getHomeFeed();
+      const shelves = await bragiApi.getHomeFeed(force);
       if (seq !== homeRequestSeq) return;
       set({ homeShelves: shelves });
     } catch {

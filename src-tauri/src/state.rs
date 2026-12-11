@@ -3,7 +3,7 @@ use crate::audio::engine::{AudioCommand, AudioEngineHandle};
 use crate::auth::AuthManager;
 use crate::config::{AppConfig, CodecPreference, QualityPreference, SponsorBlockConfig};
 use crate::models::{
-    AudioStreamInfo, CollectionDetail, DeepLinkTarget, LastSessionSnapshot, LibraryData,
+    AudioStreamInfo, CollectionDetail, DeepLinkTarget, HomeShelf, LastSessionSnapshot, LibraryData,
     PlayerStateSnapshot, ResolvedAudioStream, ResolvedVideoStream, ShelfItem, SponsorSegment,
     TrackItem,
 };
@@ -34,6 +34,7 @@ pub struct FetchCache {
     collections: HashMap<(String, String), (Instant, CollectionDetail)>,
     searches: HashMap<String, (Instant, CachedSearchResult)>,
     library: Option<(Instant, LibraryData)>,
+    home: Option<(Instant, Vec<HomeShelf>)>,
 }
 
 impl FetchCache {
@@ -98,10 +99,22 @@ impl FetchCache {
         self.library = None;
     }
 
+    pub fn get_home(&self) -> Option<Vec<HomeShelf>> {
+        self.home
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < FETCH_CACHE_TTL)
+            .map(|(_, shelves)| shelves.clone())
+    }
+
+    pub fn put_home(&mut self, shelves: Vec<HomeShelf>) {
+        self.home = Some((Instant::now(), shelves));
+    }
+
     pub fn clear(&mut self) {
         self.collections.clear();
         self.searches.clear();
         self.library = None;
+        self.home = None;
     }
 }
 
@@ -707,7 +720,7 @@ mod tests {
     };
     use crate::config::{CodecPreference, QualityPreference};
     use crate::models::{
-        AudioStreamInfo, CollectionDetail, LastSessionSnapshot, PlayerStateSnapshot,
+        AudioStreamInfo, CollectionDetail, HomeShelf, LastSessionSnapshot, PlayerStateSnapshot,
         ResolvedAudioStream, ShelfItem, SponsorSegment, TrackItem,
     };
     use std::time::{Duration, Instant};
@@ -1579,5 +1592,31 @@ mod tests {
         assert!(super::remove_ambient_video_from_map(&mut map, "9bZkp7q19f0").is_some());
         assert!(map.is_empty());
         assert!(super::get_ambient_video_at(&mut map, "9bZkp7q19f0", t0).is_none());
+    }
+
+    #[test]
+    fn fetch_cache_caches_home_shelves_and_clears() {
+        let mut cache = FetchCache::default();
+        assert!(cache.get_home().is_none());
+
+        let shelves = vec![HomeShelf {
+            title: "Quick picks".into(),
+            subtitle: None,
+            items: vec![make_shelf_item(1)],
+        }];
+        cache.put_home(shelves);
+
+        let hit = cache.get_home().expect("home shelves should be cached");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].title, "Quick picks");
+        assert_eq!(hit[0].items.len(), 1);
+
+        // invalidate_library preserves home cache
+        cache.invalidate_library();
+        assert!(cache.get_home().is_some());
+
+        // clear() wipes home cache
+        cache.clear();
+        assert!(cache.get_home().is_none());
     }
 }

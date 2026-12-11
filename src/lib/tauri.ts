@@ -47,7 +47,7 @@ export const bragiApi = {
   cancelBrowserLogin: () => invoke<void>('cancel_browser_login'),
   logout: () => invoke<AuthState>('logout'),
 
-  getHomeFeed: () => invoke<HomeShelf[]>('get_home_feed'),
+  getHomeFeed: (force = false) => invoke<HomeShelf[]>('get_home_feed', { force }),
   searchMusic: (query: string, force = false) =>
     invoke<[TrackItem[], ShelfItem[]]>('search_music', { query, force }),
   getCollectionDetail: (id: string, kind: string, force = false) =>

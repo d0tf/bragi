@@ -1434,4 +1434,77 @@ describe('useAppStore', () => {
     await expect(useAppStore.getState().undoSponsorSkip()).resolves.toBeUndefined();
     await expect(useAppStore.getState().loadLyrics()).resolves.toBeUndefined();
   });
+
+  it('skips duplicate home/library reload on identical auth:state-changed and force-reloads on real auth transitions', async () => {
+    const signedIn: AuthState = {
+      is_logged_in: true,
+      account_name: 'Tester',
+      account_handle: '@tester',
+      avatar_url: null,
+    };
+    mockBragiApi.getAuthState.mockResolvedValueOnce(signedIn);
+
+    await useAppStore.getState().init();
+    await vi.waitFor(() => {
+      expect(mockBragiApi.getHomeFeed).toHaveBeenCalledTimes(1);
+      expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(1);
+    });
+    expect(mockBragiApi.getHomeFeed).toHaveBeenLastCalledWith(false);
+    expect(mockBragiApi.getLibraryData).toHaveBeenLastCalledWith(false);
+    expect(useAppStore.getState().libraryHydrated).toBe(true);
+
+    // Identical auth identity (even with updated metadata like avatar_url) does NOT trigger duplicate reload
+    eventHandlers.get('auth:state-changed')?.({
+      payload: {
+        ...signedIn,
+        avatar_url: 'https://lh3.googleusercontent.com/avatar.jpg',
+      },
+    });
+    expect(mockBragiApi.getHomeFeed).toHaveBeenCalledTimes(1);
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().libraryHydrated).toBe(true);
+    expect(useAppStore.getState().auth.avatar_url).toBe(
+      'https://lh3.googleusercontent.com/avatar.jpg',
+    );
+
+    // Real logout transition resets libraryHydrated and force-reloads both home and library
+    eventHandlers.get('auth:state-changed')?.({
+      payload: DEFAULT_AUTH,
+    });
+    expect(useAppStore.getState().libraryHydrated).toBe(false);
+    expect(mockBragiApi.getHomeFeed).toHaveBeenCalledTimes(2);
+    expect(mockBragiApi.getHomeFeed).toHaveBeenLastCalledWith(true);
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(2);
+    expect(mockBragiApi.getLibraryData).toHaveBeenLastCalledWith(true);
+
+    // Real login transition also force-reloads both
+    eventHandlers.get('auth:state-changed')?.({
+      payload: { ...signedIn, account_handle: '@other' },
+    });
+    expect(mockBragiApi.getHomeFeed).toHaveBeenCalledTimes(3);
+    expect(mockBragiApi.getHomeFeed).toHaveBeenLastCalledWith(true);
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(3);
+    expect(mockBragiApi.getLibraryData).toHaveBeenLastCalledWith(true);
+  });
+
+  it('still runs initial home/library fetch once when identical guest auth:state-changed arrives during init()', async () => {
+    let resolveAuth!: (v: AuthState) => void;
+    mockBragiApi.getAuthState.mockImplementationOnce(
+      () => new Promise<AuthState>((r) => { resolveAuth = r; }),
+    );
+
+    const initPromise = useAppStore.getState().init();
+    await vi.waitFor(() => expect(mockBragiApi.getAuthState).toHaveBeenCalledTimes(1));
+
+    // Identical guest auth event during Promise.all must not suppress initial loadHome/loadLibrary
+    eventHandlers.get('auth:state-changed')?.({ payload: DEFAULT_AUTH });
+    expect(mockBragiApi.getHomeFeed).not.toHaveBeenCalled();
+    expect(mockBragiApi.getLibraryData).not.toHaveBeenCalled();
+
+    resolveAuth(DEFAULT_AUTH);
+    await initPromise;
+
+    expect(mockBragiApi.getHomeFeed).toHaveBeenCalledTimes(1);
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(1);
+  });
 });

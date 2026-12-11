@@ -10,12 +10,21 @@ use tauri::State;
 // --- YouTube Music Browsing & Search ---
 
 #[tauri::command]
-pub async fn get_home_feed(state: State<'_, SharedAppState>) -> Result<Vec<HomeShelf>, String> {
+pub async fn get_home_feed(
+    state: State<'_, SharedAppState>,
+    force: Option<bool>,
+) -> Result<Vec<HomeShelf>, String> {
+    if !force.unwrap_or(false) {
+        if let Some(cached) = state.fetch_cache.lock().get_home() {
+            return Ok(cached);
+        }
+    }
+    let login_gen = state.auth.current_login_generation();
     let is_logged_in = state.auth.get_state().await.is_logged_in;
     let ytm_cookie = state.auth.get_ytm_cookie().await;
     let dnt_cfg = state.config.lock().do_not_track.clone();
     let local_recent = state.local_recent.lock().clone();
-    Ok(ytm::fetch_home_shelves(
+    let shelves = ytm::fetch_home_shelves(
         &state.http,
         &state.rustypipe,
         is_logged_in,
@@ -24,7 +33,11 @@ pub async fn get_home_feed(state: State<'_, SharedAppState>) -> Result<Vec<HomeS
         &dnt_cfg,
         &state.dnt,
     )
-    .await)
+    .await;
+    if state.auth.current_login_generation() == login_gen && !shelves.is_empty() {
+        state.fetch_cache.lock().put_home(shelves.clone());
+    }
+    Ok(shelves)
 }
 
 #[tauri::command]

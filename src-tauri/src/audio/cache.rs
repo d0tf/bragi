@@ -704,7 +704,9 @@ impl AudioCache {
             return;
         };
 
-        let mut req = client.get(&stream.url);
+        let mut req = client
+            .get(&stream.url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         if let Some(ref ua) = stream.user_agent {
             req = req.header(reqwest::header::USER_AGENT, ua.as_str());
         }

@@ -202,6 +202,7 @@ export function AsciiField({
     let rafId = 0;
     let lastDraw = 0;
     let windowPaused = false;
+    let inView = true;
     let disposed = false;
 
     const motionQuery =
@@ -218,7 +219,7 @@ export function AsciiField({
     };
 
     const shouldAnimate = () =>
-      !disposed && !reducedMotion && speed > 0 && !document.hidden && !windowPaused;
+      !disposed && !reducedMotion && speed > 0 && !document.hidden && !windowPaused && inView;
 
     const stopLoop = () => {
       if (rafId !== 0) {
@@ -270,6 +271,20 @@ export function AsciiField({
       refreshSize(entry.contentRect.width, entry.contentRect.height);
     });
     ro.observe(container);
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        const nextInView = entry.isIntersecting;
+        if (nextInView !== inView) {
+          inView = nextInView;
+          syncLoop();
+        }
+      });
+      io.observe(container);
+    }
 
     // Re-measure once Geist Mono webfont finishes loading so wide displays never show a right gap
     if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -335,6 +350,7 @@ export function AsciiField({
       disposed = true;
       stopLoop();
       ro.disconnect();
+      io?.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
       motionQuery?.removeEventListener('change', onMotionChange);
       for (const fn of unlisteners) {
