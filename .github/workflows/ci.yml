@@ -14,6 +14,68 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  web-and-landing:
+    name: Web, Landing & Audit (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.18.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Verify landing page CSP and tests
+        run: |
+          node landing-page/scripts/check-csp.mjs
+          node --test landing-page/scripts/verify.test.mjs
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Audit frontend dependencies
+        run: pnpm audit --audit-level=high
+
+      - name: Typecheck & build frontend
+        run: pnpm build
+
+      - name: Run frontend unit tests
+        run: pnpm test
+
+  rust-audit:
+    name: Rust Format & RustSec Audit (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust dependencies (RustSec)
+        run: cargo audit --file src-tauri/Cargo.lock
+
   verify:
     name: Build & Test (Windows)
     runs-on: windows-latest
@@ -34,18 +96,10 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Verify landing page CSP and tests
-        shell: pwsh
-        run: |
-          node landing-page/scripts/check-csp.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test landing-page/scripts/verify.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -55,25 +109,8 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Audit frontend dependencies
-        run: pnpm audit --audit-level=high
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
-        with:
-          tool: cargo-audit
-
-      - name: Audit Rust dependencies (RustSec)
-        run: cargo audit --file src-tauri/Cargo.lock
-
       - name: Typecheck & build frontend
         run: pnpm build
-
-      - name: Run frontend unit tests
-        run: pnpm test
-
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
 
       - name: Run Rust Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

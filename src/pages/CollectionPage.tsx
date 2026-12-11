@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Play, Share2, Shuffle } from 'lucide-react';
 import {
   Button,
@@ -27,7 +27,12 @@ import { useAppStore } from '@/stores/appStore';
 import type { ShelfItem, TrackItem } from '@/types/bragi';
 
 const ARTIST_INITIAL_TRACKS = 10;
+const COLLECTION_TRACK_PAGE_SIZE = 100;
 const SHELF_INITIAL_ITEMS = 6;
+const TRACK_ROW_STYLE: CSSProperties = {
+  contentVisibility: 'auto',
+  containIntrinsicSize: '56px',
+};
 
 export function CollectionPage() {
   const activeCollection = useAppStore((s) => s.activeCollection);
@@ -42,12 +47,14 @@ export function CollectionPage() {
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
 
   const [showAllSongs, setShowAllSongs] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(COLLECTION_TRACK_PAGE_SIZE);
   const [bioExpanded, setBioExpanded] = useState(false);
   const [trackQuery, setTrackQuery] = useState('');
   const pageRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setShowAllSongs(false);
+    setVisibleCount(COLLECTION_TRACK_PAGE_SIZE);
     setBioExpanded(false);
     setTrackQuery('');
   }, [activeCollection?.id, activeCollection?.kind]);
@@ -118,10 +125,12 @@ export function CollectionPage() {
   const hasDurations = activeCollection.tracks.some((t) => (t.duration_secs ?? 0) > 0);
   const hasAlbumsColumn = activeCollection.tracks.some((t) => Boolean(t.album?.trim()));
 
-  const visibleTracks =
-    isArtist && !showAllSongs && !hasTrackQuery
+  const visibleTracks = isArtist
+    ? !showAllSongs && !hasTrackQuery
       ? filteredTracks.slice(0, ARTIST_INITIAL_TRACKS)
-      : filteredTracks;
+      : filteredTracks
+    : filteredTracks.slice(0, visibleCount);
+  const remainingTracks = isArtist ? 0 : filteredTracks.length - visibleTracks.length;
   const canExpandSongs =
     isArtist && !hasTrackQuery && activeCollection.tracks.length > ARTIST_INITIAL_TRACKS;
 
@@ -333,6 +342,7 @@ export function CollectionPage() {
                       paused={!isPlaying}
                       showAlbum={hasAlbumsColumn}
                       showDuration={hasDurations}
+                      style={TRACK_ROW_STYLE}
                       onClick={() =>
                         void playTrack(track, activeCollection.tracks, originalIndex)
                       }
@@ -341,6 +351,18 @@ export function CollectionPage() {
                     />
                   );
                 })}
+                {remainingTracks > 0 && (
+                  <div className="pt-2 pb-1 flex justify-center">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setVisibleCount((c) => c + COLLECTION_TRACK_PAGE_SIZE)}
+                    >
+                      Show {Math.min(COLLECTION_TRACK_PAGE_SIZE, remainingTracks)} more (
+                      {remainingTracks} remaining)
+                    </Button>
+                  </div>
+                )}
               </>
             )}
           </Card>

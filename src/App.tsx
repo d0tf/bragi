@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { Check, Search } from 'lucide-react';
 import { gsap, prefersReducedMotion, useGSAP } from '@/lib/motion';
@@ -8,17 +8,40 @@ import { Sidebar } from '@/components/layout/Sidebar';
 import { PlayerBar } from '@/components/player/PlayerBar';
 import { QueueDrawer } from '@/components/player/QueueDrawer';
 import { SponsorBlockToast } from '@/components/player/SponsorBlockToast';
-import { LyricsStage } from '@/components/overlays/LyricsStage';
-import { AuthModal } from '@/components/overlays/AuthModal';
 import { AppContextMenu } from '@/components/overlays/AppContextMenu';
 import { HomePage } from '@/pages/HomePage';
-import { CollectionPage } from '@/pages/CollectionPage';
-import { SearchPage } from '@/pages/SearchPage';
-import { LibraryPage } from '@/pages/LibraryPage';
-import { EqualizerPage } from '@/pages/EqualizerPage';
-import { SettingsPage } from '@/pages/SettingsPage';
 import { Mono, Text } from '@/components/ui';
 import { useAppStore } from '@/stores/appStore';
+
+const CollectionPage = lazy(() =>
+  import('@/pages/CollectionPage').then((m) => ({ default: m.CollectionPage })),
+);
+const SearchPage = lazy(() =>
+  import('@/pages/SearchPage').then((m) => ({ default: m.SearchPage })),
+);
+const LibraryPage = lazy(() =>
+  import('@/pages/LibraryPage').then((m) => ({ default: m.LibraryPage })),
+);
+const EqualizerPage = lazy(() =>
+  import('@/pages/EqualizerPage').then((m) => ({ default: m.EqualizerPage })),
+);
+const SettingsPage = lazy(() =>
+  import('@/pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+const LyricsStage = lazy(() =>
+  import('@/components/overlays/LyricsStage').then((m) => ({ default: m.LyricsStage })),
+);
+const AuthModal = lazy(() =>
+  import('@/components/overlays/AuthModal').then((m) => ({ default: m.AuthModal })),
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="py-24 flex justify-center">
+      <span className="h-5 w-5 rounded-full border-2 border-accent border-t-transparent animate-spin" />
+    </div>
+  );
+}
 
 export default function App() {
   const init = useAppStore((s) => s.init);
@@ -35,10 +58,21 @@ export default function App() {
   const navigateBack = useAppStore((s) => s.navigateBack);
   const navigateForward = useAppStore((s) => s.navigateForward);
   const setLyricsOpen = useAppStore((s) => s.setLyricsOpen);
+  const lyricsOpen = useAppStore((s) => s.lyricsOpen);
+  const authModalOpen = useAppStore((s) => s.authModalOpen);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
   const stepUiZoom = useAppStore((s) => s.stepUiZoom);
   const resetUiZoom = useAppStore((s) => s.resetUiZoom);
   const refreshCurrentView = useAppStore((s) => s.refreshCurrentView);
+
+  const [lyricsMounted, setLyricsMounted] = useState(lyricsOpen);
+  const [authMounted, setAuthMounted] = useState(authModalOpen);
+  if (lyricsOpen && !lyricsMounted) {
+    setLyricsMounted(true);
+  }
+  if (authModalOpen && !authMounted) {
+    setAuthMounted(true);
+  }
 
   const mainRef = useRef<HTMLElement>(null);
   const pageOutletRef = useRef<HTMLDivElement>(null);
@@ -257,17 +291,19 @@ export default function App() {
           )}
 
           <div ref={pageOutletRef} className="min-h-full">
-            {activeCollection || collectionLoading ? (
-              <CollectionPage />
-            ) : (
-              <>
-                {activeTab === 'home' && <HomePage />}
-                {activeTab === 'search' && <SearchPage />}
-                {activeTab === 'library' && <LibraryPage />}
-                {activeTab === 'equalizer' && <EqualizerPage />}
-                {activeTab === 'settings' && <SettingsPage />}
-              </>
-            )}
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {activeCollection || collectionLoading ? (
+                <CollectionPage />
+              ) : (
+                <>
+                  {activeTab === 'home' && <HomePage />}
+                  {activeTab === 'search' && <SearchPage />}
+                  {activeTab === 'library' && <LibraryPage />}
+                  {activeTab === 'equalizer' && <EqualizerPage />}
+                  {activeTab === 'settings' && <SettingsPage />}
+                </>
+              )}
+            </Suspense>
           </div>
         </main>
 
@@ -277,7 +313,11 @@ export default function App() {
       <PlayerBar />
 
       {/* Overlays */}
-      <LyricsStage />
+      {lyricsMounted && (
+        <Suspense fallback={null}>
+          <LyricsStage />
+        </Suspense>
+      )}
       {shareToast && (
         <div
           role="status"
@@ -312,7 +352,11 @@ export default function App() {
         </div>
       )}
       <SponsorBlockToast />
-      <AuthModal />
+      {authMounted && (
+        <Suspense fallback={null}>
+          <AuthModal />
+        </Suspense>
+      )}
       <AppContextMenu />
     </div>
   );

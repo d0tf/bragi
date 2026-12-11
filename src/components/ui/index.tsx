@@ -947,7 +947,7 @@ function buildMediaCandidates(
   return out;
 }
 
-export function MediaCover({
+export const MediaCover = React.memo(function MediaCover({
   src,
   fallbackSrc,
   alt,
@@ -1060,7 +1060,7 @@ export function MediaCover({
       className={clsx('object-cover bg-bg-raised', className, imgClassName)}
     />
   );
-}
+});
 MediaCover.displayName = 'MediaCover';
 
 export interface MediaCardProps {
@@ -1211,7 +1211,7 @@ export interface TrackRowProps {
   style?: React.CSSProperties;
 }
 
-export function TrackRow({
+export const TrackRow = React.memo(function TrackRow({
   index,
   title,
   artist,
@@ -1408,7 +1408,7 @@ export function TrackRow({
       {rowBody}
     </button>
   );
-}
+});
 TrackRow.displayName = 'TrackRow';
 
 export interface QueueItemProps {
@@ -1435,7 +1435,7 @@ export interface QueueItemProps {
   onArtistClick?: () => void;
 }
 
-export function QueueItem({
+export const QueueItem = React.memo(function QueueItem({
   title,
   artist,
   durationSecs = 0,
@@ -1459,7 +1459,7 @@ export function QueueItem({
   onArtistClick,
 }: QueueItemProps) {
   const cls = clsx(
-    'group relative bragi-pressable w-full flex items-center gap-2.5 p-2 rounded-md text-left cursor-pointer',
+    'group relative bragi-pressable w-full h-14 flex items-center gap-2.5 p-2 rounded-md text-left cursor-pointer',
     'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
     current ? 'bg-accent-soft' : 'hover:bg-bg-raised',
     played && !current && 'opacity-60 hover:opacity-100 transition-opacity duration-150',
@@ -1611,5 +1611,5 @@ export function QueueItem({
       {content}
     </button>
   );
-}
+});
 QueueItem.displayName = 'QueueItem';

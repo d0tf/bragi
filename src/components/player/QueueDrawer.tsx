@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { X, ListMusic, LocateFixed } from 'lucide-react';
 import {
   Button,
@@ -12,6 +12,10 @@ import { prefersReducedMotion } from '@/lib/motion';
 import { computeQueueDropIndex, type QueueDropEdge } from '@/lib/queue';
 import { cleanArtistName, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import { useAppStore } from '@/stores/appStore';
+
+const ROW_HEIGHT = 56;
+const OVERSCAN = 8;
+const VIRTUALIZE_THRESHOLD = 80;
 
 /**
  * 360px Up Next drawer on bg-deep with --ease-drawer entrance.
@@ -36,25 +40,90 @@ export function QueueDrawer() {
   const [discovering, setDiscovering] = useState(false);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ idx: number; edge: QueueDropEdge } | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
   const inFlightRef = useRef(false);
   const listRef = useRef<HTMLDivElement>(null);
   const wasOpenRef = useRef(false);
+  const queueIndexRef = useRef(queueIndex);
+  queueIndexRef.current = queueIndex;
 
   // Position the currently playing track once when the drawer opens — never yank scroll back
   // while the user is browsing or auto-discovering tracks near the bottom.
+  useLayoutEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      setScrollTop(0);
+      setViewportHeight(0);
+      return;
+    }
+
+    const el = listRef.current;
+    if (!el) return;
+
+    const measuredHeight = el.clientHeight;
+    setViewportHeight((prev) => (prev === measuredHeight ? prev : measuredHeight));
+
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+
+    if (!justOpened) {
+      if (queue.length > VIRTUALIZE_THRESHOLD && measuredHeight > 0) {
+        const measuredScrollTop = el.scrollTop;
+        setScrollTop((prev) => (prev !== measuredScrollTop ? measuredScrollTop : prev));
+      }
+      return;
+    }
+
+    if (queue.length === 0) return;
+
+    if (queue.length > VIRTUALIZE_THRESHOLD && measuredHeight > 0) {
+      const maxTop = Math.max(0, queue.length * ROW_HEIGHT - measuredHeight);
+      const targetTop = Math.max(
+        0,
+        Math.min(maxTop, queueIndexRef.current * ROW_HEIGHT - measuredHeight / 2),
+      );
+      el.scrollTop = targetTop;
+      setScrollTop(targetTop);
+    } else {
+      const activeEl = el.querySelector<HTMLElement>('[data-queue-current="true"]');
+      activeEl?.scrollIntoView({
+        block: 'center',
+        behavior: 'auto',
+      });
+    }
+  }, [open, queue.length]);
+
   useEffect(() => {
-    const justOpened = open && !wasOpenRef.current;
-    wasOpenRef.current = open;
-    if (!justOpened || queue.length === 0) return;
-    const activeEl = listRef.current?.querySelector<HTMLElement>('[data-queue-current="true"]');
-    activeEl?.scrollIntoView({
-      block: 'center',
-      behavior: 'auto',
+    if (!open || queue.length <= VIRTUALIZE_THRESHOLD) return;
+    const el = listRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      const nextHeight = el.clientHeight;
+      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
     });
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [open, queue.length]);
 
   const jumpToNowPlaying = () => {
-    const activeEl = listRef.current?.querySelector<HTMLElement>('[data-queue-current="true"]');
+    const el = listRef.current;
+    if (!el || queue.length === 0) return;
+    const measuredHeight = el.clientHeight;
+    if (queue.length > VIRTUALIZE_THRESHOLD && measuredHeight > 0) {
+      if (measuredHeight !== viewportHeight) {
+        setViewportHeight(measuredHeight);
+      }
+      const maxTop = Math.max(0, queue.length * ROW_HEIGHT - measuredHeight);
+      const targetTop = Math.max(
+        0,
+        Math.min(maxTop, queueIndex * ROW_HEIGHT - measuredHeight / 2),
+      );
+      el.scrollTop = targetTop;
+      setScrollTop(targetTop);
+      return;
+    }
+    const activeEl = el.querySelector<HTMLElement>('[data-queue-current="true"]');
     activeEl?.scrollIntoView({
       block: 'center',
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
@@ -66,9 +135,27 @@ export function QueueDrawer() {
   const autoDiscover = config?.general.auto_discover_radio ?? true;
   const upcomingCount = Math.max(0, queue.length - 1 - queueIndex);
 
+  const isWindowed = queue.length > VIRTUALIZE_THRESHOLD && viewportHeight > 0;
+  const maxScrollTop = isWindowed ? Math.max(0, queue.length * ROW_HEIGHT - viewportHeight) : 0;
+  const clampedScrollTop = isWindowed ? Math.min(scrollTop, maxScrollTop) : 0;
+  const startIdx = isWindowed
+    ? Math.max(0, Math.floor(clampedScrollTop / ROW_HEIGHT) - OVERSCAN)
+    : 0;
+  const endIdx = isWindowed
+    ? Math.min(queue.length, Math.ceil((clampedScrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN)
+    : queue.length;
+  const topSpacerHeight = isWindowed ? startIdx * ROW_HEIGHT : 0;
+  const bottomSpacerHeight = isWindowed ? (queue.length - endIdx) * ROW_HEIGHT : 0;
+  const visibleQueue = isWindowed ? queue.slice(startIdx, endIdx) : queue;
+
   const handleListScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    if (!autoDiscover || inFlightRef.current || queue.length === 0) return;
     const el = e.currentTarget;
+    if (queue.length > VIRTUALIZE_THRESHOLD) {
+      const nextHeight = el.clientHeight;
+      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+      setScrollTop(el.scrollTop);
+    }
+    if (!autoDiscover || inFlightRef.current || queue.length === 0 || el.scrollHeight <= 0) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom <= 140) {
       inFlightRef.current = true;
@@ -172,9 +259,17 @@ export function QueueDrawer() {
         <div
           ref={listRef}
           onScroll={handleListScroll}
-          className="flex-1 overflow-y-auto px-3 py-3 space-y-1"
+          className={
+            isWindowed
+              ? 'flex-1 overflow-y-auto px-3 py-3'
+              : 'flex-1 overflow-y-auto px-3 py-3 space-y-1'
+          }
         >
-          {queue.map((track, idx) => {
+          {topSpacerHeight > 0 && (
+            <div aria-hidden="true" data-queue-spacer="top" style={{ height: topSpacerHeight }} />
+          )}
+          {visibleQueue.map((track, offset) => {
+            const idx = startIdx + offset;
             const isCurrent = idx === queueIndex;
             const isPlayed = idx < queueIndex;
             return (
@@ -210,6 +305,13 @@ export function QueueDrawer() {
               />
             );
           })}
+          {bottomSpacerHeight > 0 && (
+            <div
+              aria-hidden="true"
+              data-queue-spacer="bottom"
+              style={{ height: bottomSpacerHeight }}
+            />
+          )}
           {discovering && (
             <div className="py-3 flex items-center justify-center gap-2">
               <span className="h-3.5 w-3.5 rounded-full border-2 border-accent border-t-transparent animate-spin" />
