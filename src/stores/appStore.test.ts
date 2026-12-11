@@ -47,6 +47,8 @@ const mockBragiApi = {
   setRepeatShuffle: vi.fn(),
   getSyncedLyrics: vi.fn(),
   getPrivacyStats: vi.fn(),
+  checkForUpdate: vi.fn(),
+  installUpdate: vi.fn(),
 };
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -233,6 +235,7 @@ describe('useAppStore', () => {
       activeCollection: null,
       collectionLoading: false,
       libraryData: null,
+      libraryHydrated: false,
       libraryLoading: false,
       libraryFilter: 'all',
       librarySearchQuery: '',
@@ -244,7 +247,12 @@ describe('useAppStore', () => {
       lyricsLoading: false,
       shareToast: null,
       sponsorToast: null,
+      seekPreviewSecs: null,
       contextMenuTarget: null,
+      updateStatus: 'idle',
+      availableUpdate: null,
+      updateProgress: null,
+      updateError: null,
     });
 
     mockBragiApi.getConfig.mockResolvedValue(makeConfig());
@@ -252,6 +260,15 @@ describe('useAppStore', () => {
     mockBragiApi.getAuthState.mockResolvedValue(DEFAULT_AUTH);
     mockBragiApi.getPlayerState.mockResolvedValue(makePlayer());
     mockBragiApi.getPrivacyStats.mockResolvedValue(DEFAULT_PRIVACY);
+    mockBragiApi.checkForUpdate.mockResolvedValue({
+      available: false,
+      current_version: '0.1.0',
+      version: null,
+      notes: null,
+      pub_date: null,
+      download_url: null,
+    });
+    mockBragiApi.installUpdate.mockResolvedValue(undefined);
     mockBragiApi.getHomeFeed.mockResolvedValue([]);
     mockBragiApi.getLibraryData.mockResolvedValue({
       liked_tracks: [],
@@ -1183,5 +1200,238 @@ describe('useAppStore', () => {
       }),
     });
     expect(useAppStore.getState().sponsorToast).toBeNull();
+  });
+
+  it('attaches all event listeners before getAuthState() during init() and tolerates a single listener failure', async () => {
+    const callOrder: string[] = [];
+    mockListen.mockImplementationOnce(async () => {
+      callOrder.push('listen:rejected');
+      throw new Error('listener attach failed');
+    });
+    mockListen.mockImplementation(async (eventName: string, handler: EventHandler) => {
+      callOrder.push(`listen:${eventName}`);
+      eventHandlers.set(eventName, handler);
+      return unlistenSpy;
+    });
+    mockBragiApi.getAuthState.mockImplementationOnce(async () => {
+      callOrder.push('getAuthState');
+      return DEFAULT_AUTH;
+    });
+
+    await useAppStore.getState().init();
+
+    const authIdx = callOrder.indexOf('getAuthState');
+    expect(authIdx).toBeGreaterThan(0);
+    expect(callOrder.slice(0, authIdx).every((entry) => entry.startsWith('listen:'))).toBe(true);
+    expect(eventHandlers.has('auth:state-changed')).toBe(true);
+    expect(useAppStore.getState().config).not.toBeNull();
+  });
+
+  it('ignores out-of-order loadLibrary, loadHome, updateConfig, and checkForAppUpdate responses', async () => {
+    // 1. Out-of-order loadLibrary
+    let resolveLib1!: (v: {
+      liked_tracks: TrackItem[];
+      playlists: [];
+      history: TrackItem[];
+      local_recent: TrackItem[];
+      sync_notice: null;
+    }) => void;
+    let resolveLib2!: (v: {
+      liked_tracks: TrackItem[];
+      playlists: [];
+      history: TrackItem[];
+      local_recent: TrackItem[];
+      sync_notice: null;
+    }) => void;
+    mockBragiApi.getLibraryData
+      .mockImplementationOnce(() => new Promise((r) => { resolveLib1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveLib2 = r; }));
+
+    const pLib1 = useAppStore.getState().loadLibrary(true);
+    const pLib2 = useAppStore.getState().loadLibrary(true);
+    expect(useAppStore.getState().libraryLoading).toBe(true);
+
+    resolveLib1({
+      liked_tracks: [TRACK_A],
+      playlists: [],
+      history: [],
+      local_recent: [],
+      sync_notice: null,
+    });
+    await pLib1;
+    // Stale lib1 must not clear libraryLoading or populate libraryData while lib2 is in flight
+    expect(useAppStore.getState().libraryLoading).toBe(true);
+    expect(useAppStore.getState().libraryData).toBeNull();
+
+    resolveLib2({
+      liked_tracks: [TRACK_B],
+      playlists: [],
+      history: [],
+      local_recent: [],
+      sync_notice: null,
+    });
+    await pLib2;
+    expect(useAppStore.getState().libraryLoading).toBe(false);
+    expect(useAppStore.getState().libraryData?.liked_tracks).toEqual([TRACK_B]);
+
+    // 2. Out-of-order loadHome
+    let resolveHome1!: (v: { title: string; items: [] }[]) => void;
+    let resolveHome2!: (v: { title: string; items: [] }[]) => void;
+    mockBragiApi.getHomeFeed
+      .mockImplementationOnce(() => new Promise((r) => { resolveHome1 = r; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveHome2 = r; }));
+
+    const pHome1 = useAppStore.getState().loadHome(true);
+    const pHome2 = useAppStore.getState().loadHome(true);
+    resolveHome2([{ title: 'Fresh Shelf', items: [] }]);
+    await pHome2;
+    resolveHome1([{ title: 'Stale Shelf', items: [] }]);
+    await pHome1;
+    expect(useAppStore.getState().homeShelves.map((s) => s.title)).toEqual(['Fresh Shelf']);
+
+    // 3. Out-of-order updateConfig rejection does not overwrite newer successful updateConfig
+    const initial = makeConfig('skald-dark');
+    const light = makeConfig('vellum-light');
+    const dark = makeConfig('skald-dark');
+    useAppStore.setState({ config: initial, homeSyncError: null });
+
+    let rejectCfg1!: (reason?: unknown) => void;
+    mockBragiApi.updateConfig
+      .mockImplementationOnce(
+        () => new Promise<AppConfig>((_res, rej) => { rejectCfg1 = rej; }),
+      )
+      .mockResolvedValueOnce(dark);
+
+    const pCfg1 = useAppStore.getState().updateConfig(light);
+    const pCfg2 = useAppStore.getState().updateConfig(dark);
+    await pCfg2;
+    expect(useAppStore.getState().config?.appearance.theme).toBe('skald-dark');
+
+    rejectCfg1(new Error('Stale config save failed'));
+    await pCfg1;
+    expect(useAppStore.getState().config?.appearance.theme).toBe('skald-dark');
+    expect(documentStub.documentElement.dataset.theme).toBe('skald-dark');
+    expect(useAppStore.getState().homeSyncError).toBeNull();
+
+    // 4. checkForAppUpdate must not clobber 'downloading' state on late resolve or late reject
+    let resolveUpd!: (v: {
+      available: boolean;
+      current_version: string;
+      version: string | null;
+      notes: string | null;
+      pub_date: string | null;
+      download_url: string | null;
+    }) => void;
+    mockBragiApi.checkForUpdate.mockImplementationOnce(
+      () => new Promise((r) => { resolveUpd = r; }),
+    );
+    const pUpd = useAppStore.getState().checkForAppUpdate();
+    useAppStore.setState({ updateStatus: 'downloading' });
+    resolveUpd({
+      available: true,
+      current_version: '0.1.0',
+      version: '0.2.0',
+      notes: 'Release',
+      pub_date: null,
+      download_url: 'https://github.com/example/bragi/releases/tag/v0.2.0',
+    });
+    await pUpd;
+    expect(useAppStore.getState().updateStatus).toBe('downloading');
+  });
+
+  it('toggleLikeTrack before library hydration keeps loadLibrary(false) active and rollback preserves concurrent likes', async () => {
+    await useAppStore.getState().init();
+    useAppStore.setState({
+      auth: { ...DEFAULT_AUTH, is_logged_in: true },
+      libraryData: null,
+      libraryHydrated: false,
+    });
+
+    mockBragiApi.setTrackLike.mockResolvedValueOnce(true);
+    await useAppStore.getState().toggleLikeTrack(TRACK_A);
+    expect(useAppStore.getState().libraryData?.liked_tracks).toEqual([TRACK_A]);
+    expect(useAppStore.getState().libraryHydrated).toBe(false);
+
+    // Non-forced loadLibrary must still fetch from backend because libraryHydrated is false
+    mockBragiApi.getLibraryData.mockClear();
+    mockBragiApi.getLibraryData.mockResolvedValueOnce({
+      liked_tracks: [TRACK_A, TRACK_C],
+      playlists: [
+        { id: 'PL1', title: 'My Mix', subtitle: 'Playlist', thumbnail_url: '', kind: 'playlist' },
+      ],
+      history: [TRACK_C],
+      local_recent: [],
+      sync_notice: null,
+    });
+    await useAppStore.getState().loadLibrary(false);
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().libraryHydrated).toBe(true);
+    expect(useAppStore.getState().libraryData?.playlists).toHaveLength(1);
+
+    // Concurrent like + failed like rollback preserves concurrent update
+    useAppStore.setState({
+      libraryData: {
+        liked_tracks: [TRACK_C],
+        playlists: [],
+        history: [],
+        local_recent: [],
+        sync_notice: null,
+      },
+      homeSyncError: null,
+    });
+    let rejectLikeA!: (reason?: unknown) => void;
+    mockBragiApi.setTrackLike
+      .mockImplementationOnce(() => new Promise((_res, rej) => { rejectLikeA = rej; }))
+      .mockResolvedValueOnce(true);
+
+    const pLikeA = useAppStore.getState().toggleLikeTrack(TRACK_A);
+    const pLikeB = useAppStore.getState().toggleLikeTrack(TRACK_B);
+    await pLikeB;
+    rejectLikeA(new Error('like A failed'));
+    await pLikeA;
+
+    expect(useAppStore.getState().libraryData?.liked_tracks).toEqual([TRACK_B, TRACK_C]);
+    expect(useAppStore.getState().homeSyncError).toBe('like A failed');
+
+    // auth:state-changed resets libraryHydrated to false
+    eventHandlers.get('auth:state-changed')?.({
+      payload: { ...DEFAULT_AUTH, is_logged_in: false },
+    });
+    expect(useAppStore.getState().libraryHydrated).toBe(false);
+  });
+
+  it('resets seekPreviewSecs to null on player:state track change and catches fallible IPC errors cleanly', async () => {
+    await useAppStore.getState().init();
+    useAppStore.setState({
+      seekPreviewSecs: 95,
+      sponsorToast: { category: 'sponsor', from_secs: 10, to_secs: 20, uuid: 'u1' },
+      player: makePlayer({ current_track: TRACK_A, position_secs: 15 }),
+    });
+
+    eventHandlers.get('player:state')?.({
+      payload: makePlayer({ current_track: TRACK_B, position_secs: 0 }),
+    });
+    expect(useAppStore.getState().seekPreviewSecs).toBeNull();
+
+    // Fallible IPC actions must swallow errors cleanly without unhandled rejections
+    mockBragiApi.togglePlayPause.mockRejectedValueOnce(new Error('ipc closed'));
+    mockBragiApi.seekTo.mockRejectedValueOnce(new Error('ipc closed'));
+    mockBragiApi.setVolume.mockRejectedValueOnce(new Error('ipc closed'));
+    mockBragiApi.stepPreciseVolume.mockRejectedValueOnce(new Error('ipc closed'));
+    mockBragiApi.setRepeatShuffle.mockRejectedValue(new Error('ipc closed'));
+    mockBragiApi.undoSponsorSkip.mockRejectedValueOnce(new Error('ipc closed'));
+    mockBragiApi.getSyncedLyrics.mockRejectedValueOnce(new Error('ipc closed'));
+
+    await expect(useAppStore.getState().togglePlayPause()).resolves.toBeUndefined();
+    await expect(useAppStore.getState().seekTo(30)).resolves.toBeUndefined();
+    await expect(useAppStore.getState().setVolume(50)).resolves.toBeUndefined();
+    await expect(useAppStore.getState().stepVolume(true)).resolves.toBeUndefined();
+    await expect(useAppStore.getState().toggleShuffle()).resolves.toBeUndefined();
+    await expect(useAppStore.getState().cycleRepeat()).resolves.toBeUndefined();
+    useAppStore.setState({
+      sponsorToast: { category: 'sponsor', from_secs: 10, to_secs: 20, uuid: 'u2' },
+    });
+    await expect(useAppStore.getState().undoSponsorSkip()).resolves.toBeUndefined();
+    await expect(useAppStore.getState().loadLyrics()).resolves.toBeUndefined();
   });
 });

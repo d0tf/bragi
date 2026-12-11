@@ -95,4 +95,61 @@ describe('MediaCover', () => {
     expect(screen.queryByRole('img', { name: 'Blocked Cover' })).toBeNull();
     expect(screen.getByLabelText('Blocked Cover')).toBeTruthy();
   });
+
+  it('resets candidate state synchronously when src changes after fallback without flashing stale index or placeholder', () => {
+    const src1Primary = 'https://i.ytimg.com/vi/trackOne111/maxresdefault.jpg';
+    const src1Fallback = 'https://i.ytimg.com/vi/trackOne111/hqdefault.jpg';
+    const src2Primary = 'https://i.ytimg.com/vi/trackTwo222/maxresdefault.jpg';
+    const src2Fallback = 'https://i.ytimg.com/vi/trackTwo222/hqdefault.jpg';
+
+    const { container, rerender } = render(
+      <MediaCover src={src1Primary} fallbackSrc={[src1Fallback]} alt="Cover" />,
+    );
+
+    // Fall back to candidate 1 on first track
+    fireEvent.error(screen.getByRole('img', { name: 'Cover' }));
+    expect((screen.getByRole('img', { name: 'Cover' }) as HTMLImageElement).src).toBe(src1Fallback);
+
+    // Observe DOM mutations during rerender to ensure candidate 1 or placeholder never flashes
+    const seenSrcs: string[] = [];
+    let sawPlaceholder = false;
+    const observer = new MutationObserver(() => {
+      const img = container.querySelector('img');
+      if (img) {
+        seenSrcs.push(img.getAttribute('src') ?? '');
+      } else {
+        sawPlaceholder = true;
+      }
+    });
+    observer.observe(container, { childList: true, subtree: true, attributes: true });
+
+    rerender(<MediaCover src={src2Primary} fallbackSrc={[src2Fallback]} alt="Cover" />);
+    observer.disconnect();
+
+    const updated = screen.getByRole('img', { name: 'Cover' }) as HTMLImageElement;
+    expect(updated.src).toBe(src2Primary);
+    expect(seenSrcs).not.toContain(src2Fallback);
+    expect(sawPlaceholder).toBe(false);
+  });
+
+  it('immediately recovers from failed placeholder and cancels pending retry timers when src changes', () => {
+    const googleUrl = 'https://yt3.googleusercontent.com/coverFail=w120-h120-l90-rj';
+    const nextUrl = 'https://i.ytimg.com/vi/nextTrack33/maxresdefault.jpg';
+
+    const { rerender } = render(<MediaCover src={googleUrl} alt="Cover" />);
+
+    // First failure schedules a Google CDN retry timer and enters waitingRetry state
+    fireEvent.error(screen.getByRole('img', { name: 'Cover' }));
+    expect(screen.queryByRole('img', { name: 'Cover' })).toBeNull();
+
+    // Switching src while waitingRetry immediately displays the new primary image
+    rerender(<MediaCover src={nextUrl} alt="Cover" />);
+    expect((screen.getByRole('img', { name: 'Cover' }) as HTMLImageElement).src).toBe(nextUrl);
+
+    // Advancing timers must not affect the new image
+    act(() => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect((screen.getByRole('img', { name: 'Cover' }) as HTMLImageElement).src).toBe(nextUrl);
+  });
 });

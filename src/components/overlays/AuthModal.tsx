@@ -49,6 +49,25 @@ export function AuthModal() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef(open);
+  const waitingPopupRef = useRef(waitingPopup);
+
+  useEffect(() => {
+    waitingPopupRef.current = waitingPopup;
+  }, [waitingPopup]);
+
+  // Clean up popup & sensitive cookie input if modal closes externally (e.g. Alt+Left / Mouse4)
+  useEffect(() => {
+    if (wasOpenRef.current && !open) {
+      if (waitingPopupRef.current && !auth.is_logged_in) {
+        void bragiApi.cancelYtmLogin();
+      }
+      setWaitingPopup(false);
+      setCookieInput('');
+      setError(null);
+    }
+    wasOpenRef.current = open;
+  }, [open, auth.is_logged_in]);
 
   // Close modal automatically once sign-in succeeds
   useEffect(() => {

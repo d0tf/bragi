@@ -25,6 +25,8 @@ import { useAppStore } from '@/stores/appStore';
 export function TitleBar() {
   const auth = useAppStore((s) => s.auth);
   const activeTab = useAppStore((s) => s.activeTab);
+  const activeCollection = useAppStore((s) => s.activeCollection);
+  const collectionLoading = useAppStore((s) => s.collectionLoading);
   const lyricsOpen = useAppStore((s) => s.lyricsOpen);
   const searchQuery = useAppStore((s) => s.searchQuery);
   const recentSearches = useAppStore((s) => s.recentSearches);
@@ -76,7 +78,7 @@ export function TitleBar() {
   // Instant Ctrl+K global search shortcut (zero animation — DESIGN.md §6)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setHistoryOpen(true);
         if (useAppStore.getState().searchQuery.trim()) {
@@ -145,6 +147,10 @@ export function TitleBar() {
         selectHistoryItem(filteredHistory[highlightedIdx]);
       } else if (searchQuery.trim()) {
         addRecentSearch(searchQuery.trim());
+        setLyricsOpen(false);
+        if (activeTab !== 'search' || activeCollection !== null || collectionLoading) {
+          setActiveTab('search');
+        }
         setHistoryOpen(false);
         setHighlightedIdx(-1);
       }
@@ -212,7 +218,9 @@ export function TitleBar() {
             setHighlightedIdx(-1);
             if (searchQuery.trim()) {
               setLyricsOpen(false);
-              if (activeTab !== 'search') setActiveTab('search');
+              if (activeTab !== 'search' || activeCollection !== null || collectionLoading) {
+                setActiveTab('search');
+              }
             }
           }}
           onChange={(e) => {
@@ -222,8 +230,10 @@ export function TitleBar() {
             setHighlightedIdx(-1);
             if (val.trim()) {
               setLyricsOpen(false);
-              if (activeTab !== 'search') setActiveTab('search');
-            } else if (activeTab === 'search') {
+              if (activeTab !== 'search' || activeCollection !== null || collectionLoading) {
+                setActiveTab('search');
+              }
+            } else if (activeTab === 'search' && !activeCollection && !collectionLoading) {
               navigateBack();
               if (useAppStore.getState().activeTab === 'search') {
                 setActiveTab('home');
@@ -235,7 +245,7 @@ export function TitleBar() {
             setSearchQuery('');
             setHistoryOpen(true);
             setHighlightedIdx(-1);
-            if (activeTab === 'search') {
+            if (activeTab === 'search' && !activeCollection && !collectionLoading) {
               navigateBack();
               if (useAppStore.getState().activeTab === 'search') {
                 setActiveTab('home');

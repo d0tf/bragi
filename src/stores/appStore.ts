@@ -76,6 +76,7 @@ interface AppStore {
   collectionLoading: boolean;
 
   libraryData: LibraryData | null;
+  libraryHydrated: boolean;
   libraryLoading: boolean;
   libraryFilter: LibraryFilter;
   librarySearchQuery: string;
@@ -281,6 +282,11 @@ let collectionRequestSeq = 0;
 let deepLinkRequestSeq = 0;
 let lyricsRequestSeq = 0;
 let eqUpdateSeq = 0;
+let homeRequestSeq = 0;
+let libraryRequestSeq = 0;
+let configUpdateSeq = 0;
+let updateCheckSeq = 0;
+let playbackRequestSeq = 0;
 let lastAutoLyricsVideoId: string | null = null;
 let seekFlightCount = 0;
 let seekGraceUntilMs = 0;
@@ -346,6 +352,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   collectionLoading: false,
 
   libraryData: null,
+  libraryHydrated: false,
   libraryLoading: false,
   libraryFilter: 'all',
   librarySearchQuery: '',
@@ -387,97 +394,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
     lastAutoLyricsVideoId = null;
     set({ initialized: true });
 
-    try {
-      const [config, builtinPresets, auth, player, privacyStats] = await Promise.all([
-        bragiApi.getConfig(),
-        bragiApi.getBuiltinEqPresets(),
-        bragiApi.getAuthState(),
-        bragiApi.getPlayerState(),
-        bragiApi.getPrivacyStats(),
-      ]);
-      document.documentElement.dataset.theme = config.appearance.theme;
-      set({ config, builtinPresets, auth, player, privacyStats });
-    } catch (e) {
-      console.error('Failed to bootstrap Bragi state:', e);
-    }
-
-    // Subscribe to Rust backend events
-    await listen<{
-      position_secs: number;
-      duration_secs: number;
-      is_playing: boolean;
-      is_buffering: boolean;
-    }>('player:tick', (ev) => {
-      const ignoreStalePos = seekFlightCount > 0 || Date.now() < seekGraceUntilMs;
-      set((s) => ({
-        player: {
-          ...s.player,
-          position_secs: ignoreStalePos ? s.player.position_secs : ev.payload.position_secs,
-          duration_secs: ev.payload.duration_secs || s.player.duration_secs,
-          is_playing: ev.payload.is_playing,
-          is_buffering: ev.payload.is_buffering,
-        },
-      }));
-    });
-
-    await listen<PlayerStateSnapshot>('player:state', (ev) => {
-      const state = get();
-      const prevId = state.player.current_track?.video_id;
-      const nextId = ev.payload.current_track?.video_id;
-      const nextConfig =
-        state.config && state.config.precise_volume.saved_volume !== ev.payload.volume_percent
-          ? {
-              ...state.config,
-              precise_volume: {
-                ...state.config.precise_volume,
-                saved_volume: ev.payload.volume_percent,
-              },
-            }
-          : undefined;
-      if (prevId !== nextId) {
-        lyricsRequestSeq += 1;
-        lastAutoLyricsVideoId = null;
-        seekGraceUntilMs = 0;
-        if (sponsorTimer) {
-          clearTimeout(sponsorTimer);
-          sponsorTimer = null;
-        }
-        set({
-          player: ev.payload,
-          lyrics: null,
-          lyricsLoading: false,
-          sponsorToast: null,
-          ...(nextConfig ? { config: nextConfig } : {}),
-        });
-        if (nextId && state.lyricsOpen) {
-          void get().loadLyrics();
-        }
-      } else {
-        set({
-          player: ev.payload,
-          ...(nextConfig ? { config: nextConfig } : {}),
-        });
-      }
-    });
-
-    await listen<AppConfig>('config:updated', (ev) => {
-      document.documentElement.dataset.theme = ev.payload.appearance.theme;
-      set({ config: ev.payload });
-    });
-
-    await listen<AuthState>('auth:state-changed', (ev) => {
-      set({ auth: ev.payload });
-      void get().loadHome(true);
-      void get().loadLibrary(true);
-    });
-
-    await listen<SponsorSkipEvent>('sponsorblock:skipped', (ev) => {
-      const show = get().config?.sponsorblock.show_skip_toast ?? true;
-      if (!show) return;
-      set({ sponsorToast: ev.payload });
-      if (sponsorTimer) clearTimeout(sponsorTimer);
-      sponsorTimer = setTimeout(() => set({ sponsorToast: null }), 5500);
-    });
+    let configUpdatedByEvent = false;
+    let authUpdatedByEvent = false;
+    let playerUpdatedByEvent = false;
 
     const drainPendingDeepLink = async () => {
       if (typeof bragiApi.takePendingDeepLink !== 'function') return;
@@ -491,16 +410,130 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
     };
 
-    await listen('bragi:deep-link', () => {
-      void drainPendingDeepLink();
-    });
+    // Subscribe to Rust backend events before fetching initial state so startup events aren't missed
+    const listenerResults = await Promise.allSettled([
+      listen<{
+        position_secs: number;
+        duration_secs: number;
+        is_playing: boolean;
+        is_buffering: boolean;
+      }>('player:tick', (ev) => {
+        const ignoreStalePos = seekFlightCount > 0 || Date.now() < seekGraceUntilMs;
+        set((s) => ({
+          player: {
+            ...s.player,
+            position_secs: ignoreStalePos ? s.player.position_secs : ev.payload.position_secs,
+            duration_secs: ev.payload.duration_secs || s.player.duration_secs,
+            is_playing: ev.payload.is_playing,
+            is_buffering: ev.payload.is_buffering,
+          },
+        }));
+      }),
 
-    await listen<UpdateProgressEvent>('updater:progress', (ev) => {
-      set({ updateProgress: ev.payload });
-    });
+      listen<PlayerStateSnapshot>('player:state', (ev) => {
+        playerUpdatedByEvent = true;
+        const state = get();
+        const prevId = state.player.current_track?.video_id;
+        const nextId = ev.payload.current_track?.video_id;
+        const nextConfig =
+          state.config && state.config.precise_volume.saved_volume !== ev.payload.volume_percent
+            ? {
+                ...state.config,
+                precise_volume: {
+                  ...state.config.precise_volume,
+                  saved_volume: ev.payload.volume_percent,
+                },
+              }
+            : undefined;
+        if (prevId !== nextId) {
+          lyricsRequestSeq += 1;
+          lastAutoLyricsVideoId = null;
+          seekGraceUntilMs = 0;
+          if (sponsorTimer) {
+            clearTimeout(sponsorTimer);
+            sponsorTimer = null;
+          }
+          set({
+            player: ev.payload,
+            lyrics: null,
+            lyricsLoading: false,
+            sponsorToast: null,
+            seekPreviewSecs: null,
+            ...(nextConfig ? { config: nextConfig } : {}),
+          });
+          if (nextId && state.lyricsOpen) {
+            void get().loadLyrics();
+          }
+        } else {
+          set({
+            player: ev.payload,
+            ...(nextConfig ? { config: nextConfig } : {}),
+          });
+        }
+      }),
 
-    void get().loadHome();
-    void get().loadLibrary();
+      listen<AppConfig>('config:updated', (ev) => {
+        configUpdatedByEvent = true;
+        document.documentElement.dataset.theme = ev.payload.appearance.theme;
+        set({ config: ev.payload });
+      }),
+
+      listen<AuthState>('auth:state-changed', (ev) => {
+        authUpdatedByEvent = true;
+        set({ auth: ev.payload, libraryHydrated: false });
+        void get().loadHome(true);
+        void get().loadLibrary(true);
+      }),
+
+      listen<SponsorSkipEvent>('sponsorblock:skipped', (ev) => {
+        const show = get().config?.sponsorblock.show_skip_toast ?? true;
+        if (!show) return;
+        set({ sponsorToast: ev.payload });
+        if (sponsorTimer) clearTimeout(sponsorTimer);
+        sponsorTimer = setTimeout(() => set({ sponsorToast: null }), 5500);
+      }),
+
+      listen('bragi:deep-link', () => {
+        void drainPendingDeepLink();
+      }),
+
+      listen<UpdateProgressEvent>('updater:progress', (ev) => {
+        set({ updateProgress: ev.payload });
+      }),
+    ]);
+
+    for (const res of listenerResults) {
+      if (res.status === 'rejected') {
+        console.error('Failed to subscribe to Tauri event:', res.reason);
+      }
+    }
+
+    try {
+      const [config, builtinPresets, auth, player, privacyStats] = await Promise.all([
+        bragiApi.getConfig(),
+        bragiApi.getBuiltinEqPresets(),
+        bragiApi.getAuthState(),
+        bragiApi.getPlayerState(),
+        bragiApi.getPrivacyStats(),
+      ]);
+      if (!configUpdatedByEvent) {
+        document.documentElement.dataset.theme = config.appearance.theme;
+      }
+      set({
+        builtinPresets,
+        privacyStats,
+        ...(configUpdatedByEvent ? {} : { config }),
+        ...(authUpdatedByEvent ? {} : { auth }),
+        ...(playerUpdatedByEvent ? {} : { player }),
+      });
+    } catch (e) {
+      console.error('Failed to bootstrap Bragi state:', e);
+    }
+
+    if (!authUpdatedByEvent) {
+      void get().loadHome();
+      void get().loadLibrary();
+    }
     void drainPendingDeepLink();
 
     // Non-blocking silent check for signed GitHub Releases updates after startup settles
@@ -515,11 +548,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (currentStatus === 'checking' || currentStatus === 'downloading') return;
     if (typeof bragiApi.checkForUpdate !== 'function') return;
 
+    const seq = ++updateCheckSeq;
     if (!silent) {
       set({ updateStatus: 'checking', updateError: null });
     }
     try {
       const result = await bragiApi.checkForUpdate();
+      if (seq !== updateCheckSeq || get().updateStatus === 'downloading') return;
       if (result.available && result.version) {
         set({
           updateStatus: 'available',
@@ -534,7 +569,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         });
       }
     } catch (err) {
-      if (silent) return;
+      if (silent || seq !== updateCheckSeq || get().updateStatus === 'downloading') return;
       const msg =
         err instanceof Error
           ? err.message
@@ -551,6 +586,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   installAppUpdate: async () => {
     if (get().updateStatus === 'downloading') return;
     if (typeof bragiApi.installUpdate !== 'function') return;
+    updateCheckSeq += 1;
     set({
       updateStatus: 'downloading',
       updateProgress: { downloaded: 0, total: null },
@@ -808,28 +844,37 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   loadHome: async (force = false) => {
     if (!force && get().homeShelves.length > 0) return;
+    const seq = ++homeRequestSeq;
     set({ homeLoading: true, homeSyncError: null });
     try {
       const shelves = await bragiApi.getHomeFeed();
+      if (seq !== homeRequestSeq) return;
       set({ homeShelves: shelves });
     } catch {
+      if (seq !== homeRequestSeq) return;
       set({ homeSyncError: 'Could not refresh home recommendations.' });
     } finally {
-      set({ homeLoading: false });
+      if (seq === homeRequestSeq) {
+        set({ homeLoading: false });
+      }
     }
   },
 
   loadLibrary: async (force = false) => {
-    if (!force && get().libraryData !== null) return;
+    if (!force && get().libraryHydrated && get().libraryData !== null) return;
     if (typeof bragiApi.getLibraryData !== 'function') return;
+    const seq = ++libraryRequestSeq;
     set({ libraryLoading: true });
     try {
       const data = await bragiApi.getLibraryData(force);
-      set({ libraryData: data });
+      if (seq !== libraryRequestSeq) return;
+      set({ libraryData: data, libraryHydrated: true });
     } catch {
       // keep existing library data on transient failure
     } finally {
-      set({ libraryLoading: false });
+      if (seq === libraryRequestSeq) {
+        set({ libraryLoading: false });
+      }
     }
   },
 
@@ -921,6 +966,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   playTrack: async (track, queue, queueIndex) => {
+    const seq = ++playbackRequestSeq;
     if (get().player.current_track?.video_id !== track.video_id) {
       lyricsRequestSeq += 1;
       lastAutoLyricsVideoId = null;
@@ -930,6 +976,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ lyrics: null, lyricsLoading: false, seekPreviewSecs: null });
     try {
       const snap = await bragiApi.playTrack(track, queue, queueIndex);
+      if (seq !== playbackRequestSeq) return;
       set({ player: snap });
       const loadedId = snap.current_track?.video_id;
       const alreadyAutoLoaded =
@@ -941,6 +988,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
       void get().refreshPrivacyStats();
     } catch (err) {
+      if (seq !== playbackRequestSeq) return;
       console.error('Playback error:', err);
     }
   },
@@ -1016,47 +1064,69 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
 
     const prevLiked = libraryData?.liked_tracks ?? [];
-    const currentlyLiked = prevLiked.some((t) => t.video_id === track.video_id);
+    const prevIndex = prevLiked.findIndex((t) => t.video_id === track.video_id);
+    const currentlyLiked = prevIndex >= 0;
     const nextLiked = !currentlyLiked;
 
-    const nextLikedTracks = nextLiked
-      ? [track, ...prevLiked.filter((t) => t.video_id !== track.video_id)]
-      : prevLiked.filter((t) => t.video_id !== track.video_id);
-
-    const prevLibrary = libraryData;
-    set({
-      libraryData: prevLibrary
-        ? { ...prevLibrary, liked_tracks: nextLikedTracks }
-        : {
-            liked_tracks: nextLikedTracks,
-            playlists: [],
-            history: [],
-            local_recent: [],
-            sync_notice: null,
-          },
+    set((s) => {
+      const base = s.libraryData;
+      const baseLiked = base?.liked_tracks ?? [];
+      const nextLikedTracks = nextLiked
+        ? [track, ...baseLiked.filter((t) => t.video_id !== track.video_id)]
+        : baseLiked.filter((t) => t.video_id !== track.video_id);
+      return {
+        libraryData: base
+          ? { ...base, liked_tracks: nextLikedTracks }
+          : {
+              liked_tracks: nextLikedTracks,
+              playlists: [],
+              history: [],
+              local_recent: [],
+              sync_notice: null,
+            },
+      };
     });
 
     try {
       await bragiApi.setTrackLike(track.video_id, nextLiked);
     } catch (err) {
-      // Roll back optimistic state on backend failure
-      set({
-        libraryData: prevLibrary,
-        homeSyncError:
-          err instanceof Error
-            ? err.message
-            : typeof err === 'string'
-              ? err
-              : 'Could not update liked song on YouTube Music.',
+      const errorMsg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+            ? err
+            : 'Could not update liked song on YouTube Music.';
+      // Roll back only this track's optimistic mutation without clobbering concurrent updates
+      set((s) => {
+        if (!s.libraryData) {
+          return { homeSyncError: errorMsg };
+        }
+        const curLiked = s.libraryData.liked_tracks;
+        let revertedLiked: TrackItem[];
+        if (nextLiked) {
+          revertedLiked = curLiked.filter((t) => t.video_id !== track.video_id);
+        } else if (curLiked.some((t) => t.video_id === track.video_id)) {
+          revertedLiked = curLiked;
+        } else {
+          revertedLiked = curLiked.slice();
+          const insertAt = prevIndex >= 0 ? Math.min(prevIndex, revertedLiked.length) : 0;
+          revertedLiked.splice(insertAt, 0, track);
+        }
+        return {
+          libraryData: { ...s.libraryData, liked_tracks: revertedLiked },
+          homeSyncError: errorMsg,
+        };
       });
     }
   },
 
   playNext: async () => {
+    const seq = ++playbackRequestSeq;
     const prevId = get().player.current_track?.video_id;
     const lyricsSeqBefore = lyricsRequestSeq;
     try {
       const snap = await bragiApi.playNextTrack();
+      if (seq !== playbackRequestSeq) return;
       const nextId = snap.current_track?.video_id;
       const trackChanged = prevId !== nextId;
       const alreadyAutoLoaded =
@@ -1083,15 +1153,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
         void get().refreshPrivacyStats();
       }
     } catch (err) {
+      if (seq !== playbackRequestSeq) return;
       console.error('Failed to advance to next track:', err);
     }
   },
 
   playPrev: async () => {
+    const seq = ++playbackRequestSeq;
     const prevId = get().player.current_track?.video_id;
     const lyricsSeqBefore = lyricsRequestSeq;
     try {
       const snap = await bragiApi.playPreviousTrack();
+      if (seq !== playbackRequestSeq) return;
       const nextId = snap.current_track?.video_id;
       const trackChanged = prevId !== nextId;
       const alreadyAutoLoaded =
@@ -1118,13 +1191,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
         void get().refreshPrivacyStats();
       }
     } catch (err) {
+      if (seq !== playbackRequestSeq) return;
       console.error('Failed to go to previous track:', err);
     }
   },
 
   togglePlayPause: async () => {
-    const snap = await bragiApi.togglePlayPause();
-    set({ player: snap });
+    try {
+      const snap = await bragiApi.togglePlayPause();
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to toggle play/pause:', err);
+    }
   },
 
   seekTo: async (secs) => {
@@ -1137,6 +1215,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     try {
       const snap = await bragiApi.seekTo(secs);
       set({ player: snap });
+    } catch (err) {
+      console.error('Seek failed:', err);
     } finally {
       seekFlightCount = Math.max(0, seekFlightCount - 1);
       seekGraceUntilMs = Date.now() + 120;
@@ -1144,39 +1224,47 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setVolume: async (percent, muted) => {
-    const snap = await bragiApi.setVolume(percent, muted);
-    set((s) => ({
-      player: snap,
-      ...(s.config && s.config.precise_volume.saved_volume !== snap.volume_percent
-        ? {
-            config: {
-              ...s.config,
-              precise_volume: {
-                ...s.config.precise_volume,
-                saved_volume: snap.volume_percent,
+    try {
+      const snap = await bragiApi.setVolume(percent, muted);
+      set((s) => ({
+        player: snap,
+        ...(s.config && s.config.precise_volume.saved_volume !== snap.volume_percent
+          ? {
+              config: {
+                ...s.config,
+                precise_volume: {
+                  ...s.config.precise_volume,
+                  saved_volume: snap.volume_percent,
+                },
               },
-            },
-          }
-        : {}),
-    }));
+            }
+          : {}),
+      }));
+    } catch (err) {
+      console.error('Failed to set volume:', err);
+    }
   },
 
   stepVolume: async (increase) => {
-    const next = await bragiApi.stepPreciseVolume(increase);
-    set((s) => ({
-      player: { ...s.player, volume_percent: next, is_muted: false },
-      ...(s.config && s.config.precise_volume.saved_volume !== next
-        ? {
-            config: {
-              ...s.config,
-              precise_volume: {
-                ...s.config.precise_volume,
-                saved_volume: next,
+    try {
+      const next = await bragiApi.stepPreciseVolume(increase);
+      set((s) => ({
+        player: { ...s.player, volume_percent: next, is_muted: false },
+        ...(s.config && s.config.precise_volume.saved_volume !== next
+          ? {
+              config: {
+                ...s.config,
+                precise_volume: {
+                  ...s.config.precise_volume,
+                  saved_volume: next,
+                },
               },
-            },
-          }
-        : {}),
-    }));
+            }
+          : {}),
+      }));
+    } catch (err) {
+      console.error('Failed to step volume:', err);
+    }
   },
 
   switchQuality: async (pref) => {
@@ -1196,38 +1284,51 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   toggleShuffle: async () => {
-    const snap = await bragiApi.setRepeatShuffle(undefined, !get().player.shuffle);
-    set({ player: snap });
+    try {
+      const snap = await bragiApi.setRepeatShuffle(undefined, !get().player.shuffle);
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to toggle shuffle:', err);
+    }
   },
 
   cycleRepeat: async () => {
     const cur = get().player.repeat_mode;
     const next = cur === 'off' ? 'all' : cur === 'all' ? 'one' : 'off';
-    const snap = await bragiApi.setRepeatShuffle(next, undefined);
-    set({ player: snap });
+    try {
+      const snap = await bragiApi.setRepeatShuffle(next, undefined);
+      set({ player: snap });
+    } catch (err) {
+      console.error('Failed to cycle repeat mode:', err);
+    }
   },
 
   updateConfig: async (next) => {
+    const seq = ++configUpdateSeq;
     const prev = get().config;
     document.documentElement.dataset.theme = next.appearance.theme;
     set({ config: next });
     try {
       const saved = await bragiApi.updateConfig(next);
-      document.documentElement.dataset.theme = saved.appearance.theme;
-      set({ config: saved });
-    } catch (err) {
-      if (prev) {
-        document.documentElement.dataset.theme = prev.appearance.theme;
+      if (seq === configUpdateSeq) {
+        document.documentElement.dataset.theme = saved.appearance.theme;
+        set({ config: saved });
       }
-      set({
-        config: prev,
-        homeSyncError:
-          err instanceof Error
-            ? err.message
-            : typeof err === 'string'
-              ? err
-              : 'Could not save settings.',
-      });
+    } catch (err) {
+      if (seq === configUpdateSeq) {
+        if (prev) {
+          document.documentElement.dataset.theme = prev.appearance.theme;
+        }
+        set({
+          config: prev,
+          homeSyncError:
+            err instanceof Error
+              ? err.message
+              : typeof err === 'string'
+                ? err
+                : 'Could not save settings.',
+        });
+      }
     }
   },
 
@@ -1285,6 +1386,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ) {
         set({ lyrics: res, lyricsLoading: false });
       }
+    } catch (err) {
+      console.error('Failed to load lyrics:', err);
     } finally {
       if (reqId === lyricsRequestSeq && get().lyricsLoading) {
         set({ lyricsLoading: false });
@@ -1296,7 +1399,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const toast = get().sponsorToast;
     if (!toast) return;
     set({ sponsorToast: null });
-    await bragiApi.undoSponsorSkip(toast.uuid, toast.from_secs);
+    try {
+      await bragiApi.undoSponsorSkip(toast.uuid, toast.from_secs);
+    } catch (err) {
+      console.error('Failed to undo sponsor skip:', err);
+    }
   },
 
   dismissSponsorToast: () => set({ sponsorToast: null }),

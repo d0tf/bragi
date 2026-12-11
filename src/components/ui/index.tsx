@@ -959,21 +959,26 @@ export function MediaCover({
   const candidates = buildMediaCandidates(src, fallbackSrc);
   const candidatesKey = candidates.join('\n');
 
+  const [prevCandidatesKey, setPrevCandidatesKey] = useState(candidatesKey);
   const [candidateIdx, setCandidateIdx] = useState(0);
   const [retryAttempt, setRetryAttempt] = useState(0);
   const [waitingRetry, setWaitingRetry] = useState(false);
   const [failed, setFailed] = useState(false);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  if (prevCandidatesKey !== candidatesKey) {
+    setPrevCandidatesKey(candidatesKey);
+    setCandidateIdx(0);
+    setRetryAttempt(0);
+    setWaitingRetry(false);
+    setFailed(false);
+  }
+
   useEffect(() => {
     if (retryTimerRef.current !== null) {
       clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
     }
-    setCandidateIdx(0);
-    setRetryAttempt(0);
-    setWaitingRetry(false);
-    setFailed(false);
 
     return () => {
       if (retryTimerRef.current !== null) {
