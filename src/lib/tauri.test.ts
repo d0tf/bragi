@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   formatCompactCount,
   formatTime,
+  isAllowedArtworkUrl,
+  isGoogleArtworkHost,
   trackThumbnailFallbackUrl,
   upgradeArtworkUrl,
 } from '@/lib/tauri';
@@ -18,7 +20,34 @@ describe('formatTime', () => {
 });
 
 describe('artwork & formatting helpers', () => {
-  it('upgrades Google CDN and YouTube thumbnails to high resolution', () => {
+  it('validates Google and YouTube CDN artwork hosts strictly', () => {
+    expect(isGoogleArtworkHost('lh3.googleusercontent.com')).toBe(true);
+    expect(isGoogleArtworkHost('YT3.GGPHT.COM.')).toBe(true);
+    expect(isGoogleArtworkHost('evilgoogleusercontent.com')).toBe(false);
+    expect(isGoogleArtworkHost('googleusercontent.com.evil.com')).toBe(false);
+
+    expect(isAllowedArtworkUrl('https://lh3.googleusercontent.com/abc=s120')).toBe(true);
+    expect(isAllowedArtworkUrl('https://yt3.ggpht.com/xyz=s226')).toBe(true);
+    expect(isAllowedArtworkUrl('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')).toBe(true);
+    expect(isAllowedArtworkUrl('/assets/cover.png')).toBe(true);
+
+    expect(isAllowedArtworkUrl('//evil.com/a.jpg')).toBe(false);
+    expect(isAllowedArtworkUrl('/\\evil.com/a.jpg')).toBe(false);
+    expect(isAllowedArtworkUrl('/\t/evil.com')).toBe(false);
+    expect(isAllowedArtworkUrl('/\n/evil.com')).toBe(false);
+    expect(isAllowedArtworkUrl('/\r/evil.com')).toBe(false);
+    expect(isAllowedArtworkUrl('/\t\\evil.com')).toBe(false);
+    expect(isAllowedArtworkUrl('ht\ntps://lh3.googleusercontent.com/a=s120')).toBe(false);
+    expect(isAllowedArtworkUrl('https://lh3.google\tusercontent.com/a=s120')).toBe(false);
+    expect(isAllowedArtworkUrl('http://lh3.googleusercontent.com/x')).toBe(false);
+    expect(isAllowedArtworkUrl('data:image/png;base64,AAAA')).toBe(false);
+    expect(isAllowedArtworkUrl('https://evilgoogleusercontent.com/x=s120')).toBe(false);
+    expect(isAllowedArtworkUrl('https://googleusercontent.com.evil.com/x=s120')).toBe(false);
+    expect(isAllowedArtworkUrl('https://user:pass@lh3.googleusercontent.com/x')).toBe(false);
+    expect(isAllowedArtworkUrl('https://lh3.googleusercontent.com:8443/x')).toBe(false);
+  });
+
+  it('upgrades Google CDN and YouTube thumbnails to high resolution and rejects disallowed URLs', () => {
     expect(
       upgradeArtworkUrl('https://lh3.googleusercontent.com/abc123=w120-h120-l90-rj', 1200),
     ).toBe('https://lh3.googleusercontent.com/abc123=w1200-h1200-l90-rj');
@@ -28,7 +57,22 @@ describe('artwork & formatting helpers', () => {
     expect(upgradeArtworkUrl('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg', 1200)).toBe(
       'https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg',
     );
+    expect(upgradeArtworkUrl('/assets/cover.png', 1200)).toBe('/assets/cover.png');
     expect(upgradeArtworkUrl('', 1200)).toBe('');
+
+    expect(upgradeArtworkUrl('https://evilgoogleusercontent.com/x=s120', 1200)).toBe('');
+    expect(upgradeArtworkUrl('https://googleusercontent.com.evil.com/x=s120', 1200)).toBe('');
+    expect(upgradeArtworkUrl('https://evil.com/i.ytimg.com/vi/abc/hqdefault.jpg', 1200)).toBe('');
+    expect(upgradeArtworkUrl('http://lh3.googleusercontent.com/x', 1200)).toBe('');
+    expect(upgradeArtworkUrl('data:image/png;base64,AAAA', 1200)).toBe('');
+    expect(upgradeArtworkUrl('/\\evil.com/a.jpg', 1200)).toBe('');
+    expect(upgradeArtworkUrl('//evil.com/a.jpg', 1200)).toBe('');
+    expect(upgradeArtworkUrl('/\t/evil.com', 1200)).toBe('');
+    expect(upgradeArtworkUrl('/\n/evil.com', 1200)).toBe('');
+    expect(upgradeArtworkUrl('/\r/evil.com', 1200)).toBe('');
+    expect(upgradeArtworkUrl('/\t\\evil.com', 1200)).toBe('');
+    expect(upgradeArtworkUrl('ht\ntps://lh3.googleusercontent.com/a=s120', 1200)).toBe('');
+    expect(upgradeArtworkUrl('https://lh3.google\tusercontent.com/a=s120', 1200)).toBe('');
   });
 
   it('builds cross-CDN i.ytimg.com fallback URLs for valid video IDs only', () => {

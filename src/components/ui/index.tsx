@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { clsx } from 'clsx';
 import { ChevronDown, GripVertical, Music, Pause, Play, Search, X } from 'lucide-react';
-import { formatTime } from '@/lib/tauri';
+import { formatTime, isAllowedArtworkUrl, isGoogleArtworkHost } from '@/lib/tauri';
 
 /**
  * Bragi Design System v2 UI primitives (DESIGN.md §2 & §7).
@@ -918,11 +918,9 @@ export interface MediaCoverProps {
   loading?: 'lazy' | 'eager';
 }
 
-const GOOGLE_ARTWORK_CDN_RE = /^https:\/\/[^/]*(?:googleusercontent\.com|ggpht\.com)\//i;
-
 function extractHostname(url: string): string {
   try {
-    return new URL(url).hostname.toLowerCase();
+    return new URL(url).hostname.toLowerCase().replace(/\.$/, '');
   } catch {
     return '';
   }
@@ -942,7 +940,7 @@ function buildMediaCandidates(
   const out: string[] = [];
   for (const item of rawList) {
     const clean = item?.trim() ?? '';
-    if (clean && !out.includes(clean)) {
+    if (clean && isAllowedArtworkUrl(clean) && !out.includes(clean)) {
       out.push(clean);
     }
   }
@@ -1011,8 +1009,8 @@ export function MediaCover({
   }
 
   const handleError = () => {
-    const isGoogleCdn = GOOGLE_ARTWORK_CDN_RE.test(activeSrc);
     const activeHost = extractHostname(activeSrc);
+    const isGoogleCdn = isGoogleArtworkHost(activeHost);
     const hasCrossHostFallback = candidates
       .slice(candidateIdx + 1)
       .some((u) => extractHostname(u) !== activeHost);

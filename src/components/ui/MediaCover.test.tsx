@@ -65,4 +65,34 @@ describe('MediaCover', () => {
     expect(screen.queryByRole('img', { name: 'Track' })).toBeNull();
     expect(screen.getByLabelText('Track')).toBeTruthy();
   });
+
+  it('skips disallowed or lookalike artwork URLs and falls back to valid CDN or placeholder', () => {
+    const validFallback = 'https://i.ytimg.com/vi/HBuKgYt4aeM/hqdefault.jpg';
+
+    const { rerender } = render(
+      <MediaCover
+        src="https://evilgoogleusercontent.com/fake.jpg"
+        fallbackSrc={[
+          'data:image/svg+xml,<svg/>',
+          'http://lh3.googleusercontent.com/insecure.jpg',
+          validFallback,
+        ]}
+        alt="Safe Cover"
+      />,
+    );
+
+    const img = screen.getByRole('img', { name: 'Safe Cover' }) as HTMLImageElement;
+    expect(img.src).toBe(validFallback);
+
+    rerender(
+      <MediaCover
+        src="data:image/png;base64,AAAA"
+        fallbackSrc={['//evil.com/a.jpg', '/\\evil.com/b.jpg', 'https://example.com/c.jpg']}
+        alt="Blocked Cover"
+      />,
+    );
+
+    expect(screen.queryByRole('img', { name: 'Blocked Cover' })).toBeNull();
+    expect(screen.getByLabelText('Blocked Cover')).toBeTruthy();
+  });
 });

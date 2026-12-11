@@ -598,7 +598,7 @@ async fn unload_main_window_to_tray(
     }
 }
 
-fn cleanup_ephemeral_login_on_quit(app: &AppHandle, state: &SharedAppState) {
+pub(crate) fn cleanup_ephemeral_login_on_quit(app: &AppHandle, state: &SharedAppState) {
     if let Some(login_win) = app.get_webview_window(crate::commands::YTM_LOGIN_WINDOW_LABEL) {
         let _ = login_win.destroy();
     }

@@ -171,15 +171,81 @@ export function primaryArtistName(raw: string | null | undefined): string {
 }
 
 /**
+ * Returns `true` iff `hostname` is an exact or subdomain match for Google's
+ * artwork CDN hosts (`googleusercontent.com` or `ggpht.com`).
+ */
+export function isGoogleArtworkHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  return (
+    host === 'googleusercontent.com' ||
+    host.endsWith('.googleusercontent.com') ||
+    host === 'ggpht.com' ||
+    host.endsWith('.ggpht.com')
+  );
+}
+
+function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns `true` iff `raw` is a safe local relative asset path (`/assets/...`)
+ * or an HTTPS URL without userinfo/port on an allowlisted Google/YouTube CDN host
+ * matching Tauri's `img-src` CSP.
+ */
+export function isAllowedArtworkUrl(raw: string | null | undefined): boolean {
+  const clean = (raw ?? '').trim();
+  if (!clean || hasAsciiControlChars(clean)) return false;
+
+  if (clean.startsWith('/')) {
+    if (clean.startsWith('//') || clean.startsWith('/\\')) return false;
+    try {
+      return new URL(clean, 'https://bragi.invalid').origin === 'https://bragi.invalid';
+    } catch {
+      return false;
+    }
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port) return false;
+
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  return isGoogleArtworkHost(host) || host === 'ytimg.com' || host.endsWith('.ytimg.com');
+}
+
+/**
  * Upgrade YouTube Music / Google CDN low-res thumbnails (e.g. `=w120-h120-l90-rj`)
  * to crisp high-resolution artwork (`1200x1200` for full-stage Cover/Lyrics, `600x600` for headers).
  */
 export function upgradeArtworkUrl(url: string | null | undefined, size = 1200): string {
   const clean = (url ?? '').trim();
-  if (!clean) return '';
+  if (!clean || !isAllowedArtworkUrl(clean)) return '';
+  if (clean.startsWith('/')) return clean;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return '';
+  }
 
   // Google/YTM CDN (lh3.googleusercontent.com, yt3.ggpht.com, yt3.googleusercontent.com)
-  if (/(?:googleusercontent\.com|ggpht\.com)/i.test(clean)) {
+  if (isGoogleArtworkHost(parsed.hostname)) {
     if (/=w\d+-h\d+[^&]*/i.test(clean)) {
       return clean.replace(/=w\d+-h\d+[^&]*/i, `=w${size}-h${size}-l90-rj`);
     }
@@ -189,7 +255,12 @@ export function upgradeArtworkUrl(url: string | null | undefined, size = 1200): 
   }
 
   // YouTube video thumbnail upgrade (paired with MediaCover fallbackSrc in case maxresdefault 404s)
-  if (size >= 600 && /i\.ytimg\.com\/vi\/[^/]+\/(hqdefault|mqdefault|default)\.jpg/i.test(clean)) {
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (
+    size >= 600 &&
+    host === 'i.ytimg.com' &&
+    /^\/vi\/[^/]+\/(hqdefault|mqdefault|default)\.jpg$/i.test(parsed.pathname)
+  ) {
     return clean.replace(/\/(hqdefault|mqdefault|default)\.jpg(\?.*)?$/i, '/maxresdefault.jpg$2');
   }
 

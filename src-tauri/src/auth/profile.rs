@@ -98,12 +98,35 @@ pub(crate) async fn build_authenticated_state(http: &Client, rp: &RustyPipe) -> 
 fn normalize_avatar_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        None
-    } else if trimmed.starts_with("//") {
-        Some(format!("https:{trimmed}"))
-    } else {
-        Some(trimmed.to_string())
+        return None;
     }
+    let candidate = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_string();
+    let allowed = host == "googleusercontent.com"
+        || host.ends_with(".googleusercontent.com")
+        || host == "ggpht.com"
+        || host.ends_with(".ggpht.com")
+        || host == "ytimg.com"
+        || host.ends_with(".ytimg.com");
+    if !allowed {
+        return None;
+    }
+    Some(parsed.into())
 }
 
 fn extract_json_text(val: Option<&Value>) -> Option<String> {
@@ -437,6 +460,40 @@ mod tests {
                 classify_account_menu_status(transient),
                 Some(WebRemixProfileCheck::TransientError)
             ));
+        }
+    }
+
+    #[test]
+    fn normalize_avatar_url_allows_only_https_google_yt_cdn_hosts() {
+        assert_eq!(
+            normalize_avatar_url("  //yt3.ggpht.com/a.jpg  ").as_deref(),
+            Some("https://yt3.ggpht.com/a.jpg")
+        );
+        assert_eq!(
+            normalize_avatar_url("https://lh3.googleusercontent.com/b=s96-c").as_deref(),
+            Some("https://lh3.googleusercontent.com/b=s96-c")
+        );
+        assert_eq!(
+            normalize_avatar_url("https://i.ytimg.com/vi/abc/hqdefault.jpg").as_deref(),
+            Some("https://i.ytimg.com/vi/abc/hqdefault.jpg")
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "data:image/svg+xml,<svg/>",
+            "http://yt3.ggpht.com/a.jpg",
+            "https://evilgoogleusercontent.com/a.jpg",
+            "https://googleusercontent.com.evil.com/a.jpg",
+            "https://example.com/a.jpg",
+            "https://user:pass@yt3.ggpht.com/a.jpg",
+            "https://yt3.ggpht.com:8443/a.jpg",
+        ] {
+            assert_eq!(
+                normalize_avatar_url(rejected),
+                None,
+                "expected rejection for {rejected}"
+            );
         }
     }
 }

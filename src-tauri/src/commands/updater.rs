@@ -1,11 +1,15 @@
 use crate::state::SharedAppState;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
 
 const MAX_RELEASE_NOTES_CHARS: usize = 2_000;
+const UPDATER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const UPDATER_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_UPDATE_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 static UPDATE_INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -88,18 +92,116 @@ fn format_updater_error(raw: &str) -> String {
         || lower.contains("network")
     {
         "Could not reach GitHub Releases. Check your internet connection and try again.".to_string()
-    } else if lower.contains("signature") || lower.contains("pubkey") {
+    } else if lower.contains("signature")
+        || lower.contains("pubkey")
+        || lower.contains("signed version")
+        || lower.contains("signed for version")
+        || lower.contains("requiresignedversion")
+    {
         "Update signature verification failed. Installation was aborted for safety.".to_string()
     } else {
         format!("Update check failed: {}", raw.trim())
     }
 }
 
+fn validate_update_download_url(url: &url::Url) -> Result<(), String> {
+    if url.scheme() != "https" {
+        return Err("Update download URL must use HTTPS.".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Update download URL must not contain credentials.".to_string());
+    }
+    if url.port().is_some() {
+        return Err("Update download URL must not specify a custom port.".to_string());
+    }
+    let Some(raw_host) = url.host_str() else {
+        return Err("Update download URL is missing a valid host.".to_string());
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    match host.as_str() {
+        "github.com" => {
+            if url.path().starts_with("/d0tf/bragi/releases/") {
+                Ok(())
+            } else {
+                Err(
+                    "Update download URL on github.com must target /d0tf/bragi/releases/."
+                        .to_string(),
+                )
+            }
+        }
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => Ok(()),
+        _ => Err(format!(
+            "Update download host `{host}` is not an allowed GitHub release host."
+        )),
+    }
+}
+
+async fn download_update_bytes_bounded<F>(
+    http: &reqwest::Client,
+    url: &url::Url,
+    max_bytes: usize,
+    timeout: Duration,
+    mut on_progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let mut resp = http
+        .get(url.as_str())
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to download update: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Update download failed with HTTP status {}.",
+            resp.status()
+        ));
+    }
+
+    let content_len = resp.content_length();
+    if let Some(len) = content_len
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "Update payload ({len} bytes) exceeds maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+
+    let initial_cap = content_len
+        .map(|l| (l as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed while reading update stream: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Update payload exceeded maximum allowed size ({max_bytes} bytes)."
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+        on_progress(buf.len() as u64, content_len);
+    }
+
+    if buf.is_empty() {
+        return Err("Update download returned an empty payload.".to_string());
+    }
+
+    Ok(buf)
+}
+
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();
     let updater = app
-        .updater()
+        .updater_builder()
+        .timeout(UPDATER_CHECK_TIMEOUT)
+        .build()
         .map_err(|e| format_updater_error(&e.to_string()))?;
 
     match updater.check().await {
@@ -131,8 +233,20 @@ pub async fn install_update(
 ) -> Result<(), String> {
     let mut guard = InstallGuard::acquire(&state)?;
 
+    let app_exit = app.clone();
+    let state_exit = Arc::clone(state.inner());
     let updater = app
-        .updater()
+        .updater_builder()
+        .timeout(UPDATER_CHECK_TIMEOUT)
+        .on_before_exit(move || {
+            state_exit.quitting.store(true, Ordering::Release);
+            state_exit.persist_config();
+            state_exit.persist_session();
+            state_exit.discord.clear();
+            crate::platform::windows::cleanup_ephemeral_login_on_quit(&app_exit, &state_exit);
+            app_exit.cleanup_before_exit();
+        })
+        .build()
         .map_err(|e| format_updater_error(&e.to_string()))?;
 
     let update = updater
@@ -144,34 +258,37 @@ pub async fn install_update(
         })?
         .ok_or_else(|| "Bragi is already up to date.".to_string())?;
 
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let downloaded_cb = Arc::clone(&downloaded);
+    validate_update_download_url(&update.download_url).map_err(|e| {
+        tracing::error!("Rejected updater download URL: {e}");
+        e
+    })?;
+
     let app_progress = app.clone();
+    let bytes = download_update_bytes_bounded(
+        &state.http,
+        &update.download_url,
+        MAX_UPDATE_DOWNLOAD_BYTES,
+        UPDATER_DOWNLOAD_TIMEOUT,
+        move |downloaded, total| {
+            let _ = app_progress.emit(
+                "updater:progress",
+                UpdateProgressEvent { downloaded, total },
+            );
+        },
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Auto-updater download failed: {e}");
+        format_updater_error(&e)
+    })?;
 
     // Allow the app to exit cleanly without the tray ExitRequested handler blocking the NSIS installer.
     guard.arm_quitting();
 
-    update
-        .download_and_install(
-            move |chunk_len, content_len| {
-                let next = downloaded_cb
-                    .fetch_add(chunk_len as u64, Ordering::Relaxed)
-                    .saturating_add(chunk_len as u64);
-                let _ = app_progress.emit(
-                    "updater:progress",
-                    UpdateProgressEvent {
-                        downloaded: next,
-                        total: content_len,
-                    },
-                );
-            },
-            || {},
-        )
-        .await
-        .map_err(|e| {
-            tracing::error!("Auto-updater download/install failed: {e}");
-            format_updater_error(&e.to_string())
-        })?;
+    update.install(&bytes).map_err(|e| {
+        tracing::error!("Auto-updater install failed: {e}");
+        format_updater_error(&e.to_string())
+    })?;
 
     guard.commit();
     app.restart();
@@ -210,9 +327,187 @@ mod tests {
             format_updater_error("invalid minisign signature"),
             "Update signature verification failed. Installation was aborted for safety."
         );
+        for sig_err in [
+            "signed version mismatch",
+            "missing signed version",
+            "The update was signed for version 0.1.0 but the update endpoint announced version 0.2.0",
+            "The update signature does not specify the version it was signed for, which `requireSignedVersion` requires",
+        ] {
+            assert_eq!(
+                format_updater_error(sig_err),
+                "Update signature verification failed. Installation was aborted for safety.",
+                "expected signature error mapping for: {sig_err}"
+            );
+        }
         assert_eq!(
             format_updater_error("  unexpected parse error  "),
             "Update check failed: unexpected parse error"
         );
+    }
+
+    #[test]
+    fn validate_update_download_url_allows_only_https_github_bragi_release_hosts() {
+        let allowed = [
+            "https://github.com/d0tf/bragi/releases/download/v0.1.1/Bragi_0.1.1_x64-setup.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset-123/asset.exe",
+            "https://release-assets.githubusercontent.com/github-production-release-asset-123/asset.exe",
+            "https://GITHUB.COM./d0tf/bragi/releases/download/v0.1.1/Bragi.exe",
+        ];
+        for raw in allowed {
+            let parsed = url::Url::parse(raw).expect("valid url");
+            assert!(
+                validate_update_download_url(&parsed).is_ok(),
+                "expected allowed update download URL: {raw}"
+            );
+        }
+
+        let rejected = [
+            "http://github.com/d0tf/bragi/releases/download/v0.1.1/Bragi.exe",
+            "https://github.com/other/repo/releases/download/v0.1.1/evil.exe",
+            "https://evil.com/Bragi.exe",
+            "https://127.0.0.1/Bragi.exe",
+            "https://github.com.evil.com/d0tf/bragi/releases/a.exe",
+            "https://user:pass@github.com/d0tf/bragi/releases/download/v0.1.1/Bragi.exe",
+            "https://github.com:8443/d0tf/bragi/releases/download/v0.1.1/Bragi.exe",
+        ];
+        for raw in rejected {
+            let parsed = url::Url::parse(raw).expect("valid url");
+            assert!(
+                validate_update_download_url(&parsed).is_err(),
+                "expected rejected update download URL: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_update_bytes_bounded_enforces_size_cap_and_reports_progress() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build test client");
+
+        // 1. Valid 128-byte payload within 256-byte cap -> returns exact bytes and progress reaches 128.
+        let valid_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind valid listener");
+        let valid_addr = valid_listener.local_addr().expect("valid addr");
+        let valid_payload = vec![b'B'; 128];
+        let valid_payload_srv = valid_payload.clone();
+        let valid_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = valid_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = socket.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    valid_payload_srv.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&valid_payload_srv).await;
+            }
+        });
+
+        let valid_url = url::Url::parse(&format!("http://{valid_addr}/update.exe")).unwrap();
+        let mut progress_updates: Vec<(u64, Option<u64>)> = Vec::new();
+        let downloaded = download_update_bytes_bounded(
+            &client,
+            &valid_url,
+            256,
+            Duration::from_secs(5),
+            |done, total| progress_updates.push((done, total)),
+        )
+        .await
+        .expect("valid download must succeed");
+        assert_eq!(downloaded, valid_payload);
+        assert_eq!(progress_updates.last(), Some(&(128, Some(128))));
+        let _ = valid_task.await;
+
+        // 2. Payload with Content-Length exceeding cap -> rejected upfront.
+        let cl_over_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cl_over listener");
+        let cl_over_addr = cl_over_listener.local_addr().expect("cl_over addr");
+        let cl_over_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = cl_over_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = socket.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 512\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(header.as_bytes()).await;
+            }
+        });
+
+        let cl_over_url = url::Url::parse(&format!("http://{cl_over_addr}/update.exe")).unwrap();
+        let mut cl_over_progress_calls = 0usize;
+        let cl_over_err = download_update_bytes_bounded(
+            &client,
+            &cl_over_url,
+            256,
+            Duration::from_secs(5),
+            |_, _| cl_over_progress_calls += 1,
+        )
+        .await
+        .expect_err("oversized Content-Length must fail upfront");
+        assert!(cl_over_err.contains("exceeds maximum allowed size"));
+        assert_eq!(cl_over_progress_calls, 0);
+        let _ = cl_over_task.await;
+
+        // 3. Streaming payload without Content-Length exceeding cap -> rejected mid-stream.
+        let stream_over_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stream_over listener");
+        let stream_over_addr = stream_over_listener.local_addr().expect("stream_over addr");
+        let stream_over_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = stream_over_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = socket.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(header.as_bytes()).await;
+                let body = vec![b'X'; 512];
+                let _ = socket.write_all(&body).await;
+            }
+        });
+
+        let stream_over_url =
+            url::Url::parse(&format!("http://{stream_over_addr}/update.exe")).unwrap();
+        let stream_over_err = download_update_bytes_bounded(
+            &client,
+            &stream_over_url,
+            256,
+            Duration::from_secs(5),
+            |_, _| {},
+        )
+        .await
+        .expect_err("oversized stream without Content-Length must fail mid-stream");
+        assert!(stream_over_err.contains("exceeded maximum allowed size"));
+        let _ = stream_over_task.await;
+
+        // 4. HTTP 500 error -> rejected.
+        let err500_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind 500 listener");
+        let err500_addr = err500_listener.local_addr().expect("500 addr");
+        let err500_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = err500_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = socket.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let err500_url = url::Url::parse(&format!("http://{err500_addr}/update.exe")).unwrap();
+        let err500 = download_update_bytes_bounded(
+            &client,
+            &err500_url,
+            256,
+            Duration::from_secs(5),
+            |_, _| {},
+        )
+        .await
+        .expect_err("HTTP 500 must fail");
+        assert!(err500.contains("HTTP status 500"));
+        let _ = err500_task.await;
     }
 }
