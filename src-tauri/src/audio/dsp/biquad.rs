@@ -27,6 +27,15 @@ impl BiquadCoeffs {
         }
     }
 
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        (self.b0 - 1.0).abs() < 1e-9
+            && self.b1.abs() < 1e-9
+            && self.b2.abs() < 1e-9
+            && self.a1.abs() < 1e-9
+            && self.a2.abs() < 1e-9
+    }
+
     /// Robert Bristow-Johnson Audio EQ Cookbook formulas in f64 precision.
     pub fn design(
         filter_type: FilterType,
@@ -35,7 +44,13 @@ impl BiquadCoeffs {
         q: f64,
         gain_db: f64,
     ) -> Self {
-        if gain_db.abs() < 1e-4 || sample_rate <= 0.0 {
+        if !sample_rate.is_finite()
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || !gain_db.is_finite()
+            || gain_db.abs() < 1e-4
+            || sample_rate <= 0.0
+        {
             return Self::identity();
         }
 
@@ -83,12 +98,22 @@ impl BiquadCoeffs {
             }
         };
 
-        Self {
+        let out = Self {
             b0: b0 / a0,
             b1: b1 / a0,
             b2: b2 / a0,
             a1: a1 / a0,
             a2: a2 / a0,
+        };
+        if out.b0.is_finite()
+            && out.b1.is_finite()
+            && out.b2.is_finite()
+            && out.a1.is_finite()
+            && out.a2.is_finite()
+        {
+            out
+        } else {
+            Self::identity()
         }
     }
 
@@ -118,6 +143,7 @@ pub struct SmoothStereoBiquad {
     current: BiquadCoeffs,
     target: BiquadCoeffs,
     smooth_alpha: f64,
+    settled_identity: bool,
     z1_l: f64,
     z2_l: f64,
     z1_r: f64,
@@ -127,11 +153,17 @@ pub struct SmoothStereoBiquad {
 impl SmoothStereoBiquad {
     pub fn new(sample_rate: f64) -> Self {
         // ~15ms exponential smoothing time constant
-        let smooth_alpha = 1.0 - (-1.0 / (0.015 * sample_rate.max(8000.0))).exp();
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8000.0)
+        } else {
+            48_000.0
+        };
+        let smooth_alpha = 1.0 - (-1.0 / (0.015 * sr)).exp();
         Self {
             current: BiquadCoeffs::identity(),
             target: BiquadCoeffs::identity(),
             smooth_alpha,
+            settled_identity: true,
             z1_l: 0.0,
             z2_l: 0.0,
             z1_r: 0.0,
@@ -141,10 +173,22 @@ impl SmoothStereoBiquad {
 
     pub fn set_target(&mut self, coeffs: BiquadCoeffs) {
         self.target = coeffs;
+        if !coeffs.is_identity() {
+            self.settled_identity = false;
+        }
     }
 
     pub fn snap_to_target(&mut self) {
         self.current = self.target;
+        self.settled_identity = self.target.is_identity();
+        if self.settled_identity {
+            self.current = BiquadCoeffs::identity();
+            self.reset();
+        }
+    }
+
+    pub fn is_settled_identity(&self) -> bool {
+        self.settled_identity
     }
 
     pub fn reset(&mut self) {
@@ -156,12 +200,23 @@ impl SmoothStereoBiquad {
 
     #[inline]
     pub fn process_stereo(&mut self, left: f64, right: f64) -> (f64, f64) {
+        if self.settled_identity {
+            return (left, right);
+        }
+
         let a = self.smooth_alpha;
         self.current.b0 += (self.target.b0 - self.current.b0) * a;
         self.current.b1 += (self.target.b1 - self.current.b1) * a;
         self.current.b2 += (self.target.b2 - self.current.b2) * a;
         self.current.a1 += (self.target.a1 - self.current.a1) * a;
         self.current.a2 += (self.target.a2 - self.current.a2) * a;
+
+        if self.target.is_identity() && self.current.is_identity() {
+            self.current = BiquadCoeffs::identity();
+            self.reset();
+            self.settled_identity = true;
+            return (left, right);
+        }
 
         let c = self.current;
 
@@ -204,5 +259,62 @@ mod tests {
         let mag_far = c.magnitude_db(48_000.0, 16000.0);
         assert!((mag_center - 6.0).abs() < 0.05);
         assert!(mag_far.abs() < 0.25);
+    }
+
+    #[test]
+    fn non_finite_design_inputs_return_identity_and_bit_transparent_output() {
+        for (sr, freq, q, gain) in [
+            (f64::NAN, 1000.0, 1.0, 6.0),
+            (f64::INFINITY, 1000.0, 1.0, 6.0),
+            (48_000.0, f64::NAN, 1.0, 6.0),
+            (48_000.0, f64::INFINITY, 1.0, 6.0),
+            (48_000.0, 1000.0, f64::NAN, 6.0),
+            (48_000.0, 1000.0, f64::NEG_INFINITY, 6.0),
+            (48_000.0, 1000.0, 1.0, f64::NAN),
+            (48_000.0, 1000.0, 1.0, f64::INFINITY),
+        ] {
+            let c = BiquadCoeffs::design(FilterType::Peaking, sr, freq, q, gain);
+            assert!(
+                c.is_identity(),
+                "expected identity for ({sr}, {freq}, {q}, {gain})"
+            );
+            let mut f = SmoothStereoBiquad::new(48_000.0);
+            f.set_target(c);
+            f.snap_to_target();
+            assert!(f.is_settled_identity());
+            let (l, r) = f.process_stereo(0.42, -0.73);
+            assert_eq!(l, 0.42);
+            assert_eq!(r, -0.73);
+        }
+    }
+
+    #[test]
+    fn smooth_biquad_identity_fast_path_and_transitions() {
+        let mut f = SmoothStereoBiquad::new(48_000.0);
+        assert!(f.is_settled_identity());
+        let (l, r) = f.process_stereo(0.123456, -0.654321);
+        assert_eq!(l, 0.123456);
+        assert_eq!(r, -0.654321);
+
+        // Move from Flat (0 dB) to +6 dB boost -> clears settled_identity immediately and boosts
+        let boost = BiquadCoeffs::design(FilterType::Peaking, 48_000.0, 1000.0, 1.414, 6.0);
+        f.set_target(boost);
+        assert!(!f.is_settled_identity());
+        for _ in 0..4800 {
+            let (ol, or) = f.process_stereo(0.2, -0.2);
+            assert!(ol.is_finite() && or.is_finite());
+        }
+        assert!(!f.is_settled_identity());
+
+        // Transition back to 0 dB -> smoothly converges back to settled_identity
+        f.set_target(BiquadCoeffs::identity());
+        for _ in 0..48_000 {
+            let (ol, or) = f.process_stereo(0.15, -0.35);
+            assert!(ol.is_finite() && or.is_finite());
+        }
+        assert!(f.is_settled_identity());
+        let (l_end, r_end) = f.process_stereo(0.15, -0.35);
+        assert_eq!(l_end, 0.15);
+        assert_eq!(r_end, -0.35);
     }
 }

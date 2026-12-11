@@ -2,6 +2,9 @@
 /// When `exponential_curve` is enabled, applies a perceptual quadratic/log-like curve
 /// so low volumes (1%–20%) have fine, comfortable control at night.
 pub fn volume_percent_to_gain(percent: f32, exponential_curve: bool) -> f32 {
+    if !percent.is_finite() {
+        return 0.0;
+    }
     let clamped = (percent / 100.0).clamp(0.0, 1.0);
     if clamped <= 0.0001 {
         return 0.0;
@@ -16,11 +19,21 @@ pub fn volume_percent_to_gain(percent: f32, exponential_curve: bool) -> f32 {
 
 /// Adjust volume by `delta_steps * step_percent`, clamped to 0..=100 and rounded to 1 decimal place.
 pub fn step_volume(current_percent: f32, step_percent: f32, increase: bool) -> f32 {
-    let step = step_percent.clamp(0.5, 25.0);
-    let next = if increase {
-        current_percent + step
+    let current = if current_percent.is_finite() {
+        current_percent
     } else {
-        current_percent - step
+        0.0
+    };
+    let step = if step_percent.is_finite() {
+        step_percent
+    } else {
+        2.0
+    }
+    .clamp(0.5, 25.0);
+    let next = if increase {
+        current + step
+    } else {
+        current - step
     };
     (next.clamp(0.0, 100.0) * 10.0).round() / 10.0
 }
@@ -49,5 +62,20 @@ mod tests {
         assert_eq!(step_volume(99.0, 2.5, true), 100.0);
         assert_eq!(step_volume(1.0, 2.5, false), 0.0);
         assert_eq!(step_volume(50.0, 1.0, true), 51.0);
+    }
+
+    #[test]
+    fn non_finite_volume_inputs_never_return_nan() {
+        assert_eq!(volume_percent_to_gain(f32::NAN, true), 0.0);
+        assert_eq!(volume_percent_to_gain(f32::NAN, false), 0.0);
+        assert_eq!(volume_percent_to_gain(f32::INFINITY, true), 0.0);
+        assert_eq!(volume_percent_to_gain(f32::NEG_INFINITY, false), 0.0);
+
+        let r1 = step_volume(f32::NAN, 2.0, true);
+        assert!(r1.is_finite() && r1 == 2.0);
+        let r2 = step_volume(50.0, f32::NAN, true);
+        assert!(r2.is_finite() && r2 == 52.0);
+        let r3 = step_volume(f32::INFINITY, f32::NEG_INFINITY, false);
+        assert!(r3.is_finite() && r3 == 0.0);
     }
 }

@@ -545,6 +545,9 @@ pub fn run() {
                             if let Some(vid) = corrupt_vid {
                                 st.audio_cache.remove(&vid);
                             }
+                            if generation != 0 && st.is_playback_generation_current(generation) {
+                                st.current_streams.lock().clear();
+                            }
                             st.update_smtc_playback(false, pos);
                             let _ = app_handle_audio.emit("player:state", snap);
                         }

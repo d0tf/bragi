@@ -469,8 +469,9 @@ impl AppState {
 
     pub fn update_smtc_playback(&self, is_playing: bool, position_secs: f64) {
         if let Some(controls) = self.smtc.lock().as_mut() {
+            let safe_secs = safe_smtc_duration_secs(position_secs);
             let pos = Some(souvlaki::MediaPosition(std::time::Duration::from_secs_f64(
-                position_secs.max(0.0),
+                safe_secs,
             )));
             let playback = if is_playing {
                 souvlaki::MediaPlayback::Playing { progress: pos }
@@ -492,6 +493,9 @@ impl AppState {
     }
 
     pub fn apply_volume(&self, volume_percent: f32, muted: bool) {
+        if !volume_percent.is_finite() {
+            return;
+        }
         let clamped = (volume_percent.clamp(0.0, 100.0) * 10.0).round() / 10.0;
         let exp = {
             let mut cfg = self.config.lock();
@@ -555,6 +559,14 @@ pub fn build_last_session_snapshot(ps: &PlayerStateSnapshot) -> Option<LastSessi
 
 fn sanitize_artwork_url(raw: &str) -> Option<String> {
     crate::ytm::sanitize_artwork_url(raw)
+}
+
+pub(crate) fn safe_smtc_duration_secs(position_secs: f64) -> f64 {
+    if position_secs.is_finite() {
+        position_secs.clamp(0.0, 86_400.0 * 365.0)
+    } else {
+        0.0
+    }
 }
 
 pub fn load_last_session(path: &Path) -> Option<LastSessionSnapshot> {
@@ -624,8 +636,8 @@ mod tests {
     use super::{
         FetchCache, MAX_CACHED_COLLECTIONS, MAX_CACHED_SEARCHES, NextTrackPrefetchState,
         PREFETCH_STREAM_TTL, PlaybackGeneration, PrefetchedTrack, apply_last_session,
-        build_last_session_snapshot, load_last_session, sanitize_artwork_url,
-        select_prefetch_candidate,
+        build_last_session_snapshot, load_last_session, safe_smtc_duration_secs,
+        sanitize_artwork_url, select_prefetch_candidate,
     };
     use crate::config::{CodecPreference, QualityPreference};
     use crate::models::{
@@ -1443,5 +1455,28 @@ mod tests {
             )
             .expect("attempt should start again after clear()");
         assert_eq!(ep2, ep1 + 1);
+    }
+
+    #[test]
+    fn safe_smtc_duration_secs_clamps_and_rejects_non_finite() {
+        assert_eq!(safe_smtc_duration_secs(f64::NAN), 0.0);
+        assert_eq!(safe_smtc_duration_secs(f64::INFINITY), 0.0);
+        assert_eq!(safe_smtc_duration_secs(f64::NEG_INFINITY), 0.0);
+        assert_eq!(safe_smtc_duration_secs(-12.5), 0.0);
+        assert_eq!(safe_smtc_duration_secs(42.5), 42.5);
+        assert_eq!(safe_smtc_duration_secs(1e12), 86_400.0 * 365.0);
+
+        // Must never panic when passed to Duration::from_secs_f64
+        for input in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -5.0,
+            1e20,
+            123.4,
+        ] {
+            let dur = std::time::Duration::from_secs_f64(safe_smtc_duration_secs(input));
+            assert!(dur.as_secs_f64().is_finite());
+        }
     }
 }

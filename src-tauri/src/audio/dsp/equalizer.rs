@@ -15,7 +15,11 @@ pub struct EqualizerDsp {
 
 impl EqualizerDsp {
     pub fn new(sample_rate: f64, cfg: &EqualizerConfig) -> Self {
-        let sr = sample_rate.max(8000.0);
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8000.0)
+        } else {
+            48_000.0
+        };
         let smooth_alpha = 1.0 - (-1.0 / (0.015 * sr)).exp();
         let mut dsp = Self {
             sample_rate: sr,
@@ -46,17 +50,26 @@ impl EqualizerDsp {
         let mut max_boost_db = 0.0_f64;
         for (i, filter) in self.bands.iter_mut().enumerate() {
             if let Some(band) = cfg.bands.get(i) {
-                let g = band.gain_db as f64;
-                if g > max_boost_db {
+                let g = if band.gain_db.is_finite() {
+                    band.gain_db as f64
+                } else {
+                    0.0
+                };
+                let freq_hz = if band.freq_hz.is_finite() {
+                    band.freq_hz as f64
+                } else {
+                    f64::NAN
+                };
+                let q_factor = if band.q_factor.is_finite() {
+                    band.q_factor as f64
+                } else {
+                    f64::NAN
+                };
+                let coeffs =
+                    BiquadCoeffs::design(band.filter_type, self.sample_rate, freq_hz, q_factor, g);
+                if !coeffs.is_identity() && g > max_boost_db {
                     max_boost_db = g;
                 }
-                let coeffs = BiquadCoeffs::design(
-                    band.filter_type,
-                    self.sample_rate,
-                    band.freq_hz as f64,
-                    band.q_factor as f64,
-                    g,
-                );
                 filter.set_target(coeffs);
             } else {
                 filter.set_target(BiquadCoeffs::identity());
@@ -72,11 +85,31 @@ impl EqualizerDsp {
         } else {
             0.0
         };
-        let total_preamp_db = (cfg.preamp_db as f64 + auto_trim).clamp(-18.0, 12.0);
+        let preamp_db = if cfg.preamp_db.is_finite() {
+            cfg.preamp_db as f64
+        } else {
+            0.0
+        };
+        let total_preamp_db = (preamp_db + auto_trim).clamp(-18.0, 12.0);
         self.target_preamp_gain = 10.0_f64.powf(total_preamp_db / 20.0);
         if snap {
             self.current_preamp_gain = self.target_preamp_gain;
         }
+    }
+
+    #[inline]
+    fn is_bands_settled_identity(&self) -> bool {
+        self.bands.iter().all(|b| b.is_settled_identity())
+    }
+
+    #[inline]
+    pub fn is_flat_settled(&self) -> bool {
+        !self.enabled
+            || self.bypass
+            || (self.is_bands_settled_identity()
+                && (self.target_preamp_gain - 1.0).abs() < 1e-6
+                && (self.current_preamp_gain - 1.0).abs() < 1e-6
+                && !self.limiter_enabled)
     }
 
     pub fn reset_state(&mut self) {
@@ -92,14 +125,27 @@ impl EqualizerDsp {
             return (left, right);
         }
 
-        self.current_preamp_gain +=
-            (self.target_preamp_gain - self.current_preamp_gain) * self.smooth_alpha;
+        let safe_left = if left.is_finite() { left as f64 } else { 0.0 };
+        let safe_right = if right.is_finite() { right as f64 } else { 0.0 };
 
-        let mut l = (left as f64) * self.current_preamp_gain;
-        let mut r = (right as f64) * self.current_preamp_gain;
+        let preamp_settled_unity = (self.target_preamp_gain - 1.0).abs() < 1e-6
+            && (self.current_preamp_gain - 1.0).abs() < 1e-6;
+        let (mut l, mut r) = if preamp_settled_unity {
+            self.current_preamp_gain = 1.0;
+            (safe_left, safe_right)
+        } else {
+            self.current_preamp_gain +=
+                (self.target_preamp_gain - self.current_preamp_gain) * self.smooth_alpha;
+            (
+                safe_left * self.current_preamp_gain,
+                safe_right * self.current_preamp_gain,
+            )
+        };
 
-        for filter in &mut self.bands {
-            (l, r) = filter.process_stereo(l, r);
+        if !self.is_bands_settled_identity() {
+            for filter in &mut self.bands {
+                (l, r) = filter.process_stereo(l, r);
+            }
         }
 
         if self.limiter_enabled {
@@ -107,7 +153,17 @@ impl EqualizerDsp {
             r = soft_knee_limit(r);
         }
 
-        (l.clamp(-1.0, 1.0) as f32, r.clamp(-1.0, 1.0) as f32)
+        let out_l = if l.is_finite() {
+            l.clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let out_r = if r.is_finite() {
+            r.clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        (out_l, out_r)
     }
 }
 
@@ -212,5 +268,35 @@ mod tests {
         let (l, r) = eq.process_stereo(0.123456, -0.654321);
         assert_eq!(l, 0.123456);
         assert_eq!(r, -0.654321);
+    }
+
+    #[test]
+    fn non_finite_equalizer_config_produces_finite_bit_transparent_output() {
+        let mut cfg = EqualizerConfig {
+            preamp_db: f32::NAN,
+            auto_preamp: true,
+            limiter_enabled: false,
+            ..Default::default()
+        };
+        cfg.bands[0].gain_db = f32::NAN;
+        cfg.bands[1].gain_db = f32::INFINITY;
+        cfg.bands[2].freq_hz = f32::NAN;
+        cfg.bands[2].gain_db = 6.0;
+        cfg.bands[3].q_factor = f32::NEG_INFINITY;
+        cfg.bands[3].gain_db = 6.0;
+
+        let mut eq = EqualizerDsp::new(48_000.0, &cfg);
+        assert!(eq.is_flat_settled());
+        let (l, r) = eq.process_stereo(0.3125, -0.625);
+        assert_eq!(l, 0.3125);
+        assert_eq!(r, -0.625);
+
+        // Also test non-snap apply_config with non-finite preamp_db
+        cfg.preamp_db = f32::INFINITY;
+        eq.apply_config(&cfg, false);
+        let (l2, r2) = eq.process_stereo(0.25, -0.75);
+        assert!(l2.is_finite() && r2.is_finite());
+        assert_eq!(l2, 0.25);
+        assert_eq!(r2, -0.75);
     }
 }

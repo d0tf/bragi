@@ -62,8 +62,22 @@ fn seeked_timestamp_to_secs(
         .unwrap_or_else(|| fallback_secs.max(0.0))
 }
 
-fn should_emit_track_ended(eof_reached: bool, ended_emitted: bool, queued_samples: usize) -> bool {
-    eof_reached && !ended_emitted && queued_samples < 64
+fn should_emit_track_ended(
+    is_playing: bool,
+    eof_reached: bool,
+    ended_emitted: bool,
+    queued_samples: usize,
+) -> bool {
+    is_playing && eof_reached && !ended_emitted && queued_samples < 64
+}
+
+#[inline]
+fn apply_play_without_rewind(active: &Option<ActiveDecoder>, pipe: &SharedAudioPipe) {
+    if active.is_some() {
+        pipe.is_playing.store(true, Ordering::Relaxed);
+    } else {
+        pipe.is_playing.store(false, Ordering::Relaxed);
+    }
 }
 
 const MAX_CONSECUTIVE_IO_ERRORS: u32 = 3;
@@ -1026,6 +1040,8 @@ fn run_audio_thread(
     let mut ignored_sponsor_uuids: HashSet<String> = HashSet::new();
     let mut last_tick = std::time::Instant::now();
     let mut scratch_interleaved: Vec<f32> = Vec::with_capacity(8192);
+    let mut scratch_stereo: Vec<f32> = Vec::with_capacity(8192);
+    let mut pending_cmd: Option<AudioCommand> = None;
 
     loop {
         // 0. Drop any active decoder whose playback generation has already been superseded
@@ -1041,10 +1057,14 @@ fn run_audio_thread(
 
         // 1. Drain pending commands
         loop {
-            let cmd = match cmd_rx.try_recv() {
-                Ok(cmd) => cmd,
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
+            let cmd = if let Some(cmd) = pending_cmd.take() {
+                cmd
+            } else {
+                match cmd_rx.try_recv() {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
             };
             match cmd {
                 AudioCommand::Load {
@@ -1178,7 +1198,7 @@ fn run_audio_thread(
                             }
                         }
                     } else {
-                        pipe.is_playing.store(true, Ordering::Relaxed);
+                        apply_play_without_rewind(&active, &pipe);
                     }
                 }
                 AudioCommand::Pause => {
@@ -1497,10 +1517,10 @@ fn run_audio_thread(
                         Ok(Some(packet)) => {
                             if !is_generation_current(&latest_generation, dec.generation) {
                                 stale_active = true;
-                            } else {
-                                dec.consecutive_errors = 0;
-                                if packet.track_id == dec.track_id {
-                                    if let Ok(audio_buf) = dec.decoder.decode(&packet) {
+                            } else if packet.track_id == dec.track_id {
+                                match dec.decoder.decode(&packet) {
+                                    Ok(audio_buf) => {
+                                        dec.consecutive_errors = 0;
                                         if !is_generation_current(
                                             &latest_generation,
                                             dec.generation,
@@ -1511,23 +1531,45 @@ fn run_audio_thread(
                                             audio_buf
                                                 .copy_to_vec_interleaved(&mut scratch_interleaved);
                                             if !scratch_interleaved.is_empty() {
-                                                let stereo = convert_and_resample_to_stereo(
-                                                    &scratch_interleaved,
-                                                    dec.src_channels,
-                                                    dec.src_rate,
-                                                    pipe.output_sample_rate
-                                                        .load(Ordering::Relaxed)
-                                                        .max(1),
-                                                );
+                                                let out_rate = pipe
+                                                    .output_sample_rate
+                                                    .load(Ordering::Relaxed)
+                                                    .max(1);
                                                 if is_generation_current(
                                                     &latest_generation,
                                                     dec.generation,
                                                 ) {
-                                                    pipe.pcm_queue.lock().extend(stereo);
+                                                    if dec.src_channels == 2
+                                                        && dec.src_rate == out_rate
+                                                    {
+                                                        pipe.pcm_queue.lock().extend(
+                                                            scratch_interleaved.iter().copied(),
+                                                        );
+                                                    } else {
+                                                        convert_and_resample_to_stereo_into(
+                                                            &scratch_interleaved,
+                                                            dec.src_channels,
+                                                            dec.src_rate,
+                                                            out_rate,
+                                                            &mut scratch_stereo,
+                                                        );
+                                                        pipe.pcm_queue
+                                                            .lock()
+                                                            .extend(scratch_stereo.iter().copied());
+                                                    }
                                                 } else {
                                                     stale_active = true;
                                                 }
                                             }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        dec.consecutive_errors += 1;
+                                        if should_abort_on_error(false, dec.consecutive_errors) {
+                                            abort_error = Some((
+                                                dec.generation,
+                                                format!("Audio decode failed: {e}"),
+                                            ));
                                         }
                                     }
                                 }
@@ -1584,6 +1626,7 @@ fn run_audio_thread(
                         if !stale_active
                             && pending_sponsor_skip.is_none()
                             && should_emit_track_ended(
+                                pipe.is_playing.load(Ordering::Relaxed),
                                 dec.eof_reached,
                                 dec.ended_emitted,
                                 pipe.pcm_queue.lock().len(),
@@ -1710,7 +1753,23 @@ fn run_audio_thread(
             continue;
         }
 
-        thread::sleep(Duration::from_millis(8));
+        let needs_active_loop = (active.is_some()
+            && !active.as_ref().is_some_and(|d| d.ended_emitted)
+            && (pipe.is_playing.load(Ordering::Relaxed)
+                || (!active.as_ref().is_some_and(|d| d.eof_reached)
+                    && pipe.pcm_queue.lock().len() < MAX_PCM_BUFFER_SAMPLES / 2)))
+            || (output_stream.is_none() && recovery.can_attempt_at(Instant::now()))
+            || stream_error_flag.load(Ordering::Acquire);
+        let wait_dur = if needs_active_loop {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(250)
+        };
+        match cmd_rx.recv_timeout(wait_dur) {
+            Ok(cmd) => pending_cmd = Some(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -1724,42 +1783,49 @@ fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
         + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
 }
 
+#[inline]
+fn sample_stereo_frame(input: &[f32], ch: usize, frame_idx: usize) -> (f32, f32) {
+    let base = frame_idx * ch;
+    let l = input[base];
+    let r = if ch >= 2 { input[base + 1] } else { l };
+    (l, r)
+}
+
 /// Convert arbitrary channel layout to interleaved stereo f32 and resample via
-/// 4-tap Catmull-Rom cubic interpolation if sample rates differ.
-fn convert_and_resample_to_stereo(
+/// 4-tap Catmull-Rom cubic interpolation if sample rates differ, writing into `out`.
+fn convert_and_resample_to_stereo_into(
     input: &[f32],
     src_channels: usize,
     src_rate: u32,
     dst_rate: u32,
-) -> Vec<f32> {
+    out: &mut Vec<f32>,
+) {
+    out.clear();
     let ch = src_channels.max(1);
     let src_frames = input.len() / ch;
     if src_frames == 0 {
-        return Vec::new();
+        return;
     }
 
     // Fast path: already stereo at matching sample rate (most 48kHz Opus streams on Windows WASAPI)
     if ch == 2 && src_rate == dst_rate {
-        return input.to_vec();
-    }
-
-    // First normalize to stereo frames
-    let mut stereo = Vec::with_capacity(src_frames * 2);
-    for f in 0..src_frames {
-        let base = f * ch;
-        let l = input[base];
-        let r = if ch >= 2 { input[base + 1] } else { l };
-        stereo.push(l);
-        stereo.push(r);
+        out.extend_from_slice(input);
+        return;
     }
 
     if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 {
-        return stereo;
+        out.reserve(src_frames * 2);
+        for f in 0..src_frames {
+            let (l, r) = sample_stereo_frame(input, ch, f);
+            out.push(l);
+            out.push(r);
+        }
+        return;
     }
 
     let ratio = src_rate as f64 / dst_rate as f64;
     let dst_frames = ((src_frames as f64) / ratio).ceil() as usize;
-    let mut out = Vec::with_capacity(dst_frames * 2);
+    out.reserve(dst_frames * 2);
     let last = src_frames.saturating_sub(1);
 
     for i in 0..dst_frames {
@@ -1772,25 +1838,26 @@ fn convert_and_resample_to_stereo(
         let i2 = (idx + 1).min(last);
         let i3 = (idx + 2).min(last);
 
-        let l = catmull_rom(
-            stereo[i0 * 2],
-            stereo[i1 * 2],
-            stereo[i2 * 2],
-            stereo[i3 * 2],
-            frac,
-        );
-        let r = catmull_rom(
-            stereo[i0 * 2 + 1],
-            stereo[i1 * 2 + 1],
-            stereo[i2 * 2 + 1],
-            stereo[i3 * 2 + 1],
-            frac,
-        );
+        let (l0, r0) = sample_stereo_frame(input, ch, i0);
+        let (l1, r1) = sample_stereo_frame(input, ch, i1);
+        let (l2, r2) = sample_stereo_frame(input, ch, i2);
+        let (l3, r3) = sample_stereo_frame(input, ch, i3);
 
-        out.push(l);
-        out.push(r);
+        out.push(catmull_rom(l0, l1, l2, l3, frac));
+        out.push(catmull_rom(r0, r1, r2, r3, frac));
     }
+}
 
+/// Convert arbitrary channel layout to interleaved stereo f32 and resample via
+/// 4-tap Catmull-Rom cubic interpolation if sample rates differ.
+fn convert_and_resample_to_stereo(
+    input: &[f32],
+    src_channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<f32> {
+    let mut out = Vec::new();
+    convert_and_resample_to_stereo_into(input, src_channels, src_rate, dst_rate, &mut out);
     out
 }
 
@@ -1822,18 +1889,39 @@ mod tests {
     #[test]
     fn track_ended_emits_only_once_until_rewound() {
         // Still decoding / not at EOF
-        assert!(!should_emit_track_ended(false, false, 0));
-        // At EOF, but buffered PCM samples have not yet drained below threshold
-        assert!(!should_emit_track_ended(true, false, 64));
-        assert!(!should_emit_track_ended(true, false, 128));
-        // At EOF and queue drained below threshold -> emit TrackEnded once
-        assert!(should_emit_track_ended(true, false, 63));
-        assert!(should_emit_track_ended(true, false, 0));
+        assert!(!should_emit_track_ended(true, false, false, 0));
+        // At EOF while paused -> NEVER emit TrackEnded (BUG-02)
+        assert!(!should_emit_track_ended(false, true, false, 0));
+        assert!(!should_emit_track_ended(false, true, false, 63));
+        // At EOF while playing, but buffered PCM samples have not yet drained below threshold
+        assert!(!should_emit_track_ended(true, true, false, 64));
+        assert!(!should_emit_track_ended(true, true, false, 128));
+        // At EOF while playing and queue drained below threshold -> emit TrackEnded once
+        assert!(should_emit_track_ended(true, true, false, 63));
+        assert!(should_emit_track_ended(true, true, false, 0));
         // Already emitted -> stay silent while parked at EOF
-        assert!(!should_emit_track_ended(true, true, 0));
+        assert!(!should_emit_track_ended(true, true, true, 0));
         // After rewind (ended_emitted=false, eof_reached=false) and reaching EOF again
-        assert!(!should_emit_track_ended(false, false, 0));
-        assert!(should_emit_track_ended(true, false, 0));
+        assert!(!should_emit_track_ended(true, false, false, 0));
+        assert!(should_emit_track_ended(true, true, false, 0));
+    }
+
+    #[test]
+    fn play_without_active_decoder_leaves_is_playing_false() {
+        let pipe = SharedAudioPipe {
+            pcm_queue: Mutex::new(VecDeque::new()),
+            eq: Mutex::new(EqualizerDsp::new(48_000.0, &EqualizerConfig::default())),
+            is_playing: AtomicBool::new(false),
+            target_gain_bits: AtomicU64::new(1.0_f64.to_bits()),
+            samples_played: AtomicU64::new(0),
+            output_sample_rate: AtomicU32::new(48_000),
+        };
+        let active: Option<ActiveDecoder> = None;
+        apply_play_without_rewind(&active, &pipe);
+        assert!(
+            !pipe.is_playing.load(Ordering::Relaxed),
+            "AudioCommand::Play with no active decoder must leave is_playing false"
+        );
     }
 
     #[test]
