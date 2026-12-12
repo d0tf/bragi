@@ -9,7 +9,7 @@ use crate::ytm::parsers::{
 };
 use crate::ytm::{
     YTM_BROWSE_URL, YTM_LIKE_URL, YTM_REMOVE_LIKE_URL, best_json_thumbnail,
-    extract_artist_id_from_runs, is_valid_youtube_id,
+    extract_artist_id_from_runs, extract_music_thumbnail, is_valid_youtube_id,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -324,10 +324,7 @@ pub(super) fn parse_web_remix_home_shelves(json: &Value) -> Result<Vec<HomeShelf
                     })
                     .unwrap_or_default();
                 let sub_artist_id = extract_artist_id_from_runs(sub_runs.map(Vec::as_slice));
-                let thumb = best_json_thumbnail(
-                    card.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
-                        .unwrap_or(&Value::Null),
-                );
+                let thumb = extract_music_thumbnail(card);
 
                 if let Some(vid) = card
                     .pointer("/navigationEndpoint/watchEndpoint/videoId")
@@ -402,10 +399,7 @@ pub(super) fn parse_web_remix_home_shelves(json: &Value) -> Result<Vec<HomeShelf
                     .unwrap_or_default();
                 let clean_sub = clean_ytm_track_subtitle(&raw_sub);
                 let row_artist_id = extract_artist_id_from_runs(sub_runs.map(Vec::as_slice));
-                let thumb = best_json_thumbnail(
-                    row.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-                        .unwrap_or(&Value::Null),
-                );
+                let thumb = extract_music_thumbnail(row);
 
                 if !item_title.is_empty() {
                     items.push(ShelfItem {

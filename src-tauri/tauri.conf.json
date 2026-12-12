@@ -30,7 +30,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com; media-src 'self' http://bragi-media.localhost https://bragi-media.localhost bragi-media:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://*.ytimg.com https://*.ggpht.com https://*.googleusercontent.com https://music.youtube.com/image/ https://www.gstatic.com/youtube/ https://www.gstatic.com/music/ https://www.youtube.com/img/music/; media-src 'self' http://bragi-media.localhost https://bragi-media.localhost bragi-media:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
     }
   },
   "plugins": {

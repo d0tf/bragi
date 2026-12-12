@@ -218,7 +218,20 @@ export function isAllowedArtworkUrl(raw: string | null | undefined): boolean {
   if (parsed.port) return false;
 
   const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-  return isGoogleArtworkHost(host) || host === 'ytimg.com' || host.endsWith('.ytimg.com');
+  const path = parsed.pathname;
+  if (isGoogleArtworkHost(host) || host === 'ytimg.com' || host.endsWith('.ytimg.com')) {
+    return true;
+  }
+  if (host === 'music.youtube.com' && path.startsWith('/image/')) {
+    return true;
+  }
+  if (host === 'www.gstatic.com' && (path.startsWith('/youtube/') || path.startsWith('/music/'))) {
+    return true;
+  }
+  if (host === 'www.youtube.com' && path.startsWith('/img/music/')) {
+    return true;
+  }
+  return false;
 }
 
 /**

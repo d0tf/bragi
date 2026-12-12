@@ -3,8 +3,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    best_json_thumbnail, extract_artist_id_from_runs, extract_text, is_valid_youtube_id,
-    parse_duration_text,
+    best_json_thumbnail, extract_artist_id_from_runs, extract_music_thumbnail, extract_text,
+    is_valid_youtube_id, parse_duration_text,
 };
 
 /// Recursively extract track tiles (`tileRenderer`, `gridVideoRenderer`, `playlistVideoRenderer`, `videoRenderer`)
@@ -796,10 +796,7 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
         }
     }
 
-    let thumb = best_json_thumbnail(
-        row.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-            .unwrap_or(&Value::Null),
-    );
+    let thumb = extract_music_thumbnail(row);
 
     Some(TrackItem {
         video_id: video_id.to_string(),
@@ -895,12 +892,7 @@ fn extract_web_remix_playlists_inner(
                                 .collect::<String>()
                         })
                         .unwrap_or_else(|| "Playlist".into());
-                    let thumb = best_json_thumbnail(
-                        card.pointer(
-                            "/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
-                        )
-                        .unwrap_or(&Value::Null),
-                    );
+                    let thumb = extract_music_thumbnail(card);
                     if !title.is_empty() && seen.insert(clean_id.to_string()) {
                         out.push(ShelfItem {
                             id: clean_id.to_string(),

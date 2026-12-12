@@ -174,6 +174,17 @@ pub fn is_allowed_artwork_host(host: &str) -> bool {
         || lower.ends_with(".ytimg.com")
 }
 
+fn is_allowed_artwork_url_parts(host: &str, path: &str) -> bool {
+    if is_allowed_artwork_host(host) {
+        return true;
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    (lower == "music.youtube.com" && path.starts_with("/image/"))
+        || (lower == "www.gstatic.com"
+            && (path.starts_with("/youtube/") || path.starts_with("/music/")))
+        || (lower == "www.youtube.com" && path.starts_with("/img/music/"))
+}
+
 pub fn sanitize_artwork_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -195,7 +206,12 @@ pub fn sanitize_artwork_url(raw: &str) -> Option<String> {
     let Some(url::Host::Domain(domain)) = parsed.host() else {
         return None;
     };
-    if !is_allowed_artwork_host(domain) {
+    if !is_allowed_artwork_url_parts(domain, parsed.path()) {
+        tracing::debug!(
+            host = %domain,
+            path = %parsed.path(),
+            "Rejected non-allowlisted artwork URL"
+        );
         return None;
     }
     Some(parsed.into())
@@ -208,18 +224,46 @@ pub fn normalize_thumbnail_url(url: &str) -> String {
 fn best_thumbnail(thumbs: &[Thumbnail]) -> String {
     thumbs
         .iter()
-        .max_by_key(|t| t.width)
-        .map(|t| normalize_thumbnail_url(&t.url))
+        .enumerate()
+        .filter_map(|(idx, t)| sanitize_artwork_url(&t.url).map(|url| (t.width, idx, url)))
+        .max_by_key(|(width, idx, _)| (*width, *idx))
+        .map(|(_, _, url)| url)
         .unwrap_or_default()
 }
 
 fn best_json_thumbnail(val: &Value) -> String {
     val.as_array()
-        .and_then(|arr| arr.last())
-        .and_then(|t| t.get("url"))
-        .and_then(|u| u.as_str())
-        .map(normalize_thumbnail_url)
+        .and_then(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(idx, t)| {
+                    let raw = t.get("url").and_then(|u| u.as_str())?;
+                    let width = t.get("width").and_then(|w| w.as_u64()).unwrap_or(0);
+                    sanitize_artwork_url(raw).map(|url| (width, idx, url))
+                })
+                .max_by_key(|(width, idx, _)| (*width, *idx))
+                .map(|(_, _, url)| url)
+        })
         .unwrap_or_default()
+}
+
+pub(super) fn extract_music_thumbnail(node: &Value) -> String {
+    const POINTERS: &[&str] = &[
+        "/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+        "/thumbnailRenderer/croppedSquareThumbnailRenderer/thumbnail/thumbnails",
+        "/thumbnailRenderer/musicAnimatedThumbnailRenderer/backupRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+        "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+        "/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails",
+    ];
+    for ptr in POINTERS {
+        if let Some(arr) = node.pointer(ptr) {
+            let url = best_json_thumbnail(arr);
+            if !url.is_empty() {
+                return url;
+            }
+        }
+    }
+    String::new()
 }
 
 fn extract_text(val: Option<&Value>) -> String {
@@ -445,6 +489,26 @@ mod tests {
             sanitize_artwork_url("  //yt3.ggpht.com/avatar.jpg  ").as_deref(),
             Some("https://yt3.ggpht.com/avatar.jpg")
         );
+        assert_eq!(
+            sanitize_artwork_url("https://music.youtube.com/image/mixart?r=ENgEGNgE").as_deref(),
+            Some("https://music.youtube.com/image/mixart?r=ENgEGNgE")
+        );
+        assert_eq!(
+            sanitize_artwork_url(
+                "https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-music-@576.png"
+            )
+            .as_deref(),
+            Some("https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-music-@576.png")
+        );
+        assert_eq!(
+            sanitize_artwork_url(
+                "https://www.youtube.com/img/music/tastebuilder/shelf_thumbnail/v6/ID_248_X_76.png"
+            )
+            .as_deref(),
+            Some(
+                "https://www.youtube.com/img/music/tastebuilder/shelf_thumbnail/v6/ID_248_X_76.png"
+            )
+        );
 
         for rejected in [
             "",
@@ -459,6 +523,11 @@ mod tests {
             "https://127.0.0.1/a.jpg",
             "https://i.ytimg.com/a\n.jpg",
             "https://i.ytimg.com/a\x00.jpg",
+            "https://music.youtube.com/youtubei/v1/browse",
+            "https://music.youtube.com/image/../logout",
+            "https://www.gstatic.com/accounts/ui/logo.png",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "http://music.youtube.com/image/mixart?r=abc",
         ] {
             assert_eq!(
                 sanitize_artwork_url(rejected),
@@ -466,6 +535,27 @@ mod tests {
                 "expected rejection for {rejected}"
             );
         }
+    }
+
+    #[test]
+    fn extract_music_thumbnail_supports_mixart_and_alternate_renderers() {
+        let mix_card = serde_json::json!({
+            "thumbnailRenderer": {
+                "croppedSquareThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [
+                            { "url": "https://music.youtube.com/image/mixart?r=small", "width": 226 },
+                            { "url": "https://music.youtube.com/image/mixart?r=large", "width": 544 },
+                            { "url": "https://evil.example/bad.jpg", "width": 999 }
+                        ]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_music_thumbnail(&mix_card),
+            "https://music.youtube.com/image/mixart?r=large"
+        );
     }
 
     #[test]

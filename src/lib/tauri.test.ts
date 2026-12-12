@@ -29,7 +29,24 @@ describe('artwork & formatting helpers', () => {
     expect(isAllowedArtworkUrl('https://lh3.googleusercontent.com/abc=s120')).toBe(true);
     expect(isAllowedArtworkUrl('https://yt3.ggpht.com/xyz=s226')).toBe(true);
     expect(isAllowedArtworkUrl('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')).toBe(true);
+    expect(isAllowedArtworkUrl('https://music.youtube.com/image/mixart?r=ENgEGNgE')).toBe(true);
+    expect(
+      isAllowedArtworkUrl(
+        'https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-music-@576.png',
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedArtworkUrl(
+        'https://www.youtube.com/img/music/tastebuilder/shelf_thumbnail/v6/ID_248_X_76.png',
+      ),
+    ).toBe(true);
     expect(isAllowedArtworkUrl('/assets/cover.png')).toBe(true);
+
+    expect(isAllowedArtworkUrl('https://music.youtube.com/youtubei/v1/browse')).toBe(false);
+    expect(isAllowedArtworkUrl('https://music.youtube.com/image/../logout')).toBe(false);
+    expect(isAllowedArtworkUrl('https://www.gstatic.com/accounts/ui/logo.png')).toBe(false);
+    expect(isAllowedArtworkUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ')).toBe(false);
+    expect(isAllowedArtworkUrl('http://music.youtube.com/image/mixart?r=ENgEGNgE')).toBe(false);
 
     expect(isAllowedArtworkUrl('//evil.com/a.jpg')).toBe(false);
     expect(isAllowedArtworkUrl('/\\evil.com/a.jpg')).toBe(false);
@@ -57,6 +74,15 @@ describe('artwork & formatting helpers', () => {
     expect(upgradeArtworkUrl('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg', 1200)).toBe(
       'https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg',
     );
+    expect(upgradeArtworkUrl('https://music.youtube.com/image/mixart?r=ENgEGNgE', 600)).toBe(
+      'https://music.youtube.com/image/mixart?r=ENgEGNgE',
+    );
+    expect(
+      upgradeArtworkUrl(
+        'https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-music-@576.png',
+        600,
+      ),
+    ).toBe('https://www.gstatic.com/youtube/media/ytm/images/pbg/liked-music-@576.png');
     expect(upgradeArtworkUrl('/assets/cover.png', 1200)).toBe('/assets/cover.png');
     expect(upgradeArtworkUrl('', 1200)).toBe('');
 
