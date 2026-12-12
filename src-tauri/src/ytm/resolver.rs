@@ -549,16 +549,12 @@ pub async fn resolve_audio_streams(
     }
 
     // Tier 6: Optional yt-dlp fallback
-    if quality_cfg.yt_dlp_fallback {
-        if let Ok(mut fallback_streams) =
-            resolve_via_yt_dlp(video_id, &quality_cfg.yt_dlp_path).await
-        {
-            fallback_streams.sort_by_key(|a| std::cmp::Reverse(a.info.bitrate_kbps));
-            let available_infos: Vec<AudioStreamInfo> =
-                fallback_streams.iter().map(|c| c.info.clone()).collect();
-            if let Some(chosen) = pick_preferred_stream(&fallback_streams, quality_cfg) {
-                return Ok((chosen, available_infos));
-            }
+    if let Ok(mut fallback_streams) = resolve_via_yt_dlp(video_id, &quality_cfg.yt_dlp_path).await {
+        fallback_streams.sort_by_key(|a| std::cmp::Reverse(a.info.bitrate_kbps));
+        let available_infos: Vec<AudioStreamInfo> =
+            fallback_streams.iter().map(|c| c.info.clone()).collect();
+        if let Some(chosen) = pick_preferred_stream(&fallback_streams, quality_cfg) {
+            return Ok((chosen, available_infos));
         }
     }
 

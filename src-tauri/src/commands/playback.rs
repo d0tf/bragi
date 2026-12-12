@@ -97,6 +97,25 @@ pub(crate) fn apply_stop_state(ps: &mut PlayerStateSnapshot) {
     ps.position_secs = 0.0;
 }
 
+pub(crate) fn apply_smtc_set_position(ps: &mut PlayerStateSnapshot, secs: f64) -> f64 {
+    let clamped = if secs.is_finite() {
+        secs.clamp(0.0, ps.duration_secs.max(0.0))
+    } else {
+        0.0
+    };
+    ps.position_secs = clamped;
+    clamped
+}
+
+pub(crate) fn apply_smtc_seek_delta(ps: &mut PlayerStateSnapshot, delta_secs: f64) -> f64 {
+    let next = if delta_secs.is_finite() {
+        ps.position_secs + delta_secs
+    } else {
+        ps.position_secs
+    };
+    apply_smtc_set_position(ps, next)
+}
+
 fn apply_seek_state(
     ps: &mut PlayerStateSnapshot,
     seconds: f64,
@@ -462,7 +481,6 @@ pub(crate) fn maybe_spawn_next_track_prefetch(
             let cfg = st.config.lock();
             cfg.quality_changer.preference == quality_cfg.preference
                 && cfg.quality_changer.codec_preference == quality_cfg.codec_preference
-                && cfg.quality_changer.yt_dlp_fallback == quality_cfg.yt_dlp_fallback
                 && cfg.quality_changer.yt_dlp_path == quality_cfg.yt_dlp_path
                 && st.sponsorblock_seq.load(Ordering::SeqCst) == sb_seq
                 && sponsorblock_config_matches(&cfg.sponsorblock, &sb_cfg)
@@ -555,6 +573,129 @@ fn spawn_opportunistic_sponsorblock(
     });
 }
 
+struct AudioLoadParams {
+    generation: u64,
+    stream: ResolvedAudioStream,
+    local_path: Option<PathBuf>,
+    start_secs: f64,
+    auto_play: bool,
+    segments: Vec<SponsorSegment>,
+}
+
+fn dispatch_audio_load(state: &SharedAppState, params: AudioLoadParams) {
+    state.set_has_loaded_stream(true);
+    state.audio.send(AudioCommand::SetSponsorSegments {
+        generation: params.generation,
+        segments: params.segments,
+    });
+    state.audio.send(AudioCommand::Load {
+        generation: params.generation,
+        stream: params.stream,
+        local_path: params.local_path,
+        start_secs: params.start_secs,
+        auto_play: params.auto_play,
+    });
+}
+
+struct ResolvedTrackDispatch {
+    generation: u64,
+    track: TrackItem,
+    chosen: ResolvedAudioStream,
+    local_path: Option<PathBuf>,
+    start_secs: f64,
+    duration_secs: f64,
+    effective_segments: Vec<SponsorSegment>,
+    needs_sb_refresh: Option<(SponsorBlockConfig, DoNotTrackConfig, u64)>,
+    sponsorblock_resolved: bool,
+    sb_cfg: SponsorBlockConfig,
+    dnt_cfg: DoNotTrackConfig,
+    sb_seq: u64,
+    quality_cfg: QualityChangerConfig,
+    cache_enabled: bool,
+    snap: PlayerStateSnapshot,
+}
+
+fn load_resolved_track(app: &AppHandle, state: &SharedAppState, req: ResolvedTrackDispatch) {
+    let is_cache_hit = req.local_path.is_some();
+    dispatch_audio_load(
+        state,
+        AudioLoadParams {
+            generation: req.generation,
+            stream: req.chosen.clone(),
+            local_path: req.local_path,
+            start_secs: req.start_secs,
+            auto_play: true,
+            segments: req.effective_segments,
+        },
+    );
+
+    if let Some((fresh_sb, fresh_dnt, fresh_sb_seq)) = req.needs_sb_refresh {
+        spawn_opportunistic_sponsorblock(
+            app.clone(),
+            state.clone(),
+            req.track.video_id.clone(),
+            req.generation,
+            fresh_sb,
+            fresh_dnt,
+            fresh_sb_seq,
+        );
+    } else if is_cache_hit {
+        if !req.sponsorblock_resolved {
+            spawn_opportunistic_sponsorblock(
+                app.clone(),
+                state.clone(),
+                req.track.video_id.clone(),
+                req.generation,
+                req.sb_cfg,
+                req.dnt_cfg,
+                req.sb_seq,
+            );
+        }
+    } else if req.cache_enabled {
+        spawn_background_cache_download(
+            state,
+            req.track.video_id.clone(),
+            req.chosen,
+            req.quality_cfg,
+        );
+    }
+
+    // Promote Bragi as the active Windows SMTC media session so hardware media keys route here
+    state.update_smtc_metadata(&req.track);
+    state.update_smtc_playback(true, req.start_secs);
+    state
+        .discord
+        .update_track(req.track, true, req.start_secs, req.duration_secs);
+    state.persist_session_async();
+    let _ = app.emit("player:state", req.snap);
+}
+
+fn enrich_track_and_duration(track: &TrackItem, chosen_duration_secs: f64) -> (TrackItem, f64) {
+    let resolved_dur = if chosen_duration_secs > 1.0 {
+        chosen_duration_secs
+    } else {
+        track.duration_secs as f64
+    };
+    let mut enriched_track = track.clone();
+    if enriched_track.duration_secs == 0 && resolved_dur > 1.0 {
+        enriched_track.duration_secs = resolved_dur.round() as u32;
+    }
+    (enriched_track, resolved_dur)
+}
+
+fn clamp_restored_start_secs(start_secs: f64, final_dur: f64) -> f64 {
+    let non_neg = if start_secs.is_finite() {
+        start_secs.max(0.0)
+    } else {
+        0.0
+    };
+    if final_dur > 3.0 && non_neg >= final_dur - 2.0 {
+        0.0
+    } else {
+        non_neg
+    }
+}
+
 #[tauri::command]
 pub fn get_player_state(state: State<'_, SharedAppState>) -> PlayerStateSnapshot {
     state.player_state.lock().clone()
@@ -611,23 +752,14 @@ async fn resolve_and_load_prepared_track(
     }
 
     // Record blocked YouTube web telemetry pings for transparency (native client sends 0 telemetry!)
-    if dnt_cfg.enabled {
-        state.dnt.record_telemetry_blocked(3);
-    }
+    state.dnt.record_telemetry_blocked(3);
 
     match stream_res {
         Ok((chosen, available)) => {
-            let resolved_dur = if chosen.duration_secs > 1.0 {
-                chosen.duration_secs
-            } else {
-                track.duration_secs as f64
-            };
-            let mut enriched_track = track.clone();
-            if enriched_track.duration_secs == 0 && resolved_dur > 1.0 {
-                enriched_track.duration_secs = resolved_dur.round() as u32;
-            }
+            let (enriched_track, resolved_dur) =
+                enrich_track_and_duration(&track, chosen.duration_secs);
 
-            let (effective_segments, needs_sb_refresh) = {
+            let (snap, effective_segments, needs_sb_refresh) = {
                 let mut ps = state.player_state.lock();
                 if !state.is_playback_generation_current(generation) {
                     return Ok(ps.clone());
@@ -669,77 +801,38 @@ async fn resolve_and_load_prepared_track(
                         }
                     }
                 }
-                (effective_segments, needs_refresh)
+                (ps.clone(), effective_segments, needs_refresh)
             };
 
             if !state.is_playback_generation_current(generation) {
                 return Ok(state.player_state.lock().clone());
             }
 
-            if enriched_track.duration_secs > 0 && track.duration_secs == 0 {
-                state.update_smtc_metadata(&enriched_track);
-            }
-
-            // Cache resolved streams for seamless mid-track quality switching
-            let full_list = vec![chosen.clone()];
-            *state.current_streams.lock() = full_list;
-
-            let is_cache_hit = local_path.is_some();
-            state.audio.send(AudioCommand::SetSponsorSegments {
-                generation,
-                segments: effective_segments,
-            });
-            state.audio.send(AudioCommand::Load {
-                generation,
-                stream: chosen.clone(),
-                local_path,
-                start_secs: 0.0,
-                auto_play: true,
-            });
-
-            if let Some((fresh_sb, fresh_dnt, fresh_sb_seq)) = needs_sb_refresh {
-                spawn_opportunistic_sponsorblock(
-                    app.clone(),
-                    state.clone(),
-                    track.video_id.clone(),
+            load_resolved_track(
+                &app,
+                &state,
+                ResolvedTrackDispatch {
                     generation,
-                    fresh_sb,
-                    fresh_dnt,
-                    fresh_sb_seq,
-                );
-            } else if is_cache_hit {
-                if !sponsorblock_resolved {
-                    spawn_opportunistic_sponsorblock(
-                        app.clone(),
-                        state.clone(),
-                        track.video_id.clone(),
-                        generation,
-                        sb_cfg,
-                        dnt_cfg,
-                        sb_seq,
-                    );
-                }
-            } else if cache_enabled {
-                spawn_background_cache_download(
-                    &state,
-                    track.video_id.clone(),
+                    track: enriched_track,
                     chosen,
+                    local_path,
+                    start_secs: 0.0,
+                    duration_secs: resolved_dur,
+                    effective_segments,
+                    needs_sb_refresh,
+                    sponsorblock_resolved,
+                    sb_cfg,
+                    dnt_cfg,
+                    sb_seq,
                     quality_cfg,
-                );
-            }
-
-            // Promote Bragi as the active Windows SMTC media session so hardware media keys route here
-            state.update_smtc_metadata(&enriched_track);
-            state.update_smtc_playback(true, 0.0);
-
-            state
-                .discord
-                .update_track(enriched_track.clone(), true, 0.0, resolved_dur);
+                    cache_enabled,
+                    snap: snap.clone(),
+                },
+            );
 
             // Infinite YouTube Music Auto-Discover Radio:
-            // Whenever 4 or fewer tracks remain in Up Next (and auto-discover is enabled), append related tracks.
-            let auto_discover = state.config.lock().general.auto_discover_radio;
-            let radio_seed = if auto_discover {
+            // Whenever 4 or fewer tracks remain in Up Next, append related tracks.
+            let radio_seed = {
                 let ps = state.player_state.lock();
                 let remaining = ps.queue.len().saturating_sub(ps.queue_index + 1);
                 if remaining <= 4 {
@@ -750,8 +843,6 @@ async fn resolve_and_load_prepared_track(
                 } else {
                     None
                 }
-            } else {
-                None
             };
             if let Some(seed_vid) = radio_seed {
                 let st = state.clone();
@@ -779,9 +870,6 @@ async fn resolve_and_load_prepared_track(
                 });
             }
 
-            let snap = state.player_state.lock().clone();
-            state.persist_session_async();
-            let _ = app.emit("player:state", snap.clone());
             Ok(snap)
         }
         Err(err) => {
@@ -827,7 +915,7 @@ pub(crate) async fn play_track_internal(
         apply_play_track_state(&mut ps, &track, queue, queue_index);
         (generation, ps.clone())
     };
-    state.current_streams.lock().clear();
+    state.set_has_loaded_stream(false);
     state.audio.send(AudioCommand::Stop);
     state.push_recent(track.clone());
     state.update_smtc_metadata(&track);
@@ -1184,8 +1272,7 @@ pub async fn advance_playback_next(
     from_ended: bool,
     expected_generation: Option<u64>,
 ) -> Result<PlayerStateSnapshot, String> {
-    let has_loaded_stream = !state.current_streams.lock().is_empty();
-    let auto_discover = state.config.lock().general.auto_discover_radio;
+    let has_loaded_stream = state.has_loaded_stream();
     let rng_seed = next_shuffle_seed();
 
     let prepared = {
@@ -1195,7 +1282,7 @@ pub async fn advance_playback_next(
             &state.playback_generation,
             from_ended,
             has_loaded_stream,
-            auto_discover,
+            true,
             rng_seed,
             expected_generation,
         ) else {
@@ -1222,7 +1309,7 @@ pub async fn advance_playback_next(
             generation,
             snap,
         } => {
-            state.current_streams.lock().clear();
+            state.set_has_loaded_stream(false);
             state.audio.send(AudioCommand::Stop);
             state.update_smtc_metadata(&track);
             let _ = app.emit("player:state", snap);
@@ -1236,7 +1323,7 @@ pub async fn advance_playback_next(
             resolve_and_load_prepared_track(app, state, track, generation).await
         }
         PreparedNextAction::ExpandRadio { generation, snap } => {
-            state.current_streams.lock().clear();
+            state.set_has_loaded_stream(false);
             state.audio.send(AudioCommand::Stop);
             let _ = app.emit("player:state", snap);
 
@@ -1339,7 +1426,7 @@ pub async fn advance_playback_previous(
     app: AppHandle,
     state: SharedAppState,
 ) -> Result<PlayerStateSnapshot, String> {
-    let has_loaded_stream = !state.current_streams.lock().is_empty();
+    let has_loaded_stream = state.has_loaded_stream();
     let prepared = {
         let mut ps = state.player_state.lock();
         prepare_advance_previous_state(&mut ps, &state.playback_generation)
@@ -1371,7 +1458,7 @@ pub async fn advance_playback_previous(
             generation,
             snap,
         } => {
-            state.current_streams.lock().clear();
+            state.set_has_loaded_stream(false);
             state.audio.send(AudioCommand::Stop);
             state.update_smtc_metadata(&track);
             let _ = app.emit("player:state", snap);
@@ -1558,11 +1645,7 @@ pub async fn resume_restored_track(
             } else {
                 track.duration_secs as f64
             };
-            let clamped_start = if final_dur > 3.0 && start_secs >= final_dur - 2.0 {
-                0.0
-            } else {
-                start_secs
-            };
+            let clamped_start = clamp_restored_start_secs(start_secs, final_dur);
 
             let (snap, effective_segments, needs_sb_refresh) = {
                 let mut ps = state.player_state.lock();
@@ -1602,54 +1685,30 @@ pub async fn resume_restored_track(
                 (ps.clone(), effective_segments, needs_refresh)
             };
 
-            let is_cache_hit = local_path.is_some();
             if !state.is_playback_generation_current(generation) {
                 return;
             }
-            *state.current_streams.lock() = vec![chosen.clone()];
-            state.audio.send(AudioCommand::SetSponsorSegments {
-                generation,
-                segments: effective_segments,
-            });
-            state.audio.send(AudioCommand::Load {
-                generation,
-                stream: chosen.clone(),
-                local_path,
-                start_secs: clamped_start,
-                auto_play: true,
-            });
-            if let Some((fresh_sb, fresh_dnt, fresh_sb_seq)) = needs_sb_refresh {
-                spawn_opportunistic_sponsorblock(
-                    app.clone(),
-                    state.clone(),
-                    track.video_id.clone(),
+            load_resolved_track(
+                &app,
+                &state,
+                ResolvedTrackDispatch {
                     generation,
-                    fresh_sb,
-                    fresh_dnt,
-                    fresh_sb_seq,
-                );
-            } else if is_cache_hit {
-                if !sponsorblock_resolved {
-                    spawn_opportunistic_sponsorblock(
-                        app.clone(),
-                        state.clone(),
-                        track.video_id.clone(),
-                        generation,
-                        sb_cfg,
-                        dnt_cfg,
-                        sb_seq,
-                    );
-                }
-            } else if cache_enabled {
-                spawn_background_cache_download(&state, track.video_id.clone(), chosen, q_cfg);
-            }
-            state.update_smtc_metadata(&track);
-            state.update_smtc_playback(true, clamped_start);
-            state
-                .discord
-                .update_track(track, true, clamped_start, snap.duration_secs);
-            state.persist_session_async();
-            let _ = app.emit("player:state", snap);
+                    track,
+                    chosen,
+                    local_path,
+                    start_secs: clamped_start,
+                    duration_secs: snap.duration_secs,
+                    effective_segments,
+                    needs_sb_refresh,
+                    sponsorblock_resolved,
+                    sb_cfg,
+                    dnt_cfg,
+                    sb_seq,
+                    quality_cfg: q_cfg,
+                    cache_enabled,
+                    snap: snap.clone(),
+                },
+            );
         }
         Err(err) => {
             let snap = {
@@ -1676,9 +1735,11 @@ pub async fn resume_restored_track(
     }
 }
 
-#[tauri::command]
-pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> PlayerControlsPatch {
-    let needs_cold_load = state.current_streams.lock().is_empty();
+pub(crate) fn toggle_play_pause_internal(
+    app: &AppHandle,
+    state: &SharedAppState,
+) -> PlayerControlsPatch {
+    let needs_cold_load = !state.has_loaded_stream();
     let (transition, cold_load_generation, patch) = {
         let mut ps = state.player_state.lock();
         let Some(transition) = apply_toggle_play_pause_state(&mut ps, needs_cold_load) else {
@@ -1697,7 +1758,7 @@ pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> Pl
 
     if let Some(generation) = cold_load_generation {
         let app_h = app.clone();
-        let st = state.inner().clone();
+        let st = state.clone();
         let track = transition.track;
         let start_secs = transition.position_secs.max(0.0);
         tauri::async_runtime::spawn(async move {
@@ -1725,28 +1786,185 @@ pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> Pl
     patch
 }
 
+pub(crate) fn play_internal(app: &AppHandle, state: &SharedAppState) {
+    let needs_cold_load = !state.has_loaded_stream();
+    let (cold_load, patch, pos, track_opt, dur) = {
+        let mut ps = state.player_state.lock();
+        if ps.current_track.is_none() || (ps.is_playing && ps.is_buffering) {
+            return;
+        }
+        ps.is_playing = true;
+        let cold_load = if needs_cold_load {
+            ps.is_buffering = true;
+            ps.error_message = None;
+            let generation = state.next_playback_generation();
+            ps.current_track
+                .clone()
+                .map(|track| (track, ps.position_secs.max(0.0), generation))
+        } else {
+            None
+        };
+        (
+            cold_load,
+            ps.controls_patch(),
+            ps.position_secs,
+            ps.current_track.clone(),
+            ps.duration_secs,
+        )
+    };
+    if let Some((track, start_secs, generation)) = cold_load {
+        let app_h = app.clone();
+        let st = state.clone();
+        tauri::async_runtime::spawn(async move {
+            resume_restored_track(app_h, st, track, start_secs, generation).await;
+        });
+    } else {
+        state.audio.send(AudioCommand::Play);
+        state.update_smtc_playback(true, pos);
+        if let Some(track) = track_opt {
+            state.discord.update_track(track, true, pos, dur);
+        }
+    }
+    let _ = app.emit("player:controls", patch);
+}
+
+pub(crate) fn pause_internal(app: &AppHandle, state: &SharedAppState) {
+    let (patch, pos, track_opt, dur) = {
+        let mut ps = state.player_state.lock();
+        if apply_pause_state(&mut ps) {
+            let _ = state.next_playback_generation();
+        }
+        (
+            ps.controls_patch(),
+            ps.position_secs,
+            ps.current_track.clone(),
+            ps.duration_secs,
+        )
+    };
+    state.audio.send(AudioCommand::Pause);
+    state.update_smtc_playback(false, pos);
+    if let Some(track) = track_opt {
+        state.discord.update_track(track, false, pos, dur);
+    }
+    state.persist_session_async();
+    let _ = app.emit("player:controls", patch);
+}
+
+pub(crate) fn stop_internal(app: &AppHandle, state: &SharedAppState) {
+    let _ = state.next_playback_generation();
+    state.set_has_loaded_stream(false);
+    let patch = {
+        let mut ps = state.player_state.lock();
+        apply_stop_state(&mut ps);
+        ps.controls_patch()
+    };
+    state.audio.send(AudioCommand::Stop);
+    state.update_smtc_stopped();
+    state.discord.clear();
+    state.persist_session_async();
+    let _ = app.emit("player:controls", patch);
+}
+
+struct SeekOutcomeDispatch {
+    clamped: f64,
+    playing: bool,
+    track_opt: Option<TrackItem>,
+    dur: f64,
+    patch: PlayerControlsPatch,
+}
+
+fn finish_seek(
+    app: &AppHandle,
+    state: &SharedAppState,
+    has_loaded_stream: bool,
+    outcome: SeekOutcomeDispatch,
+) -> PlayerControlsPatch {
+    if has_loaded_stream {
+        state.audio.send(AudioCommand::Seek(outcome.clamped));
+    }
+    state.update_smtc_playback(outcome.playing, outcome.clamped);
+    if let Some(track) = outcome.track_opt {
+        state
+            .discord
+            .update_track(track, outcome.playing, outcome.clamped, outcome.dur);
+    }
+    state.persist_session_async();
+    let _ = app.emit("player:controls", outcome.patch.clone());
+    outcome.patch
+}
+
+pub(crate) fn seek_to_internal(
+    app: &AppHandle,
+    state: &SharedAppState,
+    seconds: f64,
+) -> PlayerControlsPatch {
+    let has_loaded_stream = state.has_loaded_stream();
+    let outcome = {
+        let mut ps = state.player_state.lock();
+        let (clamped, playing, track_opt, dur) = apply_seek_state(&mut ps, seconds);
+        SeekOutcomeDispatch {
+            clamped,
+            playing,
+            track_opt,
+            dur,
+            patch: ps.controls_patch(),
+        }
+    };
+    finish_seek(app, state, has_loaded_stream, outcome)
+}
+
+pub(crate) fn seek_to_clamped_internal(
+    app: &AppHandle,
+    state: &SharedAppState,
+    seconds: f64,
+) -> PlayerControlsPatch {
+    let has_loaded_stream = state.has_loaded_stream();
+    let outcome = {
+        let mut ps = state.player_state.lock();
+        let clamped = apply_smtc_set_position(&mut ps, seconds);
+        SeekOutcomeDispatch {
+            clamped,
+            playing: ps.is_playing,
+            track_opt: ps.current_track.clone(),
+            dur: ps.duration_secs,
+            patch: ps.controls_patch(),
+        }
+    };
+    finish_seek(app, state, has_loaded_stream, outcome)
+}
+
+pub(crate) fn seek_delta_internal(
+    app: &AppHandle,
+    state: &SharedAppState,
+    delta_secs: f64,
+) -> PlayerControlsPatch {
+    let has_loaded_stream = state.has_loaded_stream();
+    let outcome = {
+        let mut ps = state.player_state.lock();
+        let clamped = apply_smtc_seek_delta(&mut ps, delta_secs);
+        SeekOutcomeDispatch {
+            clamped,
+            playing: ps.is_playing,
+            track_opt: ps.current_track.clone(),
+            dur: ps.duration_secs,
+            patch: ps.controls_patch(),
+        }
+    };
+    finish_seek(app, state, has_loaded_stream, outcome)
+}
+
+#[tauri::command]
+pub fn toggle_play_pause(app: AppHandle, state: State<'_, SharedAppState>) -> PlayerControlsPatch {
+    toggle_play_pause_internal(&app, state.inner())
+}
+
 #[tauri::command]
 pub fn seek_to(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     seconds: f64,
 ) -> PlayerControlsPatch {
-    let has_loaded_stream = !state.current_streams.lock().is_empty();
-    let (clamped, playing, track_opt, dur, patch) = {
-        let mut ps = state.player_state.lock();
-        let (clamped, playing, track_opt, dur) = apply_seek_state(&mut ps, seconds);
-        (clamped, playing, track_opt, dur, ps.controls_patch())
-    };
-    if has_loaded_stream {
-        state.audio.send(AudioCommand::Seek(clamped));
-    }
-    state.update_smtc_playback(playing, clamped);
-    if let Some(track) = track_opt {
-        state.discord.update_track(track, playing, clamped, dur);
-    }
-    state.persist_session_async();
-    let _ = app.emit("player:controls", patch.clone());
-    patch
+    seek_to_internal(&app, state.inner(), seconds)
 }
 
 #[tauri::command]
@@ -1891,18 +2109,17 @@ pub async fn switch_audio_quality(
                 {
                     return Ok(state.player_state.lock().clone());
                 }
-                *state.current_streams.lock() = vec![chosen.clone()];
-                state.audio.send(AudioCommand::SetSponsorSegments {
-                    generation: next_generation,
-                    segments: sponsor_segments,
-                });
-                state.audio.send(AudioCommand::Load {
-                    generation: next_generation,
-                    stream: chosen.clone(),
-                    local_path: None,
-                    start_secs: live_pos,
-                    auto_play: was_playing,
-                });
+                dispatch_audio_load(
+                    state.inner(),
+                    AudioLoadParams {
+                        generation: next_generation,
+                        stream: chosen.clone(),
+                        local_path: None,
+                        start_secs: live_pos,
+                        auto_play: was_playing,
+                        segments: sponsor_segments,
+                    },
+                );
                 if cache_enabled {
                     spawn_background_cache_download(
                         state.inner(),
@@ -2804,5 +3021,63 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["first000000", "midnew00000", "last0000000", "fresh000000"]
         );
+    }
+
+    #[test]
+    fn enrich_track_and_clamp_restored_start_preserve_load_resolved_track_invariants() {
+        let zero_dur_track = make_track("dQw4w9WgXcQ", 0);
+        let (enriched, resolved_dur) = super::enrich_track_and_duration(&zero_dur_track, 212.6);
+        assert_eq!(enriched.duration_secs, 213);
+        assert!((resolved_dur - 212.6).abs() < 0.001);
+
+        let known_dur_track = make_track("9bZkp7q19f0", 180);
+        let (unchanged, fallback_dur) = super::enrich_track_and_duration(&known_dur_track, 0.5);
+        assert_eq!(unchanged.duration_secs, 180);
+        assert_eq!(fallback_dur, 180.0);
+
+        // Near-EOF restored timestamps reset to 0.0; mid-track and non-finite positions clamp safely.
+        assert_eq!(super::clamp_restored_start_secs(-5.0, 200.0), 0.0);
+        assert_eq!(super::clamp_restored_start_secs(f64::NAN, 200.0), 0.0);
+        assert_eq!(super::clamp_restored_start_secs(42.5, 200.0), 42.5);
+        assert_eq!(super::clamp_restored_start_secs(198.0, 200.0), 0.0);
+        assert_eq!(super::clamp_restored_start_secs(197.9, 200.0), 197.9);
+    }
+
+    #[test]
+    fn stop_and_pause_transitions_with_has_loaded_stream_allow_clean_cold_reload() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let has_loaded_stream = AtomicBool::new(true);
+        let mut ps = PlayerStateSnapshot {
+            current_track: Some(make_track("dQw4w9WgXcQ", 213)),
+            is_playing: true,
+            is_buffering: true,
+            position_secs: 64.5,
+            duration_secs: 213.0,
+            ..Default::default()
+        };
+
+        // Stop clears has_loaded_stream, playing, buffering, and resets position to 0.0.
+        has_loaded_stream.store(false, Ordering::Release);
+        apply_stop_state(&mut ps);
+        assert!(!has_loaded_stream.load(Ordering::Acquire));
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+        assert_eq!(ps.position_secs, 0.0);
+
+        // Next toggle when !has_loaded_stream triggers cold load.
+        let needs_cold_load = !has_loaded_stream.load(Ordering::Acquire);
+        let cold = apply_toggle_play_pause_state(&mut ps, needs_cold_load)
+            .expect("cold reload after stop should transition");
+        assert!(cold.next_playing);
+        assert!(!cold.cancelled_buffering);
+        assert!(ps.is_playing);
+        assert!(ps.is_buffering);
+
+        // Pause while buffering cancels buffering without marking stream loaded.
+        assert!(apply_pause_state(&mut ps));
+        assert!(!ps.is_playing);
+        assert!(!ps.is_buffering);
+        assert!(!has_loaded_stream.load(Ordering::Acquire));
     }
 }

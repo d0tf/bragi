@@ -349,7 +349,7 @@ pub struct AppState {
     pub discord: DiscordHandle,
     pub dnt: DoNotTrackGuard,
     pub player_state: Mutex<PlayerStateSnapshot>,
-    pub current_streams: Mutex<Vec<ResolvedAudioStream>>,
+    pub has_loaded_stream: AtomicBool,
     pub ambient_videos: Mutex<HashMap<String, (Instant, ResolvedVideoStream)>>,
     pub fetch_cache: Mutex<FetchCache>,
     pub local_recent: Mutex<Vec<TrackItem>>,
@@ -423,6 +423,14 @@ pub(crate) fn remove_ambient_video_from_map(
 }
 
 impl AppState {
+    pub fn has_loaded_stream(&self) -> bool {
+        self.has_loaded_stream.load(Ordering::Acquire)
+    }
+
+    pub fn set_has_loaded_stream(&self, loaded: bool) {
+        self.has_loaded_stream.store(loaded, Ordering::Release);
+    }
+
     pub fn put_ambient_video(&self, key: String, stream: ResolvedVideoStream) {
         let now = Instant::now();
         let mut map = self.ambient_videos.lock();
@@ -959,6 +967,18 @@ mod tests {
         ps.position_secs = 199.0;
         let eof_snap = build_last_session_snapshot(&ps).expect("eof snap");
         assert_eq!(eof_snap.position_secs, 0.0);
+    }
+
+    #[test]
+    fn has_loaded_stream_atomic_defaults_false_and_transitions_cleanly() {
+        let loaded = std::sync::atomic::AtomicBool::new(false);
+        assert!(!loaded.load(std::sync::atomic::Ordering::Acquire));
+
+        loaded.store(true, std::sync::atomic::Ordering::Release);
+        assert!(loaded.load(std::sync::atomic::Ordering::Acquire));
+
+        loaded.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!loaded.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

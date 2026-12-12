@@ -1,4 +1,3 @@
-use crate::audio::engine::AudioCommand;
 use crate::state::{SavedWindowGeometry, SharedAppState};
 use parking_lot::Mutex;
 use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
@@ -8,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
 
 const MAX_WEBVIEW_RECOVERIES: usize = 3;
 const WEBVIEW_RECOVERY_WINDOW: Duration = Duration::from_secs(15);
@@ -143,38 +142,6 @@ impl WebViewRecoveryTracker {
     }
 }
 
-fn apply_smtc_set_position(ps: &mut crate::models::PlayerStateSnapshot, secs: f64) -> f64 {
-    let clamped = if secs.is_finite() {
-        secs.clamp(0.0, ps.duration_secs.max(0.0))
-    } else {
-        0.0
-    };
-    ps.position_secs = clamped;
-    clamped
-}
-
-fn apply_smtc_seek_delta(ps: &mut crate::models::PlayerStateSnapshot, delta_secs: f64) -> f64 {
-    let next = if delta_secs.is_finite() {
-        ps.position_secs + delta_secs
-    } else {
-        ps.position_secs
-    };
-    apply_smtc_set_position(ps, next)
-}
-
-fn sync_smtc_and_discord(state: &SharedAppState, is_playing: bool, position_secs: f64) {
-    state.update_smtc_playback(is_playing, position_secs);
-    let (track_opt, dur) = {
-        let ps = state.player_state.lock();
-        (ps.current_track.clone(), ps.duration_secs)
-    };
-    if let Some(track) = track_opt {
-        state
-            .discord
-            .update_track(track, is_playing, position_secs, dur);
-    }
-}
-
 #[cfg(target_os = "windows")]
 static SMTC_PARKING_HWND: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 
@@ -247,102 +214,10 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
     let app_handle = app.clone();
 
     if let Err(err) = controls.attach(move |event: MediaControlEvent| match event {
-        MediaControlEvent::Play => {
-            let needs_cold_load = state.current_streams.lock().is_empty();
-            let (cold_load, patch, pos) = {
-                let mut ps = state.player_state.lock();
-                if ps.current_track.is_none() || (ps.is_playing && ps.is_buffering) {
-                    return;
-                }
-                ps.is_playing = true;
-                let cold_load = if needs_cold_load {
-                    ps.is_buffering = true;
-                    ps.error_message = None;
-                    let generation = state.next_playback_generation();
-                    ps.current_track
-                        .clone()
-                        .map(|track| (track, ps.position_secs.max(0.0), generation))
-                } else {
-                    None
-                };
-                (cold_load, ps.controls_patch(), ps.position_secs)
-            };
-            if let Some((track, start_secs, generation)) = cold_load {
-                let app_h = app_handle.clone();
-                let st = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    crate::commands::resume_restored_track(
-                        app_h, st, track, start_secs, generation,
-                    )
-                    .await;
-                });
-            } else {
-                state.audio.send(AudioCommand::Play);
-                sync_smtc_and_discord(&state, true, pos);
-            }
-            let _ = app_handle.emit("player:controls", patch);
-        }
-        MediaControlEvent::Pause => {
-            let (patch, pos) = {
-                let mut ps = state.player_state.lock();
-                if crate::commands::apply_pause_state(&mut ps) {
-                    let _ = state.next_playback_generation();
-                }
-                (ps.controls_patch(), ps.position_secs)
-            };
-            state.audio.send(AudioCommand::Pause);
-            sync_smtc_and_discord(&state, false, pos);
-            state.persist_session_async();
-            let _ = app_handle.emit("player:controls", patch);
-        }
+        MediaControlEvent::Play => crate::commands::play_internal(&app_handle, &state),
+        MediaControlEvent::Pause => crate::commands::pause_internal(&app_handle, &state),
         MediaControlEvent::Toggle => {
-            let needs_cold_load = state.current_streams.lock().is_empty();
-            let (transition, cold_load_generation, patch) = {
-                let mut ps = state.player_state.lock();
-                let Some(transition) =
-                    crate::commands::apply_toggle_play_pause_state(&mut ps, needs_cold_load)
-                else {
-                    return;
-                };
-                let cold_gen = if transition.next_playing && needs_cold_load {
-                    Some(state.next_playback_generation())
-                } else {
-                    if !transition.next_playing && transition.cancelled_buffering {
-                        let _ = state.next_playback_generation();
-                    }
-                    None
-                };
-                (transition, cold_gen, ps.controls_patch())
-            };
-            if let Some(generation) = cold_load_generation {
-                let app_h = app_handle.clone();
-                let st = state.clone();
-                let track = transition.track;
-                let start_secs = transition.position_secs.max(0.0);
-                tauri::async_runtime::spawn(async move {
-                    crate::commands::resume_restored_track(
-                        app_h, st, track, start_secs, generation,
-                    )
-                    .await;
-                });
-            } else {
-                state.audio.send(if transition.next_playing {
-                    AudioCommand::Play
-                } else {
-                    AudioCommand::Pause
-                });
-                state.update_smtc_playback(transition.next_playing, transition.position_secs);
-                state.discord.update_track(
-                    transition.track,
-                    transition.next_playing,
-                    transition.position_secs,
-                    transition.duration_secs,
-                );
-                if !transition.next_playing {
-                    state.persist_session_async();
-                }
-            }
-            let _ = app_handle.emit("player:controls", patch);
+            let _ = crate::commands::toggle_play_pause_internal(&app_handle, &state);
         }
         MediaControlEvent::Next => {
             let app_h = app_handle.clone();
@@ -358,69 +233,24 @@ pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<Media
                 let _ = crate::commands::advance_playback_previous(app_h, st).await;
             });
         }
-        MediaControlEvent::Stop => {
-            let _ = state.next_playback_generation();
-            state.current_streams.lock().clear();
-            let patch = {
-                let mut ps = state.player_state.lock();
-                crate::commands::apply_stop_state(&mut ps);
-                ps.controls_patch()
-            };
-            state.audio.send(AudioCommand::Stop);
-            state.update_smtc_stopped();
-            state.discord.clear();
-            state.persist_session_async();
-            let _ = app_handle.emit("player:controls", patch);
-        }
+        MediaControlEvent::Stop => crate::commands::stop_internal(&app_handle, &state),
         MediaControlEvent::SetPosition(pos) => {
-            let has_loaded_stream = !state.current_streams.lock().is_empty();
-            let (clamped, is_playing, patch) = {
-                let mut ps = state.player_state.lock();
-                let secs = apply_smtc_set_position(&mut ps, pos.0.as_secs_f64());
-                (secs, ps.is_playing, ps.controls_patch())
-            };
-            if has_loaded_stream {
-                state.audio.send(AudioCommand::Seek(clamped));
-            }
-            sync_smtc_and_discord(&state, is_playing, clamped);
-            state.persist_session_async();
-            let _ = app_handle.emit("player:controls", patch);
+            let _ =
+                crate::commands::seek_to_clamped_internal(&app_handle, &state, pos.0.as_secs_f64());
         }
         MediaControlEvent::Seek(dir) => {
-            let has_loaded_stream = !state.current_streams.lock().is_empty();
             let delta = match dir {
                 SeekDirection::Forward => 10.0,
                 SeekDirection::Backward => -10.0,
             };
-            let (clamped, is_playing, patch) = {
-                let mut ps = state.player_state.lock();
-                let secs = apply_smtc_seek_delta(&mut ps, delta);
-                (secs, ps.is_playing, ps.controls_patch())
-            };
-            if has_loaded_stream {
-                state.audio.send(AudioCommand::Seek(clamped));
-            }
-            sync_smtc_and_discord(&state, is_playing, clamped);
-            state.persist_session_async();
-            let _ = app_handle.emit("player:controls", patch);
+            let _ = crate::commands::seek_delta_internal(&app_handle, &state, delta);
         }
         MediaControlEvent::SeekBy(dir, dur) => {
-            let has_loaded_stream = !state.current_streams.lock().is_empty();
             let delta = match dir {
                 SeekDirection::Forward => dur.as_secs_f64(),
                 SeekDirection::Backward => -dur.as_secs_f64(),
             };
-            let (clamped, is_playing, patch) = {
-                let mut ps = state.player_state.lock();
-                let secs = apply_smtc_seek_delta(&mut ps, delta);
-                (secs, ps.is_playing, ps.controls_patch())
-            };
-            if has_loaded_stream {
-                state.audio.send(AudioCommand::Seek(clamped));
-            }
-            sync_smtc_and_discord(&state, is_playing, clamped);
-            state.persist_session_async();
-            let _ = app_handle.emit("player:controls", patch);
+            let _ = crate::commands::seek_delta_internal(&app_handle, &state, delta);
         }
         _ => {}
     }) {
@@ -467,54 +297,7 @@ pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "tray_show" => toggle_main_window(app),
             "tray_play_pause" => {
-                let needs_cold_load = state_menu.current_streams.lock().is_empty();
-                let (transition, cold_load_generation, patch) = {
-                    let mut ps = state_menu.player_state.lock();
-                    let Some(transition) =
-                        crate::commands::apply_toggle_play_pause_state(&mut ps, needs_cold_load)
-                    else {
-                        return;
-                    };
-                    let cold_gen = if transition.next_playing && needs_cold_load {
-                        Some(state_menu.next_playback_generation())
-                    } else {
-                        if !transition.next_playing && transition.cancelled_buffering {
-                            let _ = state_menu.next_playback_generation();
-                        }
-                        None
-                    };
-                    (transition, cold_gen, ps.controls_patch())
-                };
-                if let Some(generation) = cold_load_generation {
-                    let app_h = app.clone();
-                    let st = state_menu.clone();
-                    let track = transition.track;
-                    let start_secs = transition.position_secs.max(0.0);
-                    tauri::async_runtime::spawn(async move {
-                        crate::commands::resume_restored_track(
-                            app_h, st, track, start_secs, generation,
-                        )
-                        .await;
-                    });
-                } else {
-                    state_menu.audio.send(if transition.next_playing {
-                        AudioCommand::Play
-                    } else {
-                        AudioCommand::Pause
-                    });
-                    state_menu
-                        .update_smtc_playback(transition.next_playing, transition.position_secs);
-                    state_menu.discord.update_track(
-                        transition.track,
-                        transition.next_playing,
-                        transition.position_secs,
-                        transition.duration_secs,
-                    );
-                    if !transition.next_playing {
-                        state_menu.persist_session_async();
-                    }
-                }
-                let _ = app.emit("player:controls", patch);
+                let _ = crate::commands::toggle_play_pause_internal(app, &state_menu);
             }
             "tray_next" => {
                 let app_h = app.clone();
@@ -1028,8 +811,10 @@ pub fn toggle_main_window(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_smtc_seek_delta, apply_smtc_set_position};
-    use crate::commands::{apply_pause_state, apply_stop_state, apply_toggle_play_pause_state};
+    use crate::commands::{
+        apply_pause_state, apply_smtc_seek_delta, apply_smtc_set_position, apply_stop_state,
+        apply_toggle_play_pause_state,
+    };
     use crate::models::{PlayerStateSnapshot, TrackItem};
 
     fn sample_track() -> TrackItem {

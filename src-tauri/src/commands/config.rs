@@ -71,7 +71,6 @@ fn merge_config_update(
             != incoming.general.audio_output_device,
         quality_changed: prev.quality_changer.preference != incoming.quality_changer.preference
             || prev.quality_changer.codec_preference != incoming.quality_changer.codec_preference
-            || prev.quality_changer.yt_dlp_fallback != incoming.quality_changer.yt_dlp_fallback
             || prev.quality_changer.yt_dlp_path != incoming.quality_changer.yt_dlp_path,
         sponsorblock_changed: prev.sponsorblock.enabled != incoming.sponsorblock.enabled
             || prev.sponsorblock.api_url != incoming.sponsorblock.api_url

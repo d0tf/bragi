@@ -284,8 +284,7 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
         }
 
         let flush_now = Instant::now();
-        if !connected && (force_immediate_flush || pending_send_at.is_some() || cfg.auto_reconnect)
-        {
+        if !connected {
             if can_attempt_connect(last_connect_attempt, flush_now, RECONNECT_BACKOFF) {
                 last_connect_attempt = Some(flush_now);
                 try_connect(&mut client, &mut connected);

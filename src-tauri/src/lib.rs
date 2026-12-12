@@ -252,7 +252,7 @@ pub fn run() {
                                 st.audio_cache.remove(&vid);
                             }
                             if generation != 0 && st.is_playback_generation_current(generation) {
-                                st.current_streams.lock().clear();
+                                st.set_has_loaded_stream(false);
                             }
                             st.update_smtc_playback(false, pos);
                             if let Some(ref track) = snap.current_track {
@@ -304,7 +304,7 @@ pub fn run() {
                 discord,
                 dnt: DoNotTrackGuard::new(),
                 player_state: Mutex::new(initial_player),
-                current_streams: Mutex::new(Vec::new()),
+                has_loaded_stream: AtomicBool::new(false),
                 ambient_videos: Mutex::new(HashMap::new()),
                 fetch_cache: Mutex::new(FetchCache::default()),
                 local_recent: Mutex::new(local_recent),
