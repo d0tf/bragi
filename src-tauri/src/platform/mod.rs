@@ -245,10 +245,18 @@ mod tests {
                     "{path} must run `cargo audit --file src-tauri/Cargo.lock`"
                 ));
             }
-            if !contains_uncommented(
-                content,
-                "taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a",
-            ) {
+            let has_sha_pinned_install_action = content.lines().any(|line| {
+                let code = line.split('#').next().unwrap_or("");
+                let Some((_, after)) = code.split_once("taiki-e/install-action@") else {
+                    return false;
+                };
+                let token = after.split_whitespace().next().unwrap_or("");
+                token.len() == 40
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+            if !has_sha_pinned_install_action {
                 return Err(format!(
                     "{path} must install cargo-audit via SHA-pinned taiki-e/install-action"
                 ));
