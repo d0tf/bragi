@@ -267,7 +267,7 @@ async fn resolve_track_stream_and_segments(
                     quality_cfg,
                     is_logged_in
                 ),
-                sponsorblock::fetch_segments(&state.http, video_id, sb_cfg, dnt_cfg, &state.dnt)
+                sponsorblock::fetch_segments(video_id, sb_cfg, dnt_cfg, &state.dnt)
             );
             match res {
                 Ok(ok) => (Ok(ok), None, segs, true),
@@ -308,7 +308,7 @@ async fn resolve_track_stream_and_segments(
                     quality_cfg,
                     is_logged_in
                 ),
-                sponsorblock::fetch_segments(&state.http, video_id, sb_cfg, dnt_cfg, &state.dnt)
+                sponsorblock::fetch_segments(video_id, sb_cfg, dnt_cfg, &state.dnt)
             );
             (res, None, segs, true)
         }
@@ -451,7 +451,7 @@ pub(crate) fn maybe_spawn_next_track_prefetch(
                 &quality_cfg,
                 is_logged_in
             ),
-            sponsorblock::fetch_segments(&st.http, &video_id, &sb_cfg, &dnt_cfg, &st.dnt)
+            sponsorblock::fetch_segments(&video_id, &sb_cfg, &dnt_cfg, &st.dnt)
         );
 
         if !st.is_playback_generation_current(generation) {
@@ -520,9 +520,7 @@ fn spawn_opportunistic_sponsorblock(
         return;
     }
     tauri::async_runtime::spawn(async move {
-        let segments =
-            sponsorblock::fetch_segments(&state.http, &video_id, &sb_cfg, &dnt_cfg, &state.dnt)
-                .await;
+        let segments = sponsorblock::fetch_segments(&video_id, &sb_cfg, &dnt_cfg, &state.dnt).await;
         if segments.is_empty()
             || state.sponsorblock_seq.load(Ordering::SeqCst) != sb_seq
             || !state.is_playback_generation_current(generation)

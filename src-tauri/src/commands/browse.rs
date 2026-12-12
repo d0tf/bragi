@@ -3,6 +3,7 @@ use crate::models::{
     AmbientVideoInfo, AudioCacheStats, CollectionDetail, DeepLinkTarget, HomeShelf, LibraryData,
     LyricsResult, PrivacyStats, ShelfItem, TrackItem,
 };
+use crate::plugins::lyrics::LyricsQuery;
 use crate::state::SharedAppState;
 use crate::ytm;
 use tauri::State;
@@ -219,17 +220,20 @@ pub async fn get_synced_lyrics(
         let cfg = state.config.lock();
         (cfg.synced_lyrics.clone(), cfg.do_not_track.clone())
     };
+    let query = LyricsQuery {
+        video_id: &video_id,
+        title: &title,
+        artist: &artist,
+        album: album.as_deref(),
+        duration_secs,
+        forced_provider,
+    };
     Ok(state
         .lyrics
         .get_lyrics(
             &state.http,
             &state.rustypipe,
-            &video_id,
-            &title,
-            &artist,
-            album.as_deref(),
-            duration_secs,
-            forced_provider,
+            &query,
             &lyrics_cfg,
             &dnt_cfg,
             &state.dnt,

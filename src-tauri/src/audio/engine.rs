@@ -249,14 +249,15 @@ fn is_generation_current(latest_generation: &AtomicU64, generation: u64) -> bool
     latest_generation.load(Ordering::SeqCst) == generation
 }
 
-struct InitialAudioSettings {
-    eq_cfg: EqualizerConfig,
-    volume: f32,
-    exponential: bool,
-    loudness_normalization: bool,
-    output_device: Option<String>,
-    #[cfg(test)]
-    headless: bool,
+pub struct AudioEngineInit {
+    pub http: reqwest::Client,
+    pub runtime: tokio::runtime::Handle,
+    pub initial_eq: EqualizerConfig,
+    pub initial_volume: f32,
+    pub initial_exp: bool,
+    pub initial_loudness_norm: bool,
+    pub initial_output_device: Option<String>,
+    pub latest_generation: Arc<AtomicU64>,
 }
 
 struct SpscPcmRing {
@@ -468,66 +469,28 @@ pub struct AudioEngineHandle {
 }
 
 impl AudioEngineHandle {
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
-        http: reqwest::Client,
-        runtime: tokio::runtime::Handle,
-        initial_eq: EqualizerConfig,
-        initial_volume: f32,
-        initial_exp: bool,
-        initial_loudness_norm: bool,
-        initial_output_device: Option<String>,
-        latest_generation: Arc<AtomicU64>,
-        event_cb: impl Fn(AudioEvent) + Send + 'static,
-    ) -> Self {
-        let initial = InitialAudioSettings {
-            eq_cfg: initial_eq,
-            volume: initial_volume,
-            exponential: initial_exp,
-            loudness_normalization: initial_loudness_norm,
-            output_device: initial_output_device,
-            #[cfg(test)]
-            headless: false,
-        };
-        Self::spawn_with_settings(http, runtime, initial, latest_generation, event_cb)
+    pub fn spawn(init: AudioEngineInit, event_cb: impl Fn(AudioEvent) + Send + 'static) -> Self {
+        Self::spawn_with_settings(init, false, event_cb)
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_headless(
-        http: reqwest::Client,
-        runtime: tokio::runtime::Handle,
-        initial_eq: EqualizerConfig,
-        initial_volume: f32,
-        initial_exp: bool,
-        initial_loudness_norm: bool,
-        initial_output_device: Option<String>,
-        latest_generation: Arc<AtomicU64>,
+        init: AudioEngineInit,
         event_cb: impl Fn(AudioEvent) + Send + 'static,
     ) -> Self {
-        let initial = InitialAudioSettings {
-            eq_cfg: initial_eq,
-            volume: initial_volume,
-            exponential: initial_exp,
-            loudness_normalization: initial_loudness_norm,
-            output_device: initial_output_device,
-            headless: true,
-        };
-        Self::spawn_with_settings(http, runtime, initial, latest_generation, event_cb)
+        Self::spawn_with_settings(init, true, event_cb)
     }
 
     fn spawn_with_settings(
-        http: reqwest::Client,
-        runtime: tokio::runtime::Handle,
-        initial: InitialAudioSettings,
-        latest_generation: Arc<AtomicU64>,
+        init: AudioEngineInit,
+        headless: bool,
         event_cb: impl Fn(AudioEvent) + Send + 'static,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         thread::Builder::new()
             .name("bragi-audio-engine".into())
             .spawn(move || {
-                run_audio_thread(http, runtime, initial, latest_generation, cmd_rx, event_cb);
+                run_audio_thread(init, headless, cmd_rx, event_cb);
             })
             .expect("failed to spawn audio engine thread");
 
@@ -1210,25 +1173,23 @@ fn seek_or_reopen_active_decoder(
 }
 
 fn run_audio_thread(
-    http: reqwest::Client,
-    runtime: tokio::runtime::Handle,
-    initial: InitialAudioSettings,
-    latest_generation: Arc<AtomicU64>,
+    init: AudioEngineInit,
+    headless: bool,
     cmd_rx: mpsc::Receiver<AudioCommand>,
     event_cb: impl Fn(AudioEvent) + Send + 'static,
 ) {
-    #[cfg(test)]
-    let headless = initial.headless;
-    #[cfg(not(test))]
-    let headless = false;
-
-    let mut eq_cfg = initial.eq_cfg;
-    let initial_volume = initial.volume;
-    let initial_exp = initial.exponential;
+    let AudioEngineInit {
+        http,
+        runtime,
+        initial_eq: mut eq_cfg,
+        initial_volume,
+        initial_exp,
+        initial_loudness_norm: mut loudness_norm_enabled,
+        initial_output_device: mut preferred_output_device,
+        latest_generation,
+    } = init;
     let mut base_volume_gain: f64 = volume_percent_to_gain(initial_volume, initial_exp) as f64;
-    let mut loudness_norm_enabled: bool = initial.loudness_normalization;
     let mut active_loudness_db: Option<f32> = None;
-    let mut preferred_output_device: Option<String> = initial.output_device;
     let default_sample_rate = 48_000u32;
     let initial_gain =
         compute_effective_gain(base_volume_gain, loudness_norm_enabled, active_loudness_db);
@@ -2283,14 +2244,16 @@ mod tests {
         let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
 
         let engine = AudioEngineHandle::spawn_headless(
-            reqwest::Client::new(),
-            tokio::runtime::Handle::current(),
-            EqualizerConfig::default(),
-            80.0,
-            true,
-            false,
-            None,
-            Arc::clone(&latest_generation),
+            AudioEngineInit {
+                http: reqwest::Client::new(),
+                runtime: tokio::runtime::Handle::current(),
+                initial_eq: EqualizerConfig::default(),
+                initial_volume: 80.0,
+                initial_exp: true,
+                initial_loudness_norm: false,
+                initial_output_device: None,
+                latest_generation: Arc::clone(&latest_generation),
+            },
             move |evt| {
                 let _ = evt_tx.send(evt);
             },
@@ -3018,14 +2981,16 @@ mod tests {
         let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
 
         let engine = AudioEngineHandle::spawn_headless(
-            reqwest::Client::new(),
-            tokio::runtime::Handle::current(),
-            EqualizerConfig::default(),
-            80.0,
-            true,
-            false,
-            None,
-            Arc::clone(&latest_generation),
+            AudioEngineInit {
+                http: reqwest::Client::new(),
+                runtime: tokio::runtime::Handle::current(),
+                initial_eq: EqualizerConfig::default(),
+                initial_volume: 80.0,
+                initial_exp: true,
+                initial_loudness_norm: false,
+                initial_output_device: None,
+                latest_generation: Arc::clone(&latest_generation),
+            },
             move |evt| {
                 let _ = evt_tx.send(evt);
             },
@@ -3126,14 +3091,16 @@ mod tests {
         let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
 
         let engine = AudioEngineHandle::spawn_headless(
-            reqwest::Client::new(),
-            tokio::runtime::Handle::current(),
-            EqualizerConfig::default(),
-            80.0,
-            true,
-            false,
-            None,
-            Arc::clone(&latest_generation),
+            AudioEngineInit {
+                http: reqwest::Client::new(),
+                runtime: tokio::runtime::Handle::current(),
+                initial_eq: EqualizerConfig::default(),
+                initial_volume: 80.0,
+                initial_exp: true,
+                initial_loudness_norm: false,
+                initial_output_device: None,
+                latest_generation: Arc::clone(&latest_generation),
+            },
             move |evt| {
                 let _ = evt_tx.send(evt);
             },

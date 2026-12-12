@@ -1,6 +1,6 @@
 use super::cookies::{YTM_WEB_CLIENT_VERSION, build_web_remix_auth_headers};
 use crate::models::AuthState;
-use crate::ytm::{MAX_INNERTUBE_JSON_BYTES, read_bounded_json_value};
+use crate::net::{MAX_INNERTUBE_JSON_BYTES, read_bounded_json};
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
 use serde_json::{Value, json};
@@ -63,7 +63,7 @@ pub async fn check_web_remix_profile(http: &Client, cookie: &str) -> WebRemixPro
         return verdict;
     }
 
-    let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await else {
+    let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await else {
         return WebRemixProfileCheck::TransientError;
     };
     match parse_account_menu_profile(&val) {
@@ -198,7 +198,7 @@ async fn fetch_google_profile(http: &Client, access_token: &str) -> Option<AuthS
         .await
     {
         if resp.status().is_success() {
-            if let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await {
+            if let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await {
                 if let Some(parsed) = parse_accounts_list_profile(&val) {
                     return Some(parsed);
                 }
@@ -220,7 +220,7 @@ async fn fetch_google_profile(http: &Client, access_token: &str) -> Option<AuthS
         .await
     {
         if resp.status().is_success() {
-            if let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await {
+            if let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await {
                 if let Some(parsed) = parse_account_menu_profile(&val) {
                     return Some(parsed);
                 }
@@ -236,7 +236,7 @@ async fn fetch_google_profile(http: &Client, access_token: &str) -> Option<AuthS
         .await
     {
         if resp.status().is_success() {
-            if let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await {
+            if let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await {
                 if let Some(parsed) = parse_data_api_channel_profile(&val) {
                     return Some(parsed);
                 }

@@ -196,10 +196,8 @@ pub fn update_config(
                 let sb_cfg = merged.sponsorblock.clone();
                 let dnt_cfg = merged.do_not_track.clone();
                 tauri::async_runtime::spawn(async move {
-                    let segments = sponsorblock::fetch_segments(
-                        &st.http, &video_id, &sb_cfg, &dnt_cfg, &st.dnt,
-                    )
-                    .await;
+                    let segments =
+                        sponsorblock::fetch_segments(&video_id, &sb_cfg, &dnt_cfg, &st.dnt).await;
                     if st.sponsorblock_seq.load(Ordering::SeqCst) != sb_seq
                         || !st.is_playback_generation_current(generation)
                     {

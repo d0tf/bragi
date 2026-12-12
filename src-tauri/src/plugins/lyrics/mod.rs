@@ -9,11 +9,19 @@ use crate::plugins::do_not_track::DoNotTrackGuard;
 use parking_lot::Mutex;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
-use serde::de::DeserializeOwned;
 use std::collections::{HashMap, VecDeque};
 
 pub(super) const MAX_LYRICS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_LYRICS: usize = 64;
+
+pub struct LyricsQuery<'a> {
+    pub video_id: &'a str,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub album: Option<&'a str>,
+    pub duration_secs: u32,
+    pub forced_provider: Option<LyricsProviderId>,
+}
 
 type LyricsCacheKey = (String, LyricsProviderId);
 
@@ -41,30 +49,6 @@ impl BoundedLyricsCache {
     fn get(&self, key: &LyricsCacheKey) -> Option<&Option<LyricsResult>> {
         self.entries.get(key)
     }
-}
-
-pub(super) async fn read_bounded_json_response<T: DeserializeOwned>(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Option<T> {
-    if !resp.status().is_success() {
-        return None;
-    }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return None;
-    }
-
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice::<T>(&body).ok()
 }
 
 /// Strictly 2-provider synced lyrics orchestrator: LRClib & YouTube Music only.
@@ -115,17 +99,11 @@ impl LyricsService {
         self.cache.lock().get(&cache_key).cloned().flatten()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn get_lyrics(
         &self,
         http: &Client,
         rp: &RustyPipe,
-        video_id: &str,
-        title: &str,
-        artist: &str,
-        album: Option<&str>,
-        duration_secs: u32,
-        forced_provider: Option<LyricsProviderId>,
+        query: &LyricsQuery<'_>,
         lyrics_cfg: &SyncedLyricsConfig,
         dnt_cfg: &DoNotTrackConfig,
         dnt_guard: &DoNotTrackGuard,
@@ -134,32 +112,30 @@ impl LyricsService {
             return None;
         }
 
-        let order = resolve_provider_order(lyrics_cfg.preferred_provider, forced_provider);
+        let order = resolve_provider_order(lyrics_cfg.preferred_provider, query.forced_provider);
 
         for provider in order {
-            if let Some(cached) = self.lookup_cached_lyrics(video_id, provider, forced_provider) {
+            if let Some(cached) =
+                self.lookup_cached_lyrics(query.video_id, provider, query.forced_provider)
+            {
                 return Some(cached);
             }
 
-            let cache_key = (video_id.to_string(), provider);
+            let cache_key = (query.video_id.to_string(), provider);
 
             let fetched = match provider {
                 LyricsProviderId::Lrclib => {
-                    lrclib::fetch_lrclib_lyrics(
-                        http,
-                        title,
-                        artist,
-                        album,
-                        duration_secs,
-                        lyrics_cfg,
-                        dnt_cfg,
-                        dnt_guard,
-                    )
-                    .await
+                    lrclib::fetch_lrclib_lyrics(http, query, lyrics_cfg, dnt_cfg, dnt_guard).await
                 }
                 LyricsProviderId::Ytmusic => {
                     ytmusic::fetch_ytmusic_lyrics(
-                        http, rp, video_id, title, artist, dnt_cfg, dnt_guard,
+                        http,
+                        rp,
+                        query.video_id,
+                        query.title,
+                        query.artist,
+                        dnt_cfg,
+                        dnt_guard,
                     )
                     .await
                 }
@@ -292,6 +268,15 @@ mod tests {
         let dnt_cfg = DoNotTrackConfig::default();
         let dnt_guard = DoNotTrackGuard::new();
 
+        let query = LyricsQuery {
+            video_id: "vid_cached",
+            title: "Cached Track",
+            artist: "Cached Artist",
+            album: None,
+            duration_secs: 180,
+            forced_provider: None,
+        };
+
         let disabled_cfg = SyncedLyricsConfig {
             enabled: false,
             preferred_provider: LyricsProviderId::Ytmusic,
@@ -299,19 +284,7 @@ mod tests {
         };
         assert!(
             service
-                .get_lyrics(
-                    &http,
-                    &rp,
-                    "vid_cached",
-                    "Cached Track",
-                    "Cached Artist",
-                    None,
-                    180,
-                    None,
-                    &disabled_cfg,
-                    &dnt_cfg,
-                    &dnt_guard,
-                )
+                .get_lyrics(&http, &rp, &query, &disabled_cfg, &dnt_cfg, &dnt_guard)
                 .await
                 .is_none(),
             "disabled lyrics config must short-circuit even with a cached entry"
@@ -323,19 +296,7 @@ mod tests {
             ..SyncedLyricsConfig::default()
         };
         let result = service
-            .get_lyrics(
-                &http,
-                &rp,
-                "vid_cached",
-                "Cached Track",
-                "Cached Artist",
-                None,
-                180,
-                None,
-                &enabled_cfg,
-                &dnt_cfg,
-                &dnt_guard,
-            )
+            .get_lyrics(&http, &rp, &query, &enabled_cfg, &dnt_cfg, &dnt_guard)
             .await
             .expect("enabled lyrics config should return pre-seeded cache hit without network");
         assert_eq!(result.provider, LyricsProviderId::Ytmusic);
@@ -370,70 +331,5 @@ mod tests {
                 .is_some(),
             "expected newest entry {newest} to stay cached"
         );
-    }
-
-    #[tokio::test]
-    async fn read_bounded_json_response_rejects_oversized_and_non_2xx_payloads() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback listener");
-        let addr = listener.local_addr().expect("local addr");
-
-        let server = tokio::spawn(async move {
-            for _ in 0..3 {
-                if let Ok((mut socket, _)) = listener.accept().await {
-                    let mut req_buf = [0u8; 512];
-                    let n = socket.read(&mut req_buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&req_buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-
-                    let resp = if first_line.contains("/ok") {
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string()
-                    } else if first_line.contains("/err") {
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}".to_string()
-                    } else {
-                        let big = format!("{{\"s\":\"{}\"}}", "x".repeat(120));
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{big}"
-                        )
-                    };
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                }
-            }
-        });
-
-        let client = Client::builder()
-            .no_proxy()
-            .build()
-            .expect("build loopback test client");
-
-        let ok_resp = client
-            .get(format!("http://{addr}/ok"))
-            .send()
-            .await
-            .expect("send /ok");
-        let parsed: Option<serde_json::Value> = read_bounded_json_response(ok_resp, 64).await;
-        assert_eq!(parsed.expect("valid json")["ok"], true);
-
-        let err_resp = client
-            .get(format!("http://{addr}/err"))
-            .send()
-            .await
-            .expect("send /err");
-        let parsed_err: Option<serde_json::Value> = read_bounded_json_response(err_resp, 64).await;
-        assert!(parsed_err.is_none());
-
-        let big_resp = client
-            .get(format!("http://{addr}/big"))
-            .send()
-            .await
-            .expect("send /big");
-        let parsed_big: Option<serde_json::Value> = read_bounded_json_response(big_resp, 64).await;
-        assert!(parsed_big.is_none());
-
-        let _ = server.await;
     }
 }

@@ -145,7 +145,7 @@ fn validate_update_download_url(url: &url::Url) -> Result<(), String> {
 
 fn build_updater_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= crate::ytm::MAX_SAFE_HTTP_REDIRECTS {
+        if attempt.previous().len() >= crate::net::MAX_SAFE_HTTP_REDIRECTS {
             return attempt.error("too many HTTP redirects during update download");
         }
         if let Err(reason) = validate_update_download_url(attempt.url()) {
@@ -159,7 +159,7 @@ fn updater_http_client() -> &'static reqwest::Client {
     UPDATER_HTTP.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .dns_resolver(Arc::new(crate::plugins::sponsorblock::PublicIpDnsResolver))
+            .dns_resolver(Arc::new(crate::net::PublicIpDnsResolver))
             .redirect(build_updater_redirect_policy())
             .build()
             .expect("failed to build updater HTTP client")

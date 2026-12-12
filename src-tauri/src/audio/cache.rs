@@ -95,6 +95,15 @@ pub struct DownloadGuard {
     video_id: String,
 }
 
+struct CacheStoreRequest<'a> {
+    video_id: &'a str,
+    stream: &'a ResolvedAudioStream,
+    preference: QualityPreference,
+    codec_preference: CodecPreference,
+    start_epoch: u64,
+    max_allowed: u64,
+}
+
 impl Drop for DownloadGuard {
     fn drop(&mut self) {
         self.inner.in_flight.lock().remove(&self.video_id);
@@ -822,8 +831,8 @@ impl AudioCache {
         let built = reqwest::Client::builder()
             .connect_timeout(CACHE_DOWNLOAD_CONNECT_TIMEOUT)
             .timeout(CACHE_DOWNLOAD_TIMEOUT)
-            .redirect(crate::ytm::build_safe_redirect_policy())
-            .dns_resolver(Arc::new(crate::plugins::sponsorblock::PublicIpDnsResolver))
+            .redirect(crate::net::build_safe_redirect_policy())
+            .dns_resolver(Arc::new(crate::net::PublicIpDnsResolver))
             .build()
             .ok()?;
         let _ = self.inner.http.set(built);
@@ -842,7 +851,7 @@ impl AudioCache {
         }
         let start_epoch = self.inner.clear_epoch.load(Ordering::SeqCst);
 
-        if !is_valid_youtube_id(&video_id) || !crate::ytm::is_valid_https_stream_url(&stream.url) {
+        if !is_valid_youtube_id(&video_id) || !crate::net::is_valid_https_public_url(&stream.url) {
             return;
         }
         let max_budget = self.inner.index.lock().max_bytes;
@@ -877,29 +886,29 @@ impl AudioCache {
             }
         };
 
-        self.download_and_store_from_response(
-            &video_id,
-            &stream,
+        let store_req = CacheStoreRequest {
+            video_id: &video_id,
+            stream: &stream,
             preference,
             codec_preference,
             start_epoch,
             max_allowed,
-            resp,
-        )
-        .await;
+        };
+        self.download_and_store_from_response(&store_req, resp)
+            .await;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn download_and_store_from_response(
         &self,
-        video_id: &str,
-        stream: &ResolvedAudioStream,
-        preference: QualityPreference,
-        codec_preference: CodecPreference,
-        start_epoch: u64,
-        max_allowed: u64,
+        req: &CacheStoreRequest<'_>,
         mut resp: reqwest::Response,
     ) -> bool {
+        let video_id = req.video_id;
+        let stream = req.stream;
+        let preference = req.preference.clone();
+        let codec_preference = req.codec_preference.clone();
+        let start_epoch = req.start_epoch;
+        let max_allowed = req.max_allowed;
         if !is_valid_youtube_id(video_id) {
             return false;
         }
@@ -1204,7 +1213,7 @@ impl AudioCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioCache, CacheLookup, validate_downloaded_payload};
+    use super::{AudioCache, CacheLookup, CacheStoreRequest, validate_downloaded_payload};
     use crate::config::{CodecPreference, QualityChangerConfig, QualityPreference};
     use crate::models::{AudioStreamInfo, ResolvedAudioStream};
     use std::path::PathBuf;
@@ -1953,6 +1962,15 @@ mod tests {
             .expect("build client");
         let stream = sample_stream("audio/webm; codecs=\"opus\"", "Opus");
 
+        let store_req = CacheStoreRequest {
+            video_id: "dQw4w9WgXcQ",
+            stream: &stream,
+            preference: QualityPreference::Best,
+            codec_preference: CodecPreference::Opus,
+            start_epoch: 0,
+            max_allowed: 1024,
+        };
+
         // 1. Oversized chunked stream aborts incrementally and leaves zero .tmp files
         let resp_over = client
             .get(format!("http://{addr}/oversized-chunked"))
@@ -1961,15 +1979,7 @@ mod tests {
             .expect("send oversized-chunked");
         assert!(
             !cache
-                .download_and_store_from_response(
-                    "dQw4w9WgXcQ",
-                    &stream,
-                    QualityPreference::Best,
-                    CodecPreference::Opus,
-                    0,
-                    1024,
-                    resp_over,
-                )
+                .download_and_store_from_response(&store_req, resp_over)
                 .await
         );
         assert_eq!(cache.stats().entry_count, 0);
@@ -1984,15 +1994,7 @@ mod tests {
             .expect("send bad-magic");
         assert!(
             !cache
-                .download_and_store_from_response(
-                    "dQw4w9WgXcQ",
-                    &stream,
-                    QualityPreference::Best,
-                    CodecPreference::Opus,
-                    0,
-                    1024,
-                    resp_bad,
-                )
+                .download_and_store_from_response(&store_req, resp_bad)
                 .await
         );
         assert_eq!(cache.stats().entry_count, 0);
@@ -2006,15 +2008,7 @@ mod tests {
             .expect("send truncated");
         assert!(
             !cache
-                .download_and_store_from_response(
-                    "dQw4w9WgXcQ",
-                    &stream,
-                    QualityPreference::Best,
-                    CodecPreference::Opus,
-                    0,
-                    1024,
-                    resp_trunc,
-                )
+                .download_and_store_from_response(&store_req, resp_trunc)
                 .await
         );
         assert_eq!(cache.stats().entry_count, 0);
@@ -2028,15 +2022,7 @@ mod tests {
             .expect("send valid-chunked");
         assert!(
             cache
-                .download_and_store_from_response(
-                    "dQw4w9WgXcQ",
-                    &stream,
-                    QualityPreference::Best,
-                    CodecPreference::Opus,
-                    0,
-                    1024,
-                    resp_ok,
-                )
+                .download_and_store_from_response(&store_req, resp_ok)
                 .await
         );
         assert_eq!(cache.stats().entry_count, 1);

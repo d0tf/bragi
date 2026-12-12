@@ -1,5 +1,6 @@
 use crate::config::{CodecPreference, QualityChangerConfig, QualityPreference};
 use crate::models::{AudioStreamInfo, ResolvedAudioStream};
+use crate::net::{MAX_INNERTUBE_JSON_BYTES, is_valid_https_public_url, read_bounded_json};
 use reqwest::Client;
 use reqwest::header::{RANGE, USER_AGENT};
 use rustypipe::client::RustyPipe;
@@ -10,9 +11,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use super::{
-    ANDROID_VR_UA, IOS_UA, MAX_INNERTUBE_JSON_BYTES, VISIONOS_UA, YT_PLAYER_GAPIS_URL,
-    YT_VISITOR_ID_URL, is_valid_https_stream_url, is_valid_youtube_id, read_bounded_json_value,
-    validate_yt_dlp_path,
+    ANDROID_VR_UA, IOS_UA, VISIONOS_UA, YT_PLAYER_GAPIS_URL, YT_VISITOR_ID_URL,
+    is_valid_youtube_id, validate_yt_dlp_path,
 };
 
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -77,7 +77,7 @@ pub(super) async fn get_or_fetch_visitor_data(http: &Client) -> Option<String> {
         .await
         .ok()
         .filter(|r| r.status().is_success())?;
-    let val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES)
+    let val: Value = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES)
         .await
         .ok()?;
     let fetched = val
@@ -162,12 +162,13 @@ impl InnertubePlayerClient {
     }
 }
 
-pub(super) async fn resolve_via_innertube_client(
+pub(super) async fn post_innertube_player(
     http: &Client,
     video_id: &str,
     client_kind: InnertubePlayerClient,
     visitor_data: Option<&str>,
-) -> Result<Vec<ResolvedAudioStream>, String> {
+    timeout: Duration,
+) -> Result<(Value, &'static str, &'static str), String> {
     let (mut client_obj, ua, source_label) = client_kind.client_payload();
 
     if let Some(vd) = visitor_data {
@@ -190,7 +191,7 @@ pub(super) async fn resolve_via_innertube_client(
     }
 
     let resp = req
-        .timeout(Duration::from_secs(7))
+        .timeout(timeout)
         .send()
         .await
         .map_err(|e| format!("{source_label} network error: {e}"))?;
@@ -199,9 +200,27 @@ pub(super) async fn resolve_via_innertube_client(
         return Err(format!("{source_label} HTTP {}", resp.status()));
     }
 
-    let val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES)
+    let val = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES)
         .await
         .map_err(|e| format!("{source_label} json error: {e}"))?;
+
+    Ok((val, ua, source_label))
+}
+
+pub(super) async fn resolve_via_innertube_client(
+    http: &Client,
+    video_id: &str,
+    client_kind: InnertubePlayerClient,
+    visitor_data: Option<&str>,
+) -> Result<Vec<ResolvedAudioStream>, String> {
+    let (val, ua, source_label) = post_innertube_player(
+        http,
+        video_id,
+        client_kind,
+        visitor_data,
+        Duration::from_secs(7),
+    )
+    .await?;
 
     let streams = parse_innertube_player_audio_streams(&val, source_label, Some(ua));
     if streams.is_empty() {
@@ -250,7 +269,7 @@ pub fn parse_innertube_player_audio_streams(
         let Some(url) = f
             .get("url")
             .and_then(|v| v.as_str())
-            .filter(|u| is_valid_https_stream_url(u))
+            .filter(|u| is_valid_https_public_url(u))
         else {
             continue;
         };
@@ -340,39 +359,66 @@ pub fn parse_innertube_player_audio_streams(
     }
 }
 
+pub(super) enum TailProbeError {
+    HttpStatus(reqwest::StatusCode),
+    Network(reqwest::Error),
+}
+
 /// Pre-flight check on the tail 4 KB of a stream URL to catch YouTube GVS PO-token 403 cutoffs
 /// (where byte 0..65535 returns 206 but middle/tail ranges return 403 Forbidden).
-async fn verify_stream_tail_playable(http: &Client, stream: &ResolvedAudioStream) -> bool {
-    let range_header = if stream.content_length > 4096 {
-        let start = stream.content_length - 4096;
-        let end = stream.content_length - 1;
+pub(super) async fn verify_tail_range_playable(
+    http: &Client,
+    url: &str,
+    content_length: u64,
+    user_agent: Option<&str>,
+    timeout: Duration,
+) -> Result<(), TailProbeError> {
+    let range_header = if content_length > 4096 {
+        let start = content_length - 4096;
+        let end = content_length - 1;
         format!("bytes={start}-{end}")
     } else {
         "bytes=0-4095".to_string()
     };
 
-    let mut req = http
-        .get(&stream.url)
-        .header(RANGE, range_header)
-        .timeout(std::time::Duration::from_secs(6));
-    if let Some(ref ua) = stream.user_agent {
-        req = req.header(USER_AGENT, ua.as_str());
+    let mut req = http.get(url).header(RANGE, range_header).timeout(timeout);
+    if let Some(ua) = user_agent {
+        req = req.header(USER_AGENT, ua);
     }
 
     match req.send().await {
         Ok(resp) => {
-            let ok = resp.status().is_success() || resp.status().as_u16() == 206;
-            if !ok {
-                tracing::warn!(
-                    "Stream tail pre-flight rejected ({}) for source={} itag={}",
-                    resp.status(),
-                    stream.info.source,
-                    stream.info.itag
-                );
+            if resp.status().is_success() || resp.status().as_u16() == 206 {
+                Ok(())
+            } else {
+                Err(TailProbeError::HttpStatus(resp.status()))
             }
-            ok
         }
-        Err(e) => {
+        Err(e) => Err(TailProbeError::Network(e)),
+    }
+}
+
+async fn verify_stream_tail_playable(http: &Client, stream: &ResolvedAudioStream) -> bool {
+    match verify_tail_range_playable(
+        http,
+        &stream.url,
+        stream.content_length,
+        stream.user_agent.as_deref(),
+        Duration::from_secs(6),
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(TailProbeError::HttpStatus(status)) => {
+            tracing::warn!(
+                "Stream tail pre-flight rejected ({}) for source={} itag={}",
+                status,
+                stream.info.source,
+                stream.info.itag
+            );
+            false
+        }
+        Err(TailProbeError::Network(e)) => {
             tracing::warn!(
                 "Stream tail pre-flight network error for source={} itag={}: {e}",
                 stream.info.source,
@@ -461,7 +507,7 @@ pub async fn resolve_audio_streams(
         if let Ok(player) = player_res {
             let mut rp_candidates = Vec::new();
             for s in player.audio_streams {
-                if !is_valid_https_stream_url(&s.url) {
+                if !is_valid_https_public_url(&s.url) {
                     continue;
                 }
                 let codec_str = match s.codec {
@@ -661,7 +707,7 @@ async fn resolve_via_yt_dlp(
         let Some(stream_url) = f
             .get("url")
             .and_then(|v| v.as_str())
-            .filter(|u| is_valid_https_stream_url(u))
+            .filter(|u| is_valid_https_public_url(u))
         else {
             continue;
         };

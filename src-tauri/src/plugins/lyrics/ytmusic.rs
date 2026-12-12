@@ -1,5 +1,7 @@
+use crate::auth::YTM_WEB_CLIENT_VERSION;
 use crate::config::{DoNotTrackConfig, LyricsProviderId};
 use crate::models::{LyricLine, LyricsResult};
+use crate::net::read_bounded_json_checked;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
@@ -63,7 +65,7 @@ async fn fetch_timed_innertube_lyrics(
         "context": {
             "client": {
                 "clientName": "WEB_REMIX",
-                "clientVersion": "1.20250401.01.00",
+                "clientVersion": YTM_WEB_CLIENT_VERSION,
                 "hl": "en",
                 "gl": "US"
             }
@@ -77,8 +79,9 @@ async fn fetch_timed_innertube_lyrics(
         .send()
         .await
         .ok()?;
-    let next_json: Value =
-        super::read_bounded_json_response(next_resp, super::MAX_LYRICS_RESPONSE_BYTES).await?;
+    let next_json: Value = read_bounded_json_checked(next_resp, super::MAX_LYRICS_RESPONSE_BYTES)
+        .await
+        .ok()?;
 
     let browse_id = extract_lyrics_browse_id(&next_json)?;
 
@@ -104,7 +107,9 @@ async fn fetch_timed_innertube_lyrics(
         .await
         .ok()?;
     let browse_json: Value =
-        super::read_bounded_json_response(browse_resp, super::MAX_LYRICS_RESPONSE_BYTES).await?;
+        read_bounded_json_checked(browse_resp, super::MAX_LYRICS_RESPONSE_BYTES)
+            .await
+            .ok()?;
 
     // Check timed lyrics path
     if let Some(res) = parse_timed_lyrics_response(&browse_json, title, artist) {

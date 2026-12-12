@@ -3,6 +3,10 @@ mod browse;
 mod parsers;
 mod resolver;
 
+pub use crate::net::{
+    MAX_SAFE_HTTP_REDIRECTS, build_safe_redirect_policy,
+    is_valid_https_public_url as is_valid_https_stream_url,
+};
 pub use ambient::{
     clean_mv_search_title, extract_next_counterpart_video_id, parse_innertube_player_video_streams,
     resolve_ambient_video_stream,
@@ -150,76 +154,6 @@ pub(crate) fn resolve_yt_dlp_executable(validated: &str) -> Result<std::path::Pa
         find_executable_in_path_env(validated, std::env::var_os("PATH").as_deref())
             .ok_or_else(|| "yt-dlp executable not found in PATH".to_string())
     }
-}
-
-pub fn is_valid_https_stream_url(raw: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw.trim()) else {
-        return false;
-    };
-    parsed.scheme() == "https"
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && crate::plugins::sponsorblock::is_public_url_host(parsed.host())
-}
-
-pub const MAX_SAFE_HTTP_REDIRECTS: usize = 5;
-
-/// Redirect policy that permits legitimate public HTTPS CDN hops (such as
-/// `googlevideo.com` 302 redirects) up to `MAX_SAFE_HTTP_REDIRECTS`, while
-/// blocking HTTP downgrades, embedded credentials, and redirects to loopback
-/// or private/link-local hosts.
-pub fn build_safe_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= MAX_SAFE_HTTP_REDIRECTS {
-            return attempt.error("too many HTTP redirects");
-        }
-        if !is_valid_https_stream_url(attempt.url().as_str()) {
-            return attempt.error("blocked redirect to disallowed host or scheme");
-        }
-        attempt.follow()
-    })
-}
-
-/// Maximum JSON payload accepted from YouTube InnerTube and Google Data API endpoints (8 MiB).
-pub(crate) const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
-const MAX_INITIAL_JSON_PREALLOC_BYTES: usize = 256 * 1024;
-
-/// Read and deserialize a JSON `Value` from a `reqwest::Response` while enforcing a strict
-/// byte ceiling and bounded initial heap pre-allocation.
-pub(crate) async fn read_bounded_json_value(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Value, String> {
-    if resp
-        .content_length()
-        .is_some_and(|len| len > max_bytes as u64)
-    {
-        return Err(format!("JSON response exceeded {max_bytes} byte limit"));
-    }
-
-    let initial_cap = resp
-        .content_length()
-        .map(|len| {
-            usize::try_from(len)
-                .unwrap_or(MAX_INITIAL_JSON_PREALLOC_BYTES)
-                .min(max_bytes)
-                .min(MAX_INITIAL_JSON_PREALLOC_BYTES)
-        })
-        .unwrap_or_else(|| max_bytes.min(16 * 1024));
-    let mut body = Vec::with_capacity(initial_cap);
-
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("response read error: {e}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("JSON response exceeded {max_bytes} byte limit"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-
-    serde_json::from_slice::<Value>(&body).map_err(|e| format!("JSON parse error: {e}"))
 }
 
 pub fn is_valid_youtube_id(id: &str) -> bool {
@@ -494,29 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_https_public_stream_urls_only() {
-        assert!(is_valid_https_stream_url(
-            "https://rr1.googlevideo.com/videoplayback?id=1"
-        ));
-        assert!(is_valid_https_stream_url("https://cdn.example/251"));
-
-        let rejected = [
-            "http://rr1.googlevideo.com/videoplayback",
-            "file:///C:/audio.webm",
-            "https://127.0.0.1/stream",
-            "https://100.64.0.1/stream",
-            "https://user:pass@rr1.googlevideo.com/stream",
-            "",
-        ];
-        for raw in rejected {
-            assert!(
-                !is_valid_https_stream_url(raw),
-                "expected rejected stream URL: {raw}"
-            );
-        }
-    }
-
-    #[test]
     fn sanitize_artwork_url_allows_only_https_google_yt_cdn_hosts() {
         assert_eq!(
             sanitize_artwork_url("https://lh3.googleusercontent.com/cover.jpg").as_deref(),
@@ -569,79 +480,6 @@ mod tests {
         );
         assert_eq!(normalize_thumbnail_url("https://example.com/a.jpg"), "");
         assert_eq!(normalize_thumbnail_url("   "), "");
-    }
-
-    #[tokio::test]
-    async fn safe_redirect_policy_blocks_http_downgrade_and_loopback_redirects() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let hits = Arc::new(AtomicUsize::new(0));
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind redirect test listener");
-        let addr = listener.local_addr().expect("listener addr");
-
-        let hits_srv = Arc::clone(&hits);
-        let server = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                hits_srv.fetch_add(1, Ordering::SeqCst);
-                let mut req_buf = Vec::with_capacity(512);
-                let mut chunk = [0u8; 512];
-                loop {
-                    let n = match socket.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    req_buf.extend_from_slice(&chunk[..n]);
-                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 4096 {
-                        break;
-                    }
-                }
-                let req = String::from_utf8_lossy(&req_buf);
-                let location = if req.starts_with("GET /to-http ") {
-                    "http://example.com/audio.webm"
-                } else {
-                    "https://127.0.0.1/secret"
-                };
-                let resp = format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            }
-        });
-
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(build_safe_redirect_policy())
-            .build()
-            .expect("build client with safe redirect policy");
-
-        let http_err = client
-            .get(format!("http://{addr}/to-http"))
-            .send()
-            .await
-            .expect_err("expected HTTP downgrade redirect to be blocked");
-        assert!(
-            http_err.is_redirect(),
-            "expected redirect error for HTTP downgrade, got: {http_err:?}"
-        );
-
-        let loopback_err = client
-            .get(format!("http://{addr}/to-loopback"))
-            .send()
-            .await
-            .expect_err("expected loopback redirect to be blocked");
-        assert!(
-            loopback_err.is_redirect(),
-            "expected redirect error for loopback redirect, got: {loopback_err:?}"
-        );
-
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        server.abort();
     }
 
     #[test]
@@ -704,115 +542,5 @@ mod tests {
         assert_eq!(parse_duration_text("4294967295:59"), u32::MAX);
         assert_eq!(parse_duration_text("4294967295:4294967295:59"), u32::MAX);
         assert_eq!(parse_iso8601_duration("PT999999999999H999M99S"), u32::MAX);
-    }
-
-    #[tokio::test]
-    async fn read_bounded_json_value_accepts_valid_and_rejects_oversized_or_malformed() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind bounded json test listener");
-        let addr = listener.local_addr().expect("listener addr");
-
-        let oversized_body = format!(r#"{{"pad":"{}"}}"#, "a".repeat(190));
-        assert_eq!(oversized_body.len(), 200);
-
-        let server = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut req_buf = Vec::with_capacity(512);
-                let mut chunk = [0u8; 512];
-                loop {
-                    let n = match socket.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    req_buf.extend_from_slice(&chunk[..n]);
-                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 4096 {
-                        break;
-                    }
-                }
-                let req = String::from_utf8_lossy(&req_buf);
-                let resp = if req.starts_with("GET /ok ") {
-                    let body = r#"{"ok":true}"#;
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                } else if req.starts_with("GET /too-large-cl ") {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oversized_body}",
-                        oversized_body.len()
-                    )
-                } else if req.starts_with("GET /too-large-stream ") {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{oversized_body}"
-                    )
-                } else {
-                    let body = "not-json";
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                let _ = socket.write_all(resp.as_bytes()).await;
-                let _ = socket.flush().await;
-                let _ = socket.shutdown().await;
-            }
-        });
-
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("build loopback client");
-
-        let ok_resp = client
-            .get(format!("http://{addr}/ok"))
-            .send()
-            .await
-            .expect("send /ok");
-        let ok_val = read_bounded_json_value(ok_resp, 64)
-            .await
-            .expect("valid small JSON should succeed");
-        assert_eq!(ok_val["ok"], true);
-
-        let cl_resp = client
-            .get(format!("http://{addr}/too-large-cl"))
-            .send()
-            .await
-            .expect("send /too-large-cl");
-        let cl_err = read_bounded_json_value(cl_resp, 64)
-            .await
-            .expect_err("oversized Content-Length should fail");
-        assert!(cl_err.contains("exceeded"), "unexpected error: {cl_err}");
-
-        let stream_resp = client
-            .get(format!("http://{addr}/too-large-stream"))
-            .send()
-            .await
-            .expect("send /too-large-stream");
-        let stream_err = read_bounded_json_value(stream_resp, 64)
-            .await
-            .expect_err("oversized streamed body should fail");
-        assert!(
-            stream_err.contains("exceeded"),
-            "unexpected error: {stream_err}"
-        );
-
-        let bad_resp = client
-            .get(format!("http://{addr}/bad-json"))
-            .send()
-            .await
-            .expect("send /bad-json");
-        let bad_err = read_bounded_json_value(bad_resp, 64)
-            .await
-            .expect_err("malformed JSON should fail");
-        assert!(
-            bad_err.contains("JSON parse error"),
-            "unexpected error: {bad_err}"
-        );
-
-        server.abort();
     }
 }

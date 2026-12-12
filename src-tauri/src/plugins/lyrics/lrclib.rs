@@ -1,5 +1,7 @@
+use super::LyricsQuery;
 use crate::config::{DoNotTrackConfig, LyricsProviderId, SyncedLyricsConfig};
 use crate::models::LyricsResult;
+use crate::net::read_bounded_json_checked;
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::plugins::lyrics::lrc::parse_lrc;
 use reqwest::Client;
@@ -110,59 +112,40 @@ pub fn clean_lyrics_title(raw: &str) -> String {
         .to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_lrclib_lyrics(
     http: &Client,
-    title: &str,
-    artist: &str,
-    album: Option<&str>,
-    duration_secs: u32,
+    query: &LyricsQuery<'_>,
     lyrics_cfg: &SyncedLyricsConfig,
     dnt_cfg: &DoNotTrackConfig,
     dnt_guard: &DoNotTrackGuard,
 ) -> Option<LyricsResult> {
-    fetch_lrclib_lyrics_from_base(
-        LRCLIB_BASE,
-        http,
-        title,
-        artist,
-        album,
-        duration_secs,
-        lyrics_cfg,
-        dnt_cfg,
-        dnt_guard,
-    )
-    .await
+    fetch_lrclib_lyrics_from_base(LRCLIB_BASE, http, query, lyrics_cfg, dnt_cfg, dnt_guard).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_lrclib_lyrics_from_base(
     base_url: &str,
     http: &Client,
-    title: &str,
-    artist: &str,
-    album: Option<&str>,
-    duration_secs: u32,
+    query: &LyricsQuery<'_>,
     lyrics_cfg: &SyncedLyricsConfig,
     dnt_cfg: &DoNotTrackConfig,
     dnt_guard: &DoNotTrackGuard,
 ) -> Option<LyricsResult> {
     let headers = dnt_guard.privacy_headers(dnt_cfg);
-    let cleaned_artist = clean_lyrics_artist(artist);
-    let cleaned_title = clean_lyrics_title(title);
+    let cleaned_artist = clean_lyrics_artist(query.artist);
+    let cleaned_title = clean_lyrics_title(query.title);
     let query_artist = if cleaned_artist.is_empty() {
-        artist.trim()
+        query.artist.trim()
     } else {
         cleaned_artist.as_str()
     };
     let query_title = if cleaned_title.is_empty() {
-        title.trim()
+        query.title.trim()
     } else {
         cleaned_title.as_str()
     };
 
     // 1. Fast exact path: GET /api/get (cleaned artist & title)
-    if duration_secs > 0 && !query_artist.is_empty() && !query_title.is_empty() {
+    if query.duration_secs > 0 && !query_artist.is_empty() && !query_title.is_empty() {
         let mut req = http
             .get(format!("{base_url}/api/get"))
             .headers(headers.clone())
@@ -170,20 +153,18 @@ async fn fetch_lrclib_lyrics_from_base(
             .query(&[
                 ("artist_name", query_artist),
                 ("track_name", query_title),
-                ("duration", &duration_secs.to_string()),
+                ("duration", &query.duration_secs.to_string()),
             ]);
-        if let Some(alb) = album.filter(|a| !a.trim().is_empty()) {
+        if let Some(alb) = query.album.filter(|a| !a.trim().is_empty()) {
             req = req.query(&[("album_name", alb)]);
         }
 
         if let Ok(resp) = req.send().await {
-            if let Some(item) = super::read_bounded_json_response::<LrcLibItem>(
-                resp,
-                super::MAX_LYRICS_RESPONSE_BYTES,
-            )
-            .await
+            if let Ok(item) =
+                read_bounded_json_checked::<LrcLibItem>(resp, super::MAX_LYRICS_RESPONSE_BYTES)
+                    .await
             {
-                if let Some(res) = convert_item(item, duration_secs, false) {
+                if let Some(res) = convert_item(item, query.duration_secs, false) {
                     return Some(res);
                 }
             }
@@ -216,8 +197,8 @@ async fn fetch_lrclib_lyrics_from_base(
         }
     }
 
-    select_best_match(items, query_artist, duration_secs)
-        .and_then(|item| convert_item(item, duration_secs, inexact))
+    select_best_match(items, query_artist, query.duration_secs)
+        .and_then(|item| convert_item(item, query.duration_secs, inexact))
 }
 
 async fn search_lrclib(
@@ -234,12 +215,11 @@ async fn search_lrclib(
         .send()
         .await
     {
-        Ok(resp) => super::read_bounded_json_response::<Vec<LrcLibItem>>(
-            resp,
-            super::MAX_LYRICS_RESPONSE_BYTES,
-        )
-        .await
-        .unwrap_or_default(),
+        Ok(resp) => {
+            read_bounded_json_checked::<Vec<LrcLibItem>>(resp, super::MAX_LYRICS_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default()
+        }
         Err(_) => Vec::new(),
     }
 }
@@ -571,6 +551,15 @@ mod tests {
         let dnt_cfg = DoNotTrackConfig::default();
         let dnt_guard = DoNotTrackGuard::new();
 
+        let query = LyricsQuery {
+            video_id: "test_vid",
+            title: "Helvegen",
+            artist: "Wardruna",
+            album: None,
+            duration_secs: 300,
+            forced_provider: None,
+        };
+
         let exact_only_cfg = SyncedLyricsConfig {
             show_inexact: false,
             ..Default::default()
@@ -578,10 +567,7 @@ mod tests {
         let res_no_inexact = fetch_lrclib_lyrics_from_base(
             &base_url,
             &client,
-            "Helvegen",
-            "Wardruna",
-            None,
-            300,
+            &query,
             &exact_only_cfg,
             &dnt_cfg,
             &dnt_guard,
@@ -597,10 +583,7 @@ mod tests {
         let res_inexact = fetch_lrclib_lyrics_from_base(
             &base_url,
             &client,
-            "Helvegen",
-            "Wardruna",
-            None,
-            300,
+            &query,
             &allow_inexact_cfg,
             &dnt_cfg,
             &dnt_guard,

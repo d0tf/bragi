@@ -1,6 +1,7 @@
 use crate::auth::{YTM_WEB_CLIENT_VERSION, build_web_remix_auth_headers};
 use crate::config::DoNotTrackConfig;
 use crate::models::{CollectionDetail, HomeShelf, LibraryData, ShelfItem, TrackItem};
+use crate::net::{MAX_INNERTUBE_JSON_BYTES, read_bounded_json};
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use reqwest::Client;
 use rustypipe::client::RustyPipe;
@@ -15,10 +16,9 @@ use super::parsers::{
     extract_web_remix_playlists, extract_web_remix_tracks, parse_data_api_playlist_items,
 };
 use super::{
-    MAX_INNERTUBE_JSON_BYTES, TV_BROWSE_URL, YT_DATA_API_BASE, YTM_BROWSE_URL, YTM_LIKE_URL,
-    YTM_NEXT_URL, YTM_REMOVE_LIKE_URL, best_json_thumbnail, best_thumbnail,
-    extract_artist_id_from_runs, extract_text, is_valid_youtube_id, map_rp_track,
-    parse_iso8601_duration, read_bounded_json_value, track_to_shelf_item,
+    TV_BROWSE_URL, YT_DATA_API_BASE, YTM_BROWSE_URL, YTM_LIKE_URL, YTM_NEXT_URL,
+    YTM_REMOVE_LIKE_URL, best_json_thumbnail, best_thumbnail, extract_artist_id_from_runs,
+    extract_text, is_valid_youtube_id, map_rp_track, parse_iso8601_duration, track_to_shelf_item,
 };
 /// Execute an authenticated `TVHTML5` InnerTube `/browse` request using the OAuth Bearer token.
 async fn tv_browse(http: &Client, access_token: &str, browse_id: &str) -> Result<Value, String> {
@@ -50,7 +50,7 @@ async fn tv_browse(http: &Client, access_token: &str, browse_id: &str) -> Result
         return Err(format!("TVHTML5 browse HTTP {}", resp.status()));
     }
 
-    read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES)
+    read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES)
         .await
         .map_err(|e| format!("TVHTML5 browse JSON error: {e}"))
 }
@@ -72,7 +72,7 @@ async fn fetch_data_api_playlists(
     if !resp.status().is_success() {
         return Err(format!("Data API playlists HTTP {}", resp.status()));
     }
-    let val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await?;
+    let val: Value = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await?;
     let mut out = Vec::new();
     if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
         for item in items {
@@ -136,7 +136,7 @@ async fn fetch_data_api_playlist_tracks(
     if !resp.status().is_success() {
         return Err(format!("Data API playlistItems HTTP {}", resp.status()));
     }
-    let val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await?;
+    let val: Value = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await?;
     Ok(parse_data_api_playlist_items(&val))
 }
 
@@ -157,7 +157,7 @@ async fn fetch_data_api_liked_videos(
     if !resp.status().is_success() {
         return Err(format!("Data API liked videos HTTP {}", resp.status()));
     }
-    let val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await?;
+    let val: Value = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await?;
     let mut out = Vec::new();
     if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
         for item in items {
@@ -290,7 +290,7 @@ async fn web_remix_browse_to_url(
         return Err(format!("WEB_REMIX browse HTTP {}", resp.status()));
     }
 
-    let mut val = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES)
+    let mut val: Value = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES)
         .await
         .map_err(|e| format!("WEB_REMIX browse json error: {e}"))?;
 
@@ -1624,7 +1624,7 @@ async fn fetch_web_remix_radio_at(
         .await
     {
         if resp.status().is_success() {
-            if let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await {
+            if let Ok(val) = read_bounded_json::<Value>(resp, MAX_INNERTUBE_JSON_BYTES).await {
                 let mut tracks = Vec::new();
                 extract_next_radio_tracks(&val, &mut tracks, 28);
                 let tracks = exclude_radio_seed_track(tracks, video_id);

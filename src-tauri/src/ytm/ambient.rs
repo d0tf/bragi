@@ -1,18 +1,18 @@
 use crate::auth::YTM_WEB_CLIENT_VERSION;
 use crate::models::ResolvedVideoStream;
+use crate::net::{MAX_INNERTUBE_JSON_BYTES, is_valid_https_public_url, read_bounded_json};
 use reqwest::Client;
-use reqwest::header::{RANGE, USER_AGENT};
 use rustypipe::client::RustyPipe;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
 
 use super::parsers::{clean_ytm_track_subtitle, normalize_track_key};
-use super::resolver::{InnertubePlayerClient, get_or_fetch_visitor_data};
-use super::{
-    MAX_INNERTUBE_JSON_BYTES, YT_PLAYER_GAPIS_URL, YTM_NEXT_URL, is_valid_https_stream_url,
-    is_valid_youtube_id, read_bounded_json_value,
+use super::resolver::{
+    InnertubePlayerClient, get_or_fetch_visitor_data, post_innertube_player,
+    verify_tail_range_playable,
 };
+use super::{YTM_NEXT_URL, is_valid_youtube_id};
 
 /// Extract lightweight H.264 (`avc1`) MP4 video-only streams (preferring 480p–720p)
 /// for Apple Music-style muted ambient video backdrops in WebView2.
@@ -42,7 +42,7 @@ pub fn parse_innertube_player_video_streams(
         let Some(url) = f
             .get("url")
             .and_then(|v| v.as_str())
-            .filter(|u| is_valid_https_stream_url(u))
+            .filter(|u| is_valid_https_public_url(u))
         else {
             continue;
         };
@@ -106,30 +106,6 @@ pub fn parse_innertube_player_video_streams(
 
     scored.sort_by_key(|(key, _)| *key);
     scored.into_iter().map(|(_, s)| s).collect()
-}
-
-async fn verify_video_tail_playable(http: &Client, stream: &ResolvedVideoStream) -> bool {
-    let range_header = if stream.content_length > 4096 {
-        format!(
-            "bytes={}-{}",
-            stream.content_length - 4096,
-            stream.content_length - 1
-        )
-    } else {
-        "bytes=0-4095".to_string()
-    };
-
-    let mut req = http
-        .get(&stream.url)
-        .header(RANGE, range_header)
-        .timeout(Duration::from_secs(5));
-    if let Some(ref ua) = stream.user_agent {
-        req = req.header(USER_AGENT, ua.as_str());
-    }
-    match req.send().await {
-        Ok(resp) => resp.status().is_success() || resp.status().as_u16() == 206,
-        Err(_) => false,
-    }
 }
 
 /// Extract the official paired Music Video `counterpart` ID from a `WEB_REMIX /next` response
@@ -261,7 +237,7 @@ async fn lookup_ytm_counterpart_mv(http: &Client, video_id: &str) -> (Option<Str
     if !resp.status().is_success() {
         return (None, false);
     }
-    let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await else {
+    let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await else {
         return (None, false);
     };
     extract_next_counterpart_video_id(&val, video_id)
@@ -381,39 +357,30 @@ pub async fn resolve_ambient_video_stream(
     ];
 
     for tier in tiers {
-        let (mut client_obj, ua, _) = tier.client_payload();
-        if let Some(ref vd) = visitor_data {
-            client_obj["visitorData"] = json!(vd);
-        }
-
-        let body = json!({
-            "videoId": target_id,
-            "context": { "client": client_obj },
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        });
-        let mut req = http
-            .post(YT_PLAYER_GAPIS_URL)
-            .header(USER_AGENT, ua)
-            .timeout(Duration::from_secs(6))
-            .json(&body);
-        if let Some(ref vd) = visitor_data {
-            req = req.header("X-Goog-Visitor-Id", vd.as_str());
-        }
-
-        let Ok(resp) = req.send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(val) = read_bounded_json_value(resp, MAX_INNERTUBE_JSON_BYTES).await else {
+        let Ok((val, ua, _)) = post_innertube_player(
+            http,
+            &target_id,
+            tier,
+            visitor_data.as_deref(),
+            Duration::from_secs(6),
+        )
+        .await
+        else {
             continue;
         };
 
         let candidates = parse_innertube_player_video_streams(&val, Some(ua), is_music_video);
         for cand in candidates.into_iter().take(2) {
-            if verify_video_tail_playable(http, &cand).await {
+            if verify_tail_range_playable(
+                http,
+                &cand.url,
+                cand.content_length,
+                cand.user_agent.as_deref(),
+                Duration::from_secs(5),
+            )
+            .await
+            .is_ok()
+            {
                 return Some(cand);
             }
         }
