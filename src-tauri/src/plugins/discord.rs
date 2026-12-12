@@ -217,10 +217,8 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
                     paused_since = None;
                     pending_send_at = None;
                     force_immediate_flush = false;
-                    if connected {
-                        if let Some(c) = client.as_mut() {
-                            let _ = c.clear_activity();
-                        }
+                    if connected && let Some(c) = client.as_mut() {
+                        let _ = c.clear_activity();
                     }
                 }
                 DiscordCommand::UpdateTrack {
@@ -284,13 +282,11 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
         }
 
         let flush_now = Instant::now();
-        if !connected {
-            if can_attempt_connect(last_connect_attempt, flush_now, RECONNECT_BACKOFF) {
-                last_connect_attempt = Some(flush_now);
-                try_connect(&mut client, &mut connected);
-                if connected && last_track.is_some() && pending_send_at.is_none() {
-                    force_immediate_flush = true;
-                }
+        if !connected && can_attempt_connect(last_connect_attempt, flush_now, RECONNECT_BACKOFF) {
+            last_connect_attempt = Some(flush_now);
+            try_connect(&mut client, &mut connected);
+            if connected && last_track.is_some() && pending_send_at.is_none() {
+                force_immediate_flush = true;
             }
         }
 
@@ -326,16 +322,17 @@ fn run_discord_worker(mut cfg: DiscordConfig, rx: mpsc::Receiver<DiscordCommand>
         }
 
         // Auto-clear presence after pause inactivity timeout
-        if connected && cfg.activity_timeout_enabled && cfg.clear_on_pause_timeout_secs > 0 {
-            if let Some(since) = paused_since {
-                if since.elapsed() >= Duration::from_secs(cfg.clear_on_pause_timeout_secs) {
-                    if let Some(c) = client.as_mut() {
-                        let _ = c.clear_activity();
-                    }
-                    paused_since = None;
-                    pending_send_at = None;
-                }
+        if connected
+            && cfg.activity_timeout_enabled
+            && cfg.clear_on_pause_timeout_secs > 0
+            && let Some(since) = paused_since
+            && since.elapsed() >= Duration::from_secs(cfg.clear_on_pause_timeout_secs)
+        {
+            if let Some(c) = client.as_mut() {
+                let _ = c.clear_activity();
             }
+            paused_since = None;
+            pending_send_at = None;
         }
     }
 }
@@ -442,20 +439,22 @@ fn send_presence(
         payload = payload.details_url(url);
     }
 
-    if is_playing && !cfg.hide_duration_left && duration_secs > 1.0 {
-        if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            let now_secs = now.as_secs_f64();
-            let start = (now_secs - position_secs).max(0.0) as i64;
-            let end = (start as f64 + duration_secs) as i64;
-            payload = payload.timestamps(activity::Timestamps::new().start(start).end(end));
-        }
+    if is_playing
+        && !cfg.hide_duration_left
+        && duration_secs > 1.0
+        && let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH)
+    {
+        let now_secs = now.as_secs_f64();
+        let start = (now_secs - position_secs).max(0.0) as i64;
+        let end = (start as f64 + duration_secs) as i64;
+        payload = payload.timestamps(activity::Timestamps::new().start(start).end(end));
     }
 
-    if cfg.show_listen_button {
-        if let Some(ref url) = watch_url {
-            let buttons = vec![activity::Button::new("Listen on Bragi", url)];
-            payload = payload.buttons(buttons);
-        }
+    if cfg.show_listen_button
+        && let Some(ref url) = watch_url
+    {
+        let buttons = vec![activity::Button::new("Listen on Bragi", url)];
+        payload = payload.buttons(buttons);
     }
 
     ipc.set_activity(payload).is_ok()

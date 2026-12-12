@@ -266,10 +266,10 @@ impl CacheStorage for SecureCacheStorage {
 
         let mut secret_map = serde_json::Map::new();
         for key in SENSITIVE_CACHE_KEYS {
-            if let Some(val) = obj.remove(key) {
-                if !val.is_null() {
-                    secret_map.insert(key.to_string(), val);
-                }
+            if let Some(val) = obj.remove(key)
+                && !val.is_null()
+            {
+                secret_map.insert(key.to_string(), val);
             }
         }
 
@@ -335,10 +335,10 @@ impl CacheStorage for SecureCacheStorage {
             }
 
             for key in SENSITIVE_CACHE_KEYS {
-                if let Some(val) = secret_map.get(key) {
-                    if !val.is_null() {
-                        merged_secrets.insert(key.to_string(), val.clone());
-                    }
+                if let Some(val) = secret_map.get(key)
+                    && !val.is_null()
+                {
+                    merged_secrets.insert(key.to_string(), val.clone());
                 }
             }
         }

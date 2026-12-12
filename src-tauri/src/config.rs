@@ -8,10 +8,10 @@ static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Atomically write `contents` to `path` by writing to a unique sibling temp file,
 /// syncing it to disk, and renaming it over `path`.
 pub fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
 
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);

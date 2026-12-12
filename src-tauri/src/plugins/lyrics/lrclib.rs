@@ -159,15 +159,13 @@ async fn fetch_lrclib_lyrics_from_base(
             req = req.query(&[("album_name", alb)]);
         }
 
-        if let Ok(resp) = req.send().await {
-            if let Ok(item) =
+        if let Ok(resp) = req.send().await
+            && let Ok(item) =
                 read_bounded_json_checked::<LrcLibItem>(resp, super::MAX_LYRICS_RESPONSE_BYTES)
                     .await
-            {
-                if let Some(res) = convert_item(item, query.duration_secs, false) {
-                    return Some(res);
-                }
-            }
+            && let Some(res) = convert_item(item, query.duration_secs, false)
+        {
+            return Some(res);
         }
     }
 
@@ -302,12 +300,12 @@ fn select_best_match(
     });
 
     let best = filtered.into_iter().next()?;
-    if duration_secs > 0 {
-        if let Some(item_dur) = best.duration {
-            if item_dur > 0.0 && (item_dur - dur).abs() > 20.0 {
-                return None;
-            }
-        }
+    if duration_secs > 0
+        && let Some(item_dur) = best.duration
+        && item_dur > 0.0
+        && (item_dur - dur).abs() > 20.0
+    {
+        return None;
     }
     Some(best)
 }

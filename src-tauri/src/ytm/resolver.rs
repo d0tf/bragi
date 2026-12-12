@@ -451,10 +451,9 @@ async fn select_verified_stream(
         .iter()
         .find(|c| !c.info.codec.eq_ignore_ascii_case(&primary.info.codec))
         .cloned()
+        && verify_stream_tail_playable(http, &alt).await
     {
-        if verify_stream_tail_playable(http, &alt).await {
-            return Some((alt, available_infos));
-        }
+        return Some((alt, available_infos));
     }
 
     None
@@ -487,10 +486,9 @@ pub async fn resolve_audio_streams(
     ] {
         if let Ok(tier_streams) =
             resolve_via_innertube_client(http, video_id, client_kind, visitor_data.as_deref()).await
+            && let Some(verified) = select_verified_stream(http, tier_streams, quality_cfg).await
         {
-            if let Some(verified) = select_verified_stream(http, tier_streams, quality_cfg).await {
-                return Ok(verified);
-            }
+            return Ok(verified);
         }
     }
 

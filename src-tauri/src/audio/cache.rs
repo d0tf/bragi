@@ -184,16 +184,17 @@ fn validate_downloaded_payload(
         return Err("Audio payload is empty");
     }
 
-    if let Some(ct) = content_type {
-        if !is_allowed_audio_content_type(ct) {
-            return Err("Unexpected non-audio Content-Type");
-        }
+    if let Some(ct) = content_type
+        && !is_allowed_audio_content_type(ct)
+    {
+        return Err("Unexpected non-audio Content-Type");
     }
 
-    if let Some(expected) = expected_len {
-        if expected > 0 && bytes.len() as u64 != expected {
-            return Err("Downloaded payload length does not match expected Content-Length");
-        }
+    if let Some(expected) = expected_len
+        && expected > 0
+        && bytes.len() as u64 != expected
+    {
+        return Err("Downloaded payload length does not match expected Content-Length");
     }
 
     validate_container_header(bytes, ext)
@@ -674,12 +675,11 @@ impl AudioCache {
             ));
         }
 
-        if let Some(epoch) = expected_epoch {
-            if !self.inner.enabled.load(Ordering::SeqCst)
-                || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch
-            {
-                return Ok(false);
-            }
+        if let Some(epoch) = expected_epoch
+            && (!self.inner.enabled.load(Ordering::SeqCst)
+                || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch)
+        {
+            return Ok(false);
         }
 
         let ext = safe_extension_for_mime(&stream.mime_type);
@@ -690,21 +690,19 @@ impl AudioCache {
 
         let (save_seq, persisted) = {
             let mut index = self.inner.index.lock();
-            if let Some(epoch) = expected_epoch {
-                if !self.inner.enabled.load(Ordering::SeqCst)
-                    || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch
-                {
-                    let _ = std::fs::remove_file(&target_path);
-                    return Ok(false);
-                }
+            if let Some(epoch) = expected_epoch
+                && (!self.inner.enabled.load(Ordering::SeqCst)
+                    || self.inner.clear_epoch.load(Ordering::SeqCst) != epoch)
+            {
+                let _ = std::fs::remove_file(&target_path);
+                return Ok(false);
             }
 
-            if let Some(prev) = index.entries.get(video_id) {
-                if prev.file_name != file_name
-                    && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
-                {
-                    let _ = std::fs::remove_file(self.inner.cache_dir.join(&prev.file_name));
-                }
+            if let Some(prev) = index.entries.get(video_id)
+                && prev.file_name != file_name
+                && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
+            {
+                let _ = std::fs::remove_file(self.inner.cache_dir.join(&prev.file_name));
             }
 
             let ts = index.next_timestamp();
@@ -925,23 +923,23 @@ impl AudioCache {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        if let Some(ref ct) = content_type {
-            if !is_allowed_audio_content_type(ct) {
-                tracing::debug!(
-                    "Skipping audio cache download for {video_id}: unexpected Content-Type '{ct}'"
-                );
-                return false;
-            }
+        if let Some(ref ct) = content_type
+            && !is_allowed_audio_content_type(ct)
+        {
+            tracing::debug!(
+                "Skipping audio cache download for {video_id}: unexpected Content-Type '{ct}'"
+            );
+            return false;
         }
 
         let resp_content_len = resp.content_length();
-        if let Some(cl) = resp_content_len {
-            if cl > max_allowed {
-                tracing::debug!(
-                    "Skipping audio cache download for {video_id}: response length {cl} exceeds limit {max_allowed}"
-                );
-                return false;
-            }
+        if let Some(cl) = resp_content_len
+            && cl > max_allowed
+        {
+            tracing::debug!(
+                "Skipping audio cache download for {video_id}: response length {cl} exceeds limit {max_allowed}"
+            );
+            return false;
         }
         let expected_len = resp_content_len
             .or_else(|| (stream.content_length > 0).then_some(stream.content_length));
@@ -965,10 +963,10 @@ impl AudioCache {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamWriteMsg>(2);
 
         let writer_task = tokio::task::spawn_blocking(move || -> io::Result<bool> {
-            if let Some(parent) = tmp_for_writer.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = tmp_for_writer.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
             let file = std::fs::File::create(&tmp_for_writer)?;
             let mut writer = BufWriter::with_capacity(64 * 1024, file);
@@ -1085,13 +1083,14 @@ impl AudioCache {
                     );
                     aborted = true;
                 }
-            } else if let Some(expected) = expected_len {
-                if expected > 0 && total_bytes != expected {
-                    tracing::debug!(
-                        "Rejecting downloaded audio cache payload for {video_id}: Downloaded payload length does not match expected Content-Length"
-                    );
-                    aborted = true;
-                }
+            } else if let Some(expected) = expected_len
+                && expected > 0
+                && total_bytes != expected
+            {
+                tracing::debug!(
+                    "Rejecting downloaded audio cache payload for {video_id}: Downloaded payload length does not match expected Content-Length"
+                );
+                aborted = true;
             }
         }
 
@@ -1146,12 +1145,11 @@ impl AudioCache {
                     let _ = std::fs::remove_file(&target_path);
                     return Ok(false);
                 }
-                if let Some(prev) = index.entries.get(&vid) {
-                    if prev.file_name != file_name
-                        && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
-                    {
-                        let _ = std::fs::remove_file(inner.cache_dir.join(&prev.file_name));
-                    }
+                if let Some(prev) = index.entries.get(&vid)
+                    && prev.file_name != file_name
+                    && is_safe_cache_file_name(&prev.video_id, &prev.file_name)
+                {
+                    let _ = std::fs::remove_file(inner.cache_dir.join(&prev.file_name));
                 }
                 let ts = index.next_timestamp();
                 index.entries.insert(

@@ -46,10 +46,10 @@ pub async fn get_home_feed(
     state: State<'_, SharedAppState>,
     force: Option<bool>,
 ) -> Result<Vec<HomeShelf>, String> {
-    if should_use_cache(force) {
-        if let Some(cached) = state.fetch_cache.lock().get_home() {
-            return Ok(cached);
-        }
+    if should_use_cache(force)
+        && let Some(cached) = state.fetch_cache.lock().get_home()
+    {
+        return Ok(cached);
     }
     let login_gen = state.auth.current_login_generation();
     let is_logged_in = state.auth.get_state().await.is_logged_in;
@@ -82,10 +82,10 @@ pub async fn search_music(
     if q.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    if should_use_cache(force) {
-        if let Some(cached) = state.fetch_cache.lock().get_search(q) {
-            return Ok(cached);
-        }
+    if should_use_cache(force)
+        && let Some(cached) = state.fetch_cache.lock().get_search(q)
+    {
+        return Ok(cached);
     }
     let (tracks_res, colls_res) = tokio::join!(
         ytm::search_tracks(&state.rustypipe, q),
@@ -109,10 +109,10 @@ pub async fn get_collection_detail(
     force: Option<bool>,
 ) -> Result<CollectionDetail, String> {
     validate_browse_id(&id, "Invalid collection ID")?;
-    if should_use_cache(force) {
-        if let Some(cached) = state.fetch_cache.lock().get_collection(&kind, &id) {
-            return Ok(cached);
-        }
+    if should_use_cache(force)
+        && let Some(cached) = state.fetch_cache.lock().get_collection(&kind, &id)
+    {
+        return Ok(cached);
     }
     let login_gen = state.auth.current_login_generation();
     let is_logged_in = state.auth.get_state().await.is_logged_in;
@@ -181,10 +181,10 @@ pub async fn get_library_data(
     force: Option<bool>,
 ) -> Result<LibraryData, String> {
     let local_recent = state.local_recent.lock().clone();
-    if should_use_cache(force) {
-        if let Some(cached) = state.fetch_cache.lock().get_library() {
-            return Ok(overlay_library_local_recent(cached, local_recent));
-        }
+    if should_use_cache(force)
+        && let Some(cached) = state.fetch_cache.lock().get_library()
+    {
+        return Ok(overlay_library_local_recent(cached, local_recent));
     }
     let login_gen = state.auth.current_login_generation();
     let is_logged_in = state.auth.get_state().await.is_logged_in;

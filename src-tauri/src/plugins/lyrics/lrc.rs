@@ -45,14 +45,12 @@ pub fn parse_lrc(raw: &str, song_duration_ms: Option<u64>) -> Vec<LyricLine> {
 
         if timestamps.is_empty() {
             // Check for [offset:±ms] metadata tag
-            if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                if let Some((tag, val)) = inner.split_once(':') {
-                    if tag.trim().eq_ignore_ascii_case("offset") {
-                        if let Ok(parsed) = val.trim().parse::<i64>() {
-                            offset_ms = parsed;
-                        }
-                    }
-                }
+            if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                && let Some((tag, val)) = inner.split_once(':')
+                && tag.trim().eq_ignore_ascii_case("offset")
+                && let Ok(parsed) = val.trim().parse::<i64>()
+            {
+                offset_ms = parsed;
             }
             continue;
         }

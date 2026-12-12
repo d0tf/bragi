@@ -47,15 +47,14 @@ impl FetchCache {
     }
 
     pub fn put_collection(&mut self, kind: &str, id: &str, detail: CollectionDetail) {
-        if self.collections.len() >= MAX_CACHED_COLLECTIONS {
-            if let Some(oldest) = self
+        if self.collections.len() >= MAX_CACHED_COLLECTIONS
+            && let Some(oldest) = self
                 .collections
                 .iter()
                 .min_by_key(|(_, (ts, _))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                self.collections.remove(&oldest);
-            }
+        {
+            self.collections.remove(&oldest);
         }
         self.collections
             .insert((kind.to_string(), id.to_string()), (Instant::now(), detail));
@@ -71,15 +70,14 @@ impl FetchCache {
 
     pub fn put_search(&mut self, query: &str, res: (Vec<TrackItem>, Vec<ShelfItem>)) {
         let key = query.trim().to_lowercase();
-        if self.searches.len() >= MAX_CACHED_SEARCHES {
-            if let Some(oldest) = self
+        if self.searches.len() >= MAX_CACHED_SEARCHES
+            && let Some(oldest) = self
                 .searches
                 .iter()
                 .min_by_key(|(_, (ts, _))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                self.searches.remove(&oldest);
-            }
+        {
+            self.searches.remove(&oldest);
         }
         self.searches.insert(key, (Instant::now(), res));
     }
@@ -406,11 +404,11 @@ pub(crate) fn get_ambient_video_at(
     key: &str,
     now: Instant,
 ) -> Option<ResolvedVideoStream> {
-    if let Some((ts, _)) = map.get(key) {
-        if now.saturating_duration_since(*ts) >= AMBIENT_VIDEO_TTL {
-            map.remove(key);
-            return None;
-        }
+    if let Some((ts, _)) = map.get(key)
+        && now.saturating_duration_since(*ts) >= AMBIENT_VIDEO_TTL
+    {
+        map.remove(key);
+        return None;
     }
     map.get(key).map(|(_, s)| s.clone())
 }
@@ -435,14 +433,13 @@ impl AppState {
         let now = Instant::now();
         let mut map = self.ambient_videos.lock();
         map.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < AMBIENT_VIDEO_TTL);
-        if map.len() >= MAX_AMBIENT_VIDEOS {
-            if let Some(oldest) = map
+        if map.len() >= MAX_AMBIENT_VIDEOS
+            && let Some(oldest) = map
                 .iter()
                 .min_by_key(|(_, (ts, _))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
-            }
+        {
+            map.remove(&oldest);
         }
         map.insert(key, (now, stream));
     }
@@ -545,10 +542,10 @@ impl AppState {
         let Some(session) = session_opt else {
             return;
         };
-        if let Ok(json) = serde_json::to_string(&session) {
-            if let Err(e) = crate::config::atomic_write_file(&self.session_path, json.as_bytes()) {
-                tracing::warn!("Failed to persist session: {e}");
-            }
+        if let Ok(json) = serde_json::to_string(&session)
+            && let Err(e) = crate::config::atomic_write_file(&self.session_path, json.as_bytes())
+        {
+            tracing::warn!("Failed to persist session: {e}");
         }
     }
 
@@ -594,10 +591,10 @@ impl AppState {
         if let Ok(json) = serde_json::to_string(&session) {
             let task = move || {
                 let _guard = Self::session_write_lock().lock();
-                if Self::session_save_seq().load(Ordering::SeqCst) == seq {
-                    if let Err(e) = crate::config::atomic_write_file(&path, json.as_bytes()) {
-                        tracing::warn!("Failed to persist session: {e}");
-                    }
+                if Self::session_save_seq().load(Ordering::SeqCst) == seq
+                    && let Err(e) = crate::config::atomic_write_file(&path, json.as_bytes())
+                {
+                    tracing::warn!("Failed to persist session: {e}");
                 }
             };
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -628,10 +625,10 @@ impl AppState {
         let path = self.recent_path.clone();
         let task = move || {
             let _guard = RECENT_WRITE_LOCK.lock();
-            if RECENT_SAVE_SEQ.load(Ordering::SeqCst) == seq {
-                if let Err(e) = crate::config::atomic_write_file(&path, json.as_bytes()) {
-                    tracing::warn!("Failed to persist recent tracks: {e}");
-                }
+            if RECENT_SAVE_SEQ.load(Ordering::SeqCst) == seq
+                && let Err(e) = crate::config::atomic_write_file(&path, json.as_bytes())
+            {
+                tracing::warn!("Failed to persist recent tracks: {e}");
             }
         };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -660,16 +657,16 @@ impl AppState {
             });
             if let Err(err) = res {
                 tracing::warn!("SMTC set_metadata failed (retrying without cover): {err}");
-                if cover.is_some() {
-                    if let Err(retry_err) = controls.set_metadata(souvlaki::MediaMetadata {
+                if cover.is_some()
+                    && let Err(retry_err) = controls.set_metadata(souvlaki::MediaMetadata {
                         title: Some(&track.title),
                         artist: Some(&track.artist),
                         album: track.album.as_deref(),
                         cover_url: None,
                         duration: dur,
-                    }) {
-                        tracing::warn!("SMTC set_metadata retry failed: {retry_err}");
-                    }
+                    })
+                {
+                    tracing::warn!("SMTC set_metadata retry failed: {retry_err}");
                 }
             }
         }
@@ -693,10 +690,10 @@ impl AppState {
     }
 
     pub fn update_smtc_stopped(&self) {
-        if let Some(controls) = self.smtc.lock().as_mut() {
-            if let Err(err) = controls.set_playback(souvlaki::MediaPlayback::Stopped) {
-                tracing::warn!("SMTC set_playback(Stopped) failed: {err}");
-            }
+        if let Some(controls) = self.smtc.lock().as_mut()
+            && let Err(err) = controls.set_playback(souvlaki::MediaPlayback::Stopped)
+        {
+            tracing::warn!("SMTC set_playback(Stopped) failed: {err}");
         }
     }
 

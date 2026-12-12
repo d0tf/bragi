@@ -299,13 +299,13 @@ pub fn purge_dir_best_effort_sync(path: &std::path::Path) {
     if !path.exists() {
         return;
     }
-    if let Err(err) = std::fs::remove_dir_all(path) {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            tracing::debug!(
-                "Deferred ephemeral WebView profile cleanup for {} until next startup: {err}",
-                path.display()
-            );
-        }
+    if let Err(err) = std::fs::remove_dir_all(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(
+            "Deferred ephemeral WebView profile cleanup for {} until next startup: {err}",
+            path.display()
+        );
     }
 }
 
@@ -587,20 +587,20 @@ impl AuthManager {
                 .to_string()
         })?;
 
-        if let Some(generation) = expected_generation {
-            if !self.is_login_generation_current(generation) {
-                return Err("Sign-in was cancelled".into());
-            }
+        if let Some(generation) = expected_generation
+            && !self.is_login_generation_current(generation)
+        {
+            return Err("Sign-in was cancelled".into());
         }
 
         // Serialize cookie_store persistence, RustyPipe cookie sync, and rollback cleanup under
         // `ytm_cookie` (preserving `ytm_cookie -> state` lock order) so a superseded login
         // cleans up before a newer concurrent login acquires the lock and saves its cookie.
         let mut ytm_guard = self.ytm_cookie.lock().await;
-        if let Some(generation) = expected_generation {
-            if !self.is_login_generation_current(generation) {
-                return Err("Sign-in was cancelled".into());
-            }
+        if let Some(generation) = expected_generation
+            && !self.is_login_generation_current(generation)
+        {
+            return Err("Sign-in was cancelled".into());
         }
 
         self.cookie_store.save(&cookie).map_err(|e| {
@@ -612,22 +612,22 @@ impl AuthManager {
             tracing::warn!("RustyPipe cookie sync skipped (direct WEB_REMIX remains active): {e}");
         }
 
-        if let Some(generation) = expected_generation {
-            if !self.is_login_generation_current(generation) {
-                self.cookie_store.clear();
-                let _ = rp.user_auth_remove_cookie().await;
-                return Err("Sign-in was cancelled".into());
-            }
+        if let Some(generation) = expected_generation
+            && !self.is_login_generation_current(generation)
+        {
+            self.cookie_store.clear();
+            let _ = rp.user_auth_remove_cookie().await;
+            return Err("Sign-in was cancelled".into());
         }
 
         let mut state_guard = self.state.lock().await;
-        if let Some(generation) = expected_generation {
-            if !self.is_login_generation_current(generation) {
-                drop(state_guard);
-                self.cookie_store.clear();
-                let _ = rp.user_auth_remove_cookie().await;
-                return Err("Sign-in was cancelled".into());
-            }
+        if let Some(generation) = expected_generation
+            && !self.is_login_generation_current(generation)
+        {
+            drop(state_guard);
+            self.cookie_store.clear();
+            let _ = rp.user_auth_remove_cookie().await;
+            return Err("Sign-in was cancelled".into());
         }
         *ytm_guard = Some(cookie);
         *state_guard = profile.clone();

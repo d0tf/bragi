@@ -82,10 +82,10 @@ pub async fn fetch_web_remix_profile(http: &Client, cookie: &str) -> Option<Auth
 }
 
 pub(crate) async fn build_authenticated_state(http: &Client, rp: &RustyPipe) -> AuthState {
-    if let Ok(token) = rp.user_auth_access_token().await {
-        if let Some(profile) = fetch_google_profile(http, &token).await {
-            return profile;
-        }
+    if let Ok(token) = rp.user_auth_access_token().await
+        && let Some(profile) = fetch_google_profile(http, &token).await
+    {
+        return profile;
     }
     AuthState {
         is_logged_in: true,
@@ -196,14 +196,11 @@ async fn fetch_google_profile(http: &Client, access_token: &str) -> Option<AuthS
         .json(&tv_body)
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await
+        && let Some(parsed) = parse_accounts_list_profile(&val)
     {
-        if resp.status().is_success() {
-            if let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await {
-                if let Some(parsed) = parse_accounts_list_profile(&val) {
-                    return Some(parsed);
-                }
-            }
-        }
+        return Some(parsed);
     }
 
     // 2. Secondary: TVHTML5 InnerTube account/account_menu (recursive search)
@@ -218,14 +215,11 @@ async fn fetch_google_profile(http: &Client, access_token: &str) -> Option<AuthS
         .json(&tv_body)
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await
+        && let Some(parsed) = parse_account_menu_profile(&val)
     {
-        if resp.status().is_success() {
-            if let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await {
-                if let Some(parsed) = parse_account_menu_profile(&val) {
-                    return Some(parsed);
-                }
-            }
-        }
+        return Some(parsed);
     }
 
     // 3. Tertiary: Official YouTube Data API v3 channels?part=snippet&mine=true
@@ -234,14 +228,11 @@ async fn fetch_google_profile(http: &Client, access_token: &str) -> Option<AuthS
         .header("Authorization", format!("Bearer {access_token}"))
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await
+        && let Some(parsed) = parse_data_api_channel_profile(&val)
     {
-        if resp.status().is_success() {
-            if let Ok(val) = read_bounded_json(resp, MAX_INNERTUBE_JSON_BYTES).await {
-                if let Some(parsed) = parse_data_api_channel_profile(&val) {
-                    return Some(parsed);
-                }
-            }
-        }
+        return Some(parsed);
     }
 
     None
@@ -256,10 +247,9 @@ pub fn parse_accounts_list_profile(val: &Value) -> Option<AuthState> {
     if let Some(selected) = items
         .iter()
         .find(|item| item.get("isSelected").and_then(|v| v.as_bool()) == Some(true))
+        && let Some(prof) = extract_profile_from_renderer(selected)
     {
-        if let Some(prof) = extract_profile_from_renderer(selected) {
-            return Some(prof);
-        }
+        return Some(prof);
     }
 
     for header in headers {

@@ -317,19 +317,15 @@ mod tests {
                         let req_str = String::from_utf8_lossy(&req_buf);
                         let mut range_bounds: Option<(usize, usize)> = None;
                         for line in req_str.lines() {
-                            if let Some((name, value)) = line.split_once(':') {
-                                if name.trim().eq_ignore_ascii_case("range") {
-                                    if let Some(spec) = value.trim().strip_prefix("bytes=") {
-                                        if let Some((s, e)) = spec.split_once('-') {
-                                            if let (Ok(start), Ok(end)) =
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.trim().eq_ignore_ascii_case("range")
+                                    && let Some(spec) = value.trim().strip_prefix("bytes=")
+                                        && let Some((s, e)) = spec.split_once('-')
+                                            && let (Ok(start), Ok(end)) =
                                                 (s.parse::<usize>(), e.parse::<usize>())
                                             {
                                                 range_bounds = Some((start, end));
                                             }
-                                        }
-                                    }
-                                }
-                            }
                         }
 
                         let total = data.len();
@@ -475,11 +471,10 @@ mod tests {
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     for line in req.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("user-agent") {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("user-agent") {
                                 *seen_ua_srv.lock().unwrap() = v.trim().to_string();
                             }
-                        }
                     }
                     let body = b"OggS1234";
                     let resp = format!(

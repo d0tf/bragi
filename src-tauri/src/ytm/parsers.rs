@@ -28,30 +28,71 @@ fn extract_tv_tracks_inner(
     }
     match val {
         Value::Object(map) => {
-            if let Some(tile) = map.get("tileRenderer") {
-                if let Some(vid) = tile
+            if let Some(tile) = map.get("tileRenderer")
+                && let Some(vid) = tile
                     .pointer("/onSelectCommand/watchEndpoint/videoId")
                     .and_then(|v| v.as_str())
-                {
-                    let title = extract_text(tile.pointer("/metadata/tileMetadataRenderer/title"));
-                    let artist = tile
+            {
+                let title = extract_text(tile.pointer("/metadata/tileMetadataRenderer/title"));
+                let artist = tile
                         .pointer("/metadata/tileMetadataRenderer/lines/0/lineRenderer/items/0/lineItemRenderer/text")
                         .map(|v| extract_text(Some(v)))
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "YouTube Music".into());
-                    let dur_text = tile
+                let dur_text = tile
                         .pointer("/header/tileHeaderRenderer/thumbnailOverlays/0/thumbnailOverlayTimeStatusRenderer/text")
                         .map(|v| extract_text(Some(v)))
                         .unwrap_or_default();
+                let thumb = best_json_thumbnail(
+                    tile.pointer("/header/tileHeaderRenderer/thumbnail/thumbnails")
+                        .unwrap_or(&Value::Null),
+                );
+                if !title.is_empty() && seen.insert(vid.to_string()) {
+                    out.push(TrackItem {
+                        video_id: vid.to_string(),
+                        title,
+                        artist,
+                        artist_id: None,
+                        album: None,
+                        album_id: None,
+                        duration_secs: parse_duration_text(&dur_text),
+                        thumbnail_url: if thumb.is_empty() {
+                            format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+                        } else {
+                            thumb
+                        },
+                    });
+                    return;
+                }
+            }
+
+            for key in [
+                "playlistVideoRenderer",
+                "gridVideoRenderer",
+                "videoRenderer",
+            ] {
+                if let Some(vr) = map.get(key)
+                    && let Some(vid) = vr.get("videoId").and_then(|v| v.as_str())
+                {
+                    let title = extract_text(vr.get("title"));
+                    let artist = extract_text(
+                        vr.get("shortBylineText")
+                            .or_else(|| vr.get("longBylineText"))
+                            .or_else(|| vr.get("ownerText")),
+                    );
+                    let dur_text = extract_text(vr.get("lengthText"));
                     let thumb = best_json_thumbnail(
-                        tile.pointer("/header/tileHeaderRenderer/thumbnail/thumbnails")
-                            .unwrap_or(&Value::Null),
+                        vr.pointer("/thumbnail/thumbnails").unwrap_or(&Value::Null),
                     );
                     if !title.is_empty() && seen.insert(vid.to_string()) {
                         out.push(TrackItem {
                             video_id: vid.to_string(),
                             title,
-                            artist,
+                            artist: if artist.is_empty() {
+                                "YouTube Music".into()
+                            } else {
+                                artist
+                            },
                             artist_id: None,
                             album: None,
                             album_id: None,
@@ -63,48 +104,6 @@ fn extract_tv_tracks_inner(
                             },
                         });
                         return;
-                    }
-                }
-            }
-
-            for key in [
-                "playlistVideoRenderer",
-                "gridVideoRenderer",
-                "videoRenderer",
-            ] {
-                if let Some(vr) = map.get(key) {
-                    if let Some(vid) = vr.get("videoId").and_then(|v| v.as_str()) {
-                        let title = extract_text(vr.get("title"));
-                        let artist = extract_text(
-                            vr.get("shortBylineText")
-                                .or_else(|| vr.get("longBylineText"))
-                                .or_else(|| vr.get("ownerText")),
-                        );
-                        let dur_text = extract_text(vr.get("lengthText"));
-                        let thumb = best_json_thumbnail(
-                            vr.pointer("/thumbnail/thumbnails").unwrap_or(&Value::Null),
-                        );
-                        if !title.is_empty() && seen.insert(vid.to_string()) {
-                            out.push(TrackItem {
-                                video_id: vid.to_string(),
-                                title,
-                                artist: if artist.is_empty() {
-                                    "YouTube Music".into()
-                                } else {
-                                    artist
-                                },
-                                artist_id: None,
-                                album: None,
-                                album_id: None,
-                                duration_secs: parse_duration_text(&dur_text),
-                                thumbnail_url: if thumb.is_empty() {
-                                    format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
-                                } else {
-                                    thumb
-                                },
-                            });
-                            return;
-                        }
                     }
                 }
             }
@@ -148,72 +147,65 @@ fn extract_tv_playlists_inner(
     }
     match val {
         Value::Object(map) => {
-            if let Some(tile) = map.get("tileRenderer") {
-                if let Some(browse_id) = tile
+            if let Some(tile) = map.get("tileRenderer")
+                && let Some(browse_id) = tile
                     .pointer("/onSelectCommand/browseEndpoint/browseId")
                     .and_then(|v| v.as_str())
-                {
-                    if browse_id.starts_with("VL") || browse_id.starts_with("PL") {
-                        let clean_id = browse_id.strip_prefix("VL").unwrap_or(browse_id);
-                        let title =
-                            extract_text(tile.pointer("/metadata/tileMetadataRenderer/title"));
-                        let subtitle = tile
+                && (browse_id.starts_with("VL") || browse_id.starts_with("PL"))
+            {
+                let clean_id = browse_id.strip_prefix("VL").unwrap_or(browse_id);
+                let title = extract_text(tile.pointer("/metadata/tileMetadataRenderer/title"));
+                let subtitle = tile
                             .pointer("/metadata/tileMetadataRenderer/lines/0/lineRenderer/items/0/lineItemRenderer/text")
                             .map(|v| extract_text(Some(v)))
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "Playlist".into());
-                        let thumb = best_json_thumbnail(
-                            tile.pointer("/header/tileHeaderRenderer/thumbnail/thumbnails")
-                                .unwrap_or(&Value::Null),
-                        );
-                        if !title.is_empty()
-                            && clean_id != "WL"
-                            && seen.insert(clean_id.to_string())
-                        {
-                            out.push(ShelfItem {
-                                id: clean_id.to_string(),
-                                title,
-                                subtitle,
-                                thumbnail_url: thumb,
-                                kind: "playlist".into(),
-                                video_id: None,
-                                duration_secs: None,
-                                artist_id: None,
-                            });
-                            return;
-                        }
-                    }
+                let thumb = best_json_thumbnail(
+                    tile.pointer("/header/tileHeaderRenderer/thumbnail/thumbnails")
+                        .unwrap_or(&Value::Null),
+                );
+                if !title.is_empty() && clean_id != "WL" && seen.insert(clean_id.to_string()) {
+                    out.push(ShelfItem {
+                        id: clean_id.to_string(),
+                        title,
+                        subtitle,
+                        thumbnail_url: thumb,
+                        kind: "playlist".into(),
+                        video_id: None,
+                        duration_secs: None,
+                        artist_id: None,
+                    });
+                    return;
                 }
             }
             if let Some(pl) = map
                 .get("gridPlaylistRenderer")
                 .or_else(|| map.get("playlistRenderer"))
+                && let Some(pid) = pl.get("playlistId").and_then(|v| v.as_str())
             {
-                if let Some(pid) = pl.get("playlistId").and_then(|v| v.as_str()) {
-                    let title = extract_text(pl.get("title"));
-                    let count = extract_text(pl.get("videoCountText"));
-                    let thumb = best_json_thumbnail(
-                        pl.pointer("/thumbnail/thumbnails")
-                            .or_else(|| pl.pointer("/thumbnails/0/thumbnails"))
-                            .unwrap_or(&Value::Null),
-                    );
-                    if !title.is_empty() && seen.insert(pid.to_string()) {
-                        out.push(ShelfItem {
-                            id: pid.to_string(),
-                            title,
-                            subtitle: if count.is_empty() {
-                                "Playlist".into()
-                            } else {
-                                count
-                            },
-                            thumbnail_url: thumb,
-                            kind: "playlist".into(),
-                            video_id: None,
-                            duration_secs: None,
-                            artist_id: None,
-                        });
-                        return;
-                    }
+                let title = extract_text(pl.get("title"));
+                let count = extract_text(pl.get("videoCountText"));
+                let thumb = best_json_thumbnail(
+                    pl.pointer("/thumbnail/thumbnails")
+                        .or_else(|| pl.pointer("/thumbnails/0/thumbnails"))
+                        .unwrap_or(&Value::Null),
+                );
+                if !title.is_empty() && seen.insert(pid.to_string()) {
+                    out.push(ShelfItem {
+                        id: pid.to_string(),
+                        title,
+                        subtitle: if count.is_empty() {
+                            "Playlist".into()
+                        } else {
+                            count
+                        },
+                        thumbnail_url: thumb,
+                        kind: "playlist".into(),
+                        video_id: None,
+                        duration_secs: None,
+                        artist_id: None,
+                    });
+                    return;
                 }
             }
             for child in map.values() {
@@ -670,13 +662,12 @@ fn extract_web_remix_tracks_inner(
     }
     match val {
         Value::Object(map) => {
-            if let Some(row) = map.get("musicResponsiveListItemRenderer") {
-                if let Some(track) = parse_music_responsive_track(row) {
-                    if seen.insert(track.video_id.clone()) {
-                        out.push(track);
-                        return;
-                    }
-                }
+            if let Some(row) = map.get("musicResponsiveListItemRenderer")
+                && let Some(track) = parse_music_responsive_track(row)
+                && seen.insert(track.video_id.clone())
+            {
+                out.push(track);
+                return;
             }
             for child in map.values() {
                 if out.len() >= limit {
@@ -792,16 +783,15 @@ fn parse_music_responsive_track(row: &Value) -> Option<TrackItem> {
         }
     }
 
-    if duration_secs == 0 {
-        if let Some(fixed) = row.get("fixedColumns").and_then(|v| v.as_array()) {
-            for col in fixed {
-                let txt =
-                    extract_text(col.pointer("/musicResponsiveListItemFixedColumnRenderer/text"));
-                let parsed = parse_duration_text(&txt);
-                if parsed > 0 {
-                    duration_secs = parsed;
-                    break;
-                }
+    if duration_secs == 0
+        && let Some(fixed) = row.get("fixedColumns").and_then(|v| v.as_array())
+    {
+        for col in fixed {
+            let txt = extract_text(col.pointer("/musicResponsiveListItemFixedColumnRenderer/text"));
+            let parsed = parse_duration_text(&txt);
+            if parsed > 0 {
+                duration_secs = parsed;
+                break;
             }
         }
     }
@@ -882,53 +872,51 @@ fn extract_web_remix_playlists_inner(
     }
     match val {
         Value::Object(map) => {
-            if let Some(card) = map.get("musicTwoRowItemRenderer") {
-                if let Some(browse_id) = card
+            if let Some(card) = map.get("musicTwoRowItemRenderer")
+                && let Some(browse_id) = card
                     .pointer("/navigationEndpoint/browseEndpoint/browseId")
                     .and_then(|v| v.as_str())
-                {
-                    if browse_id.starts_with("VL") || browse_id.starts_with("PL") {
-                        let clean_id = browse_id.strip_prefix("VL").unwrap_or(browse_id);
-                        if clean_id != "LM" && clean_id != "SE" && clean_id != "WL" {
-                            let title = card
-                                .pointer("/title/runs/0/text")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            let subtitle = card
-                                .pointer("/subtitle/runs")
-                                .and_then(|v| v.as_array())
-                                .map(|runs| {
-                                    runs.iter()
-                                        .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
-                                        .collect::<String>()
-                                })
-                                .unwrap_or_else(|| "Playlist".into());
-                            let thumb = best_json_thumbnail(
-                                card.pointer(
-                                    "/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
-                                )
-                                .unwrap_or(&Value::Null),
-                            );
-                            if !title.is_empty() && seen.insert(clean_id.to_string()) {
-                                out.push(ShelfItem {
-                                    id: clean_id.to_string(),
-                                    title,
-                                    subtitle: if subtitle.is_empty() {
-                                        "Playlist".into()
-                                    } else {
-                                        subtitle
-                                    },
-                                    thumbnail_url: thumb,
-                                    kind: "playlist".into(),
-                                    video_id: None,
-                                    duration_secs: None,
-                                    artist_id: None,
-                                });
-                                return;
-                            }
-                        }
+                && (browse_id.starts_with("VL") || browse_id.starts_with("PL"))
+            {
+                let clean_id = browse_id.strip_prefix("VL").unwrap_or(browse_id);
+                if clean_id != "LM" && clean_id != "SE" && clean_id != "WL" {
+                    let title = card
+                        .pointer("/title/runs/0/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let subtitle = card
+                        .pointer("/subtitle/runs")
+                        .and_then(|v| v.as_array())
+                        .map(|runs| {
+                            runs.iter()
+                                .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                                .collect::<String>()
+                        })
+                        .unwrap_or_else(|| "Playlist".into());
+                    let thumb = best_json_thumbnail(
+                        card.pointer(
+                            "/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+                        )
+                        .unwrap_or(&Value::Null),
+                    );
+                    if !title.is_empty() && seen.insert(clean_id.to_string()) {
+                        out.push(ShelfItem {
+                            id: clean_id.to_string(),
+                            title,
+                            subtitle: if subtitle.is_empty() {
+                                "Playlist".into()
+                            } else {
+                                subtitle
+                            },
+                            thumbnail_url: thumb,
+                            kind: "playlist".into(),
+                            video_id: None,
+                            duration_secs: None,
+                            artist_id: None,
+                        });
+                        return;
                     }
                 }
             }
@@ -995,53 +983,53 @@ pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: u
     }
     match val {
         Value::Object(map) => {
-            if let Some(item) = map.get("playlistPanelVideoRenderer") {
-                if let Some(vid) = item.get("videoId").and_then(|v| v.as_str()) {
-                    let title = extract_text(item.get("title"));
-                    let byline_val = item
-                        .get("shortBylineText")
-                        .or_else(|| item.get("longBylineText"));
-                    let byline = extract_text(byline_val);
-                    let artist = clean_ytm_track_subtitle(&byline);
-                    let artist_id = extract_artist_id_from_runs(
-                        byline_val
-                            .and_then(|v| v.get("runs"))
-                            .and_then(|r| r.as_array())
-                            .map(Vec::as_slice),
-                    );
-                    let dur_text = extract_text(item.get("lengthText"));
-                    let thumb = best_json_thumbnail(
-                        item.pointer("/thumbnail/thumbnails")
-                            .unwrap_or(&Value::Null),
-                    );
-                    if !vid.is_empty() && !title.is_empty() {
-                        let cand = TrackItem {
-                            video_id: vid.to_string(),
-                            title,
-                            artist: if artist.is_empty() {
-                                "YouTube Music".into()
-                            } else {
-                                artist
-                            },
-                            artist_id,
-                            album: None,
-                            album_id: None,
-                            duration_secs: parse_duration_text(&dur_text),
-                            thumbnail_url: if thumb.is_empty() {
-                                format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
-                            } else {
-                                thumb
-                            },
-                        };
-                        if let Some(pos) = out.iter().position(|t| tracks_are_duplicate(t, &cand)) {
-                            if track_metadata_score(&cand) > track_metadata_score(&out[pos]) {
-                                out[pos] = cand;
-                            }
+            if let Some(item) = map.get("playlistPanelVideoRenderer")
+                && let Some(vid) = item.get("videoId").and_then(|v| v.as_str())
+            {
+                let title = extract_text(item.get("title"));
+                let byline_val = item
+                    .get("shortBylineText")
+                    .or_else(|| item.get("longBylineText"));
+                let byline = extract_text(byline_val);
+                let artist = clean_ytm_track_subtitle(&byline);
+                let artist_id = extract_artist_id_from_runs(
+                    byline_val
+                        .and_then(|v| v.get("runs"))
+                        .and_then(|r| r.as_array())
+                        .map(Vec::as_slice),
+                );
+                let dur_text = extract_text(item.get("lengthText"));
+                let thumb = best_json_thumbnail(
+                    item.pointer("/thumbnail/thumbnails")
+                        .unwrap_or(&Value::Null),
+                );
+                if !vid.is_empty() && !title.is_empty() {
+                    let cand = TrackItem {
+                        video_id: vid.to_string(),
+                        title,
+                        artist: if artist.is_empty() {
+                            "YouTube Music".into()
                         } else {
-                            out.push(cand);
+                            artist
+                        },
+                        artist_id,
+                        album: None,
+                        album_id: None,
+                        duration_secs: parse_duration_text(&dur_text),
+                        thumbnail_url: if thumb.is_empty() {
+                            format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+                        } else {
+                            thumb
+                        },
+                    };
+                    if let Some(pos) = out.iter().position(|t| tracks_are_duplicate(t, &cand)) {
+                        if track_metadata_score(&cand) > track_metadata_score(&out[pos]) {
+                            out[pos] = cand;
                         }
-                        return;
+                    } else {
+                        out.push(cand);
                     }
+                    return;
                 }
             }
             for child in map.values() {

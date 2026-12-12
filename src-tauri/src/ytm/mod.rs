@@ -246,10 +246,10 @@ fn extract_artist_id_from_runs(runs: Option<&[Value]>) -> Option<String> {
         if let Some(bid) = r
             .pointer("/navigationEndpoint/browseEndpoint/browseId")
             .and_then(|v| v.as_str())
+            && bid.starts_with("UC")
+            && is_valid_youtube_id(bid)
         {
-            if bid.starts_with("UC") && is_valid_youtube_id(bid) {
-                return Some(bid.to_string());
-            }
+            return Some(bid.to_string());
         }
     }
     None

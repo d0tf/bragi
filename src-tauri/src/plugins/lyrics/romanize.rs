@@ -460,14 +460,12 @@ fn kana_to_hepburn(input: &str) -> String {
 
         // Small tsu gemination (っ / ッ)
         if ch == 'っ' || ch == 'ッ' {
-            if let Some(&next) = chars.get(i + 1) {
-                if let Some(next_rom) = kana_single_romaji(next) {
-                    if let Some(first_c) = next_rom.chars().next() {
-                        if first_c.is_ascii_alphabetic() {
-                            out.push(if first_c == 'c' { 't' } else { first_c });
-                        }
-                    }
-                }
+            if let Some(&next) = chars.get(i + 1)
+                && let Some(next_rom) = kana_single_romaji(next)
+                && let Some(first_c) = next_rom.chars().next()
+                && first_c.is_ascii_alphabetic()
+            {
+                out.push(if first_c == 'c' { 't' } else { first_c });
             }
             i += 1;
             continue;
@@ -475,22 +473,22 @@ fn kana_to_hepburn(input: &str) -> String {
 
         // Prolonged sound mark (ー)
         if ch == 'ー' {
-            if let Some(last_v) = out.chars().last() {
-                if matches!(last_v, 'a' | 'i' | 'u' | 'e' | 'o') {
-                    out.push(last_v);
-                }
+            if let Some(last_v) = out.chars().last()
+                && matches!(last_v, 'a' | 'i' | 'u' | 'e' | 'o')
+            {
+                out.push(last_v);
             }
             i += 1;
             continue;
         }
 
         // Digraphs (きゃ, しゅ, ちょ, イェ, etc.)
-        if let Some(&next) = chars.get(i + 1) {
-            if let Some(di) = kana_digraph_romaji(ch, next) {
-                out.push_str(di);
-                i += 2;
-                continue;
-            }
+        if let Some(&next) = chars.get(i + 1)
+            && let Some(di) = kana_digraph_romaji(ch, next)
+        {
+            out.push_str(di);
+            i += 2;
+            continue;
         }
 
         // Single Kana

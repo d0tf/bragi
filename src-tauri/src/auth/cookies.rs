@@ -110,29 +110,28 @@ pub fn parse_cookie_input(raw: &str) -> Result<String, String> {
     }
 
     // 1. Copy as PowerShell (`New-Object System.Net.Cookie("NAME", "VALUE", ...)`)
-    if trimmed.contains("System.Net.Cookie") {
-        if let Some(cookie) = extract_powershell_cookies(trimmed) {
-            return validate_normalized_cookie(&cookie);
-        }
+    if trimmed.contains("System.Net.Cookie")
+        && let Some(cookie) = extract_powershell_cookies(trimmed)
+    {
+        return validate_normalized_cookie(&cookie);
     }
 
     // 2. Copy as cURL (Windows cmd `^"` or bash `'...'` / `"..."`)
     let lower_raw = trimmed.to_ascii_lowercase();
-    if lower_raw.starts_with("curl ")
+    if (lower_raw.starts_with("curl ")
         || lower_raw.contains(" -h ")
         || lower_raw.contains(" -b ")
-        || lower_raw.contains("--cookie")
+        || lower_raw.contains("--cookie"))
+        && let Some(cookie) = extract_curl_cookie(trimmed, &lower_raw)
     {
-        if let Some(cookie) = extract_curl_cookie(trimmed, &lower_raw) {
-            return validate_normalized_cookie(&cookie);
-        }
+        return validate_normalized_cookie(&cookie);
     }
 
     // 3. Copy as fetch (`"cookie": "..."`)
-    if trimmed.contains("fetch(") || lower_raw.contains("\"cookie\"") {
-        if let Some(cookie) = extract_fetch_cookie(trimmed, &lower_raw) {
-            return validate_normalized_cookie(&cookie);
-        }
+    if (trimmed.contains("fetch(") || lower_raw.contains("\"cookie\""))
+        && let Some(cookie) = extract_fetch_cookie(trimmed, &lower_raw)
+    {
+        return validate_normalized_cookie(&cookie);
     }
 
     // 4. Netscape cookies.txt format (tab-separated 7-column rows)
@@ -175,20 +174,20 @@ fn unescape_windows_cmd_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '^' {
-            if let Some(&next) = chars.peek() {
-                if next == '\r' || next == '\n' {
+        if c == '^'
+            && let Some(&next) = chars.peek()
+        {
+            if next == '\r' || next == '\n' {
+                chars.next();
+                if next == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
-                    if next == '\r' && chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    continue;
-                }
-                if let Some(escaped) = chars.next() {
-                    out.push(escaped);
                 }
                 continue;
             }
+            if let Some(escaped) = chars.next() {
+                out.push(escaped);
+            }
+            continue;
         }
         if c != '\r' && c != '\n' {
             out.push(c);
@@ -264,11 +263,11 @@ fn parse_quoted_tokens(s: &str) -> Vec<String> {
             let quote = c;
             let mut val = String::new();
             while let Some(ch) = chars.next() {
-                if ch == '`' || ch == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        val.push(escaped);
-                        continue;
-                    }
+                if (ch == '`' || ch == '\\')
+                    && let Some(escaped) = chars.next()
+                {
+                    val.push(escaped);
+                    continue;
                 }
                 if ch == quote {
                     break;
@@ -294,11 +293,11 @@ fn extract_fetch_cookie(raw: &str, lower: &str) -> Option<String> {
     let mut val = String::new();
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if let Some(esc) = chars.next() {
-                val.push(esc);
-                continue;
-            }
+        if ch == '\\'
+            && let Some(esc) = chars.next()
+        {
+            val.push(esc);
+            continue;
         }
         if ch == quote {
             break;

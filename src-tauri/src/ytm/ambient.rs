@@ -145,15 +145,15 @@ pub fn extract_next_counterpart_video_id(val: &Value, video_id: &str) -> (Option
                         return;
                     }
                 }
-                if let Some(item) = map.get("playlistPanelVideoRenderer") {
-                    if item.get("videoId").and_then(|s| s.as_str()) == Some(target_id) {
-                        let mtype = item
+                if let Some(item) = map.get("playlistPanelVideoRenderer")
+                    && item.get("videoId").and_then(|s| s.as_str()) == Some(target_id)
+                {
+                    let mtype = item
                             .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
                             .and_then(|s| s.as_str())
                             .unwrap_or("");
-                        if mtype.contains("OMV") || mtype.contains("UGC") {
-                            *self_is_video = true;
-                        }
+                    if mtype.contains("OMV") || mtype.contains("UGC") {
+                        *self_is_video = true;
                     }
                 }
                 for child in map.values() {
@@ -197,10 +197,10 @@ pub fn clean_mv_search_title(raw: &str) -> String {
         }
     }
     // If title has a bilingual alias separated by " - " (e.g. "砂の惑星 - DUNE"), keep the primary side
-    if let Some((left, _)) = s.split_once(" - ") {
-        if left.trim().chars().count() >= 2 {
-            s = left.trim().to_string();
-        }
+    if let Some((left, _)) = s.split_once(" - ")
+        && left.trim().chars().count() >= 2
+    {
+        s = left.trim().to_string();
     }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -301,15 +301,14 @@ pub async fn resolve_ambient_video_stream(
         };
         let q = rp.query();
         if let Ok(Ok(res)) = timeout(Duration::from_secs(5), q.music_search_videos(&search_q)).await
-        {
-            if let Some(mv) = res.items.items.iter().take(6).find(|v| {
+            && let Some(mv) = res.items.items.iter().take(6).find(|v| {
                 v.id != video_id
                     && is_valid_youtube_id(&v.id)
                     && title_matches_mv(&v.name, &core_title, title)
-            }) {
-                target_id = Some(mv.id.clone());
-                is_music_video = true;
-            }
+            })
+        {
+            target_id = Some(mv.id.clone());
+            is_music_video = true;
         }
     }
 
@@ -322,8 +321,7 @@ pub async fn resolve_ambient_video_stream(
             q.search::<rustypipe::model::VideoItem, _>(&search_q),
         )
         .await
-        {
-            if let Some(mv) = res.items.items.iter().take(6).find(|v| {
+            && let Some(mv) = res.items.items.iter().take(6).find(|v| {
                 let lower_name = v.name.to_lowercase();
                 let ch_name = v
                     .channel
@@ -338,10 +336,10 @@ pub async fn resolve_ambient_video_stream(
                     && v.id != video_id
                     && is_valid_youtube_id(&v.id)
                     && title_matches_mv(&v.name, &core_title, title)
-            }) {
-                target_id = Some(mv.id.clone());
-                is_music_video = true;
-            }
+            })
+        {
+            target_id = Some(mv.id.clone());
+            is_music_video = true;
         }
     }
 

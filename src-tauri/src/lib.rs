@@ -273,11 +273,10 @@ pub fn run() {
                 volume_percent: initial_config.precise_volume.saved_volume,
                 ..Default::default()
             };
-            if initial_config.general.resume_last_session {
-                if let Some(last_session) = load_last_session(&session_path) {
+            if initial_config.general.resume_last_session
+                && let Some(last_session) = load_last_session(&session_path) {
                     apply_last_session(&mut initial_player, last_session);
                 }
-            }
             let restored_track_meta = initial_player
                 .current_track
                 .clone()
@@ -418,8 +417,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Bragi")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
-                if code.is_none() {
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event
+                && code.is_none() {
                     let recovering = platform::windows::is_recovering_main_window();
                     let (quitting, unload_webview_in_tray, window_parked_in_tray) = app_handle
                         .try_state::<SharedAppState>()
@@ -440,6 +439,5 @@ pub fn run() {
                         api.prevent_exit();
                     }
                 }
-            }
         });
 }

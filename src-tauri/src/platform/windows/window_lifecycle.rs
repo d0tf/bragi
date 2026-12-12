@@ -1,12 +1,13 @@
+use super::smtc::{parking_smtc_hwnd, rebind_windows_smtc};
+use super::tray::cleanup_ephemeral_login_on_quit;
 use crate::state::{SavedWindowGeometry, SharedAppState};
+#[cfg(target_os = "windows")]
 use parking_lot::Mutex;
-use souvlaki::{MediaControlEvent, MediaControls, PlatformConfig, SeekDirection};
 use std::collections::VecDeque;
+#[cfg(target_os = "windows")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, WindowEvent};
 
 const MAX_WEBVIEW_RECOVERIES: usize = 3;
@@ -142,216 +143,6 @@ impl WebViewRecoveryTracker {
     }
 }
 
-#[cfg(target_os = "windows")]
-static SMTC_PARKING_HWND: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-
-#[cfg(target_os = "windows")]
-fn create_smtc_parking_hwnd() -> Option<*mut std::ffi::c_void> {
-    use windows::Win32::Foundation::HINSTANCE;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
-    use windows::core::{PCWSTR, w};
-
-    let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            w!("BragiSMTC"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(HINSTANCE(hmodule.0)),
-            None,
-        )
-    }
-    .ok()?;
-    Some(hwnd.0)
-}
-
-fn parking_smtc_hwnd() -> Option<*mut std::ffi::c_void> {
-    #[cfg(target_os = "windows")]
-    {
-        (*SMTC_PARKING_HWND.get_or_init(|| create_smtc_parking_hwnd().map(|ptr| ptr as usize)))
-            .map(|addr| addr as *mut std::ffi::c_void)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
-    }
-}
-
-/// Attach Windows System Media Transport Controls (SMTC) so hardware media keys
-/// and the Windows 10/11 volume flyout display track art and control Bragi.
-pub fn init_windows_smtc(app: &AppHandle, state: SharedAppState) -> Option<MediaControls> {
-    #[cfg(target_os = "windows")]
-    let hwnd = parking_smtc_hwnd().or_else(|| {
-        app.get_webview_window("main")
-            .and_then(|w| w.hwnd().ok().map(|h| h.0))
-    });
-    #[cfg(target_os = "windows")]
-    hwnd?;
-    #[cfg(not(target_os = "windows"))]
-    let hwnd: Option<*mut std::ffi::c_void> = None;
-
-    let config = PlatformConfig {
-        display_name: "Bragi",
-        dbus_name: "com.bragi.desktop",
-        hwnd,
-    };
-
-    let mut controls = match MediaControls::new(config) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!("Failed to initialize Windows SMTC: {err}");
-            return None;
-        }
-    };
-    let app_handle = app.clone();
-
-    if let Err(err) = controls.attach(move |event: MediaControlEvent| match event {
-        MediaControlEvent::Play => crate::commands::play_internal(&app_handle, &state),
-        MediaControlEvent::Pause => crate::commands::pause_internal(&app_handle, &state),
-        MediaControlEvent::Toggle => {
-            let _ = crate::commands::toggle_play_pause_internal(&app_handle, &state);
-        }
-        MediaControlEvent::Next => {
-            let app_h = app_handle.clone();
-            let st = state.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = crate::commands::advance_playback_next(app_h, st, false, None).await;
-            });
-        }
-        MediaControlEvent::Previous => {
-            let app_h = app_handle.clone();
-            let st = state.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = crate::commands::advance_playback_previous(app_h, st).await;
-            });
-        }
-        MediaControlEvent::Stop => crate::commands::stop_internal(&app_handle, &state),
-        MediaControlEvent::SetPosition(pos) => {
-            let _ =
-                crate::commands::seek_to_clamped_internal(&app_handle, &state, pos.0.as_secs_f64());
-        }
-        MediaControlEvent::Seek(dir) => {
-            let delta = match dir {
-                SeekDirection::Forward => 10.0,
-                SeekDirection::Backward => -10.0,
-            };
-            let _ = crate::commands::seek_delta_internal(&app_handle, &state, delta);
-        }
-        MediaControlEvent::SeekBy(dir, dur) => {
-            let delta = match dir {
-                SeekDirection::Forward => dur.as_secs_f64(),
-                SeekDirection::Backward => -dur.as_secs_f64(),
-            };
-            let _ = crate::commands::seek_delta_internal(&app_handle, &state, delta);
-        }
-        _ => {}
-    }) {
-        tracing::warn!("Failed to attach Windows SMTC handler: {err}");
-        return None;
-    }
-
-    tracing::info!("Windows SMTC media controls attached");
-    Some(controls)
-}
-
-/// Build the Windows System Tray icon and context menu (Show/Hide, Play/Pause, Next, Previous, Quit).
-pub fn init_system_tray(app: &AppHandle, state: SharedAppState) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "tray_show", "Show / Hide Bragi", true, None::<&str>)?;
-    let sep1 = PredefinedMenuItem::separator(app)?;
-    let play_item = MenuItem::with_id(app, "tray_play_pause", "Play / Pause", true, None::<&str>)?;
-    let next_item = MenuItem::with_id(app, "tray_next", "Next Track", true, None::<&str>)?;
-    let prev_item = MenuItem::with_id(app, "tray_prev", "Previous Track", true, None::<&str>)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
-    let quit_item = MenuItem::with_id(app, "tray_quit", "Quit Bragi", true, None::<&str>)?;
-
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show_item, &sep1, &play_item, &next_item, &prev_item, &sep2, &quit_item,
-        ],
-    )?;
-
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../../icons/bragi-tray-32.png"))
-        .ok()
-        .or_else(|| app.default_window_icon().cloned());
-
-    let mut builder = TrayIconBuilder::with_id("bragi-tray")
-        .tooltip("Bragi")
-        .menu(&menu)
-        .show_menu_on_left_click(false);
-
-    if let Some(ic) = icon {
-        builder = builder.icon(ic);
-    }
-
-    let state_menu = state.clone();
-    builder
-        .on_menu_event(move |app, event| match event.id.as_ref() {
-            "tray_show" => toggle_main_window(app),
-            "tray_play_pause" => {
-                let _ = crate::commands::toggle_play_pause_internal(app, &state_menu);
-            }
-            "tray_next" => {
-                let app_h = app.clone();
-                let st = state_menu.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = crate::commands::advance_playback_next(app_h, st, false, None).await;
-                });
-            }
-            "tray_prev" => {
-                let app_h = app.clone();
-                let st = state_menu.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = crate::commands::advance_playback_previous(app_h, st).await;
-                });
-            }
-            "tray_quit" => {
-                state_menu.quitting.store(true, Ordering::Release);
-                state_menu.persist_config();
-                state_menu.persist_session();
-                state_menu.discord.clear();
-                cleanup_ephemeral_login_on_quit(app, &state_menu);
-                app.exit(0);
-            }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                toggle_main_window(tray.app_handle());
-            }
-        })
-        .build(app)?;
-
-    Ok(())
-}
-
-fn rebind_windows_smtc(app: &AppHandle, state: &SharedAppState) {
-    *state.smtc.lock() = None;
-    let new_controls = init_windows_smtc(app, state.clone());
-    *state.smtc.lock() = new_controls;
-    let (track_opt, is_playing, pos) = {
-        let ps = state.player_state.lock();
-        (ps.current_track.clone(), ps.is_playing, ps.position_secs)
-    };
-    if let Some(track) = track_opt {
-        state.update_smtc_metadata(&track);
-        state.update_smtc_playback(is_playing, pos);
-    }
-}
-
 fn capture_window_geometry(win: &tauri::WebviewWindow, state: &SharedAppState) {
     if win.is_minimized().unwrap_or(false) {
         return;
@@ -362,30 +153,36 @@ fn capture_window_geometry(win: &tauri::WebviewWindow, state: &SharedAppState) {
         let mut geom = state.saved_window_geometry.lock();
         if let Some(existing) = geom.as_mut() {
             existing.maximized = true;
-        } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
-            if size.width > 0 && size.height > 0 && pos.x > -16000 && pos.y > -16000 {
-                *geom = Some(SavedWindowGeometry {
-                    x: pos.x,
-                    y: pos.y,
-                    width: size.width,
-                    height: size.height,
-                    maximized: true,
-                });
-            }
-        }
-        return;
-    }
-
-    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
-        if size.width > 0 && size.height > 0 && pos.x > -16000 && pos.y > -16000 {
-            *state.saved_window_geometry.lock() = Some(SavedWindowGeometry {
+        } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size())
+            && size.width > 0
+            && size.height > 0
+            && pos.x > -16000
+            && pos.y > -16000
+        {
+            *geom = Some(SavedWindowGeometry {
                 x: pos.x,
                 y: pos.y,
                 width: size.width,
                 height: size.height,
-                maximized: false,
+                maximized: true,
             });
         }
+        return;
+    }
+
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size())
+        && size.width > 0
+        && size.height > 0
+        && pos.x > -16000
+        && pos.y > -16000
+    {
+        *state.saved_window_geometry.lock() = Some(SavedWindowGeometry {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: false,
+        });
     }
 }
 
@@ -409,13 +206,6 @@ async fn unload_main_window_to_tray(
     if should_reopen && !state.quitting.load(Ordering::Acquire) {
         recreate_main_window(app, state).await;
     }
-}
-
-pub(crate) fn cleanup_ephemeral_login_on_quit(app: &AppHandle, state: &SharedAppState) {
-    if let Some(login_win) = app.get_webview_window(crate::commands::YTM_LOGIN_WINDOW_LABEL) {
-        let _ = login_win.destroy();
-    }
-    state.auth.purge_webview_profile_dir_sync();
 }
 
 fn send_main_window_to_tray_inner(app: &AppHandle, state: &SharedAppState, capture_geometry: bool) {
@@ -584,6 +374,7 @@ async fn recreate_main_window(app: AppHandle, state: SharedAppState) {
     }
 }
 
+#[cfg(target_os = "windows")]
 async fn park_dead_main_window_in_tray(app: AppHandle, state: SharedAppState) {
     let Some(_guard) = MainWindowRecoveryGuard::try_acquire() else {
         return;
@@ -780,10 +571,10 @@ pub fn show_or_recreate_main_window(app: &AppHandle) {
         }
         let _ = win.unminimize();
         let _ = win.set_focus();
-    } else if should_recreate_window_on_tray_click(false, is_recovering_main_window()) {
-        if let Some(st) = app.try_state::<SharedAppState>() {
-            tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
-        }
+    } else if should_recreate_window_on_tray_click(false, is_recovering_main_window())
+        && let Some(st) = app.try_state::<SharedAppState>()
+    {
+        tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
     }
 }
 
@@ -802,119 +593,15 @@ pub fn toggle_main_window(app: &AppHandle) {
         } else {
             show_or_recreate_main_window(app);
         }
-    } else if should_recreate_window_on_tray_click(false, is_recovering_main_window()) {
-        if let Some(st) = app.try_state::<SharedAppState>() {
-            tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
-        }
+    } else if should_recreate_window_on_tray_click(false, is_recovering_main_window())
+        && let Some(st) = app.try_state::<SharedAppState>()
+    {
+        tauri::async_runtime::spawn(recreate_main_window(app.clone(), st.inner().clone()));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::commands::{
-        apply_pause_state, apply_smtc_seek_delta, apply_smtc_set_position, apply_stop_state,
-        apply_toggle_play_pause_state,
-    };
-    use crate::models::{PlayerStateSnapshot, TrackItem};
-
-    fn sample_track() -> TrackItem {
-        TrackItem {
-            video_id: "dQw4w9WgXcQ".into(),
-            title: "Sample Track".into(),
-            artist: "Sample Artist".into(),
-            artist_id: None,
-            album: None,
-            album_id: None,
-            duration_secs: 200,
-            thumbnail_url: String::new(),
-        }
-    }
-
-    #[test]
-    fn smtc_seek_helpers_clamp_bounds_and_ignore_non_finite_values() {
-        let mut ps = PlayerStateSnapshot {
-            current_track: Some(sample_track()),
-            is_playing: true,
-            position_secs: 50.0,
-            duration_secs: 200.0,
-            ..Default::default()
-        };
-
-        assert_eq!(apply_smtc_set_position(&mut ps, -15.0), 0.0);
-        assert_eq!(ps.position_secs, 0.0);
-
-        assert_eq!(apply_smtc_set_position(&mut ps, 350.0), 200.0);
-        assert_eq!(ps.position_secs, 200.0);
-
-        assert_eq!(apply_smtc_set_position(&mut ps, 75.5), 75.5);
-        assert_eq!(ps.position_secs, 75.5);
-
-        assert_eq!(apply_smtc_set_position(&mut ps, f64::NAN), 0.0);
-        assert_eq!(ps.position_secs, 0.0);
-
-        assert_eq!(apply_smtc_set_position(&mut ps, f64::INFINITY), 0.0);
-        assert_eq!(ps.position_secs, 0.0);
-
-        // Delta seeking forwards, backwards, clamping to [0, duration], and preserving position on non-finite deltas.
-        ps.position_secs = 195.0;
-        assert_eq!(apply_smtc_seek_delta(&mut ps, 10.0), 200.0);
-        assert_eq!(ps.position_secs, 200.0);
-
-        assert_eq!(apply_smtc_seek_delta(&mut ps, -10.0), 190.0);
-        assert_eq!(ps.position_secs, 190.0);
-
-        assert_eq!(apply_smtc_seek_delta(&mut ps, -500.0), 0.0);
-        assert_eq!(ps.position_secs, 0.0);
-
-        ps.position_secs = 42.0;
-        assert_eq!(apply_smtc_seek_delta(&mut ps, f64::NAN), 42.0);
-        assert_eq!(ps.position_secs, 42.0);
-
-        assert_eq!(apply_smtc_seek_delta(&mut ps, f64::INFINITY), 42.0);
-        assert_eq!(ps.position_secs, 42.0);
-
-        assert_eq!(apply_smtc_seek_delta(&mut ps, f64::NEG_INFINITY), 42.0);
-        assert_eq!(ps.position_secs, 42.0);
-    }
-
-    #[test]
-    fn smtc_stop_and_pause_transitions_reset_buffering_and_allow_clean_cold_reload() {
-        let mut ps = PlayerStateSnapshot {
-            current_track: Some(sample_track()),
-            is_playing: true,
-            is_buffering: true,
-            position_secs: 64.5,
-            duration_secs: 200.0,
-            ..Default::default()
-        };
-
-        // Explicit Stop clears playing, buffering, and resets position to 0.0.
-        apply_stop_state(&mut ps);
-        assert!(!ps.is_playing);
-        assert!(!ps.is_buffering);
-        assert_eq!(ps.position_secs, 0.0);
-
-        // Next Play after Stop (with cleared streams -> needs_cold_load = true) triggers cold reload.
-        let resumed = apply_toggle_play_pause_state(&mut ps, true)
-            .expect("cold reload after SMTC Stop should transition");
-        assert!(resumed.next_playing);
-        assert!(!resumed.cancelled_buffering);
-        assert!(ps.is_playing);
-        assert!(ps.is_buffering);
-        assert_eq!(resumed.position_secs, 0.0);
-
-        // Explicit SMTC Pause while still buffering cancels buffering and clears both flags.
-        assert!(apply_pause_state(&mut ps));
-        assert!(!ps.is_playing);
-        assert!(!ps.is_buffering);
-
-        // Pausing when not buffering returns false.
-        ps.is_playing = true;
-        assert!(!apply_pause_state(&mut ps));
-        assert!(!ps.is_playing);
-        assert!(!ps.is_buffering);
-    }
-
     #[test]
     fn webview_recovery_tracker_caps_attempts_within_window_and_recovers_after_cooldown() {
         let mut tracker = super::WebViewRecoveryTracker::new();
