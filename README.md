@@ -4,7 +4,7 @@ A desktop client for **YouTube Music** on Windows, built with Rust and Tauri v2.
 
 [Website](https://bragi.teamtom.club) · [Download](https://github.com/d0tf/bragi/releases/latest) · [MIT License](LICENSE)
 
-> **Status:** early release (v0.1.0). Windows only for now.
+> **Status:** early release (v0.1.1). Windows only for now.
 
 Bragi plays YouTube Music in a native window instead of a browser tab. Audio is streamed and decoded by a Rust engine, and the interface is React + TypeScript running in WebView2. You can use it as a guest or sign in with your YouTube Music account.
 
@@ -72,7 +72,7 @@ Get the latest installer from [GitHub Releases](https://github.com/d0tf/bragi/re
 Each release includes `SHA256SUMS.txt`. To verify a download:
 
 ```powershell
-Get-FileHash .\Bragi_0.1.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Bragi_0.1.1_x64-setup.exe -Algorithm SHA256
 ```
 
 Compare the hash with the matching line in `SHA256SUMS.txt`. Installed builds check GitHub Releases for signed updates automatically on startup, or manually from **Settings → About → Updates**.
