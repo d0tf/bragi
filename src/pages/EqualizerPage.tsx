@@ -4,7 +4,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type InputHTMLAttributes,
+  type ComponentProps,
 } from 'react';
 import {
   RotateCcw,
@@ -24,6 +24,7 @@ import {
   Input,
   Label,
   Mono,
+  Select,
   Text,
   Toggle,
 } from '@/components/ui';
@@ -136,8 +137,8 @@ function BufferedParametricInput({
   onCommit,
   ...rest
 }: Omit<
-  InputHTMLAttributes<HTMLInputElement>,
-  'value' | 'defaultValue' | 'onChange' | 'onFocus' | 'onBlur' | 'onKeyDown' | 'type'
+  ComponentProps<typeof Input>,
+  'value' | 'defaultValue' | 'onChange' | 'onFocus' | 'onBlur' | 'onKeyDown' | 'type' | 'compact' | 'mono'
 > & {
   value: number;
   min: number;
@@ -173,8 +174,10 @@ function BufferedParametricInput({
   };
 
   return (
-    <input
+    <Input
       ref={inputRef}
+      compact
+      mono
       type="number"
       min={min}
       max={max}
@@ -762,7 +765,7 @@ export function EqualizerPage() {
                       integer
                       value={Math.round(band.freq_hz)}
                       onCommit={(freq_hz) => setBand(idx, { freq_hz })}
-                      className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[11px] text-ink-primary"
+                      className="text-center"
                       title="Center frequency (Hz)"
                     />
                     <BufferedParametricInput
@@ -770,23 +773,27 @@ export function EqualizerPage() {
                       min={0.3}
                       max={10}
                       step={0.1}
+                      tone="secondary"
                       value={Number(band.q_factor.toFixed(2))}
                       onCommit={(q_factor) => setBand(idx, { q_factor })}
-                      className="w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[11px] text-ink-secondary"
+                      className="text-center"
                       title="Q factor"
                     />
-                    <select
+                    <Select
+                      compact
+                      hideChevron
                       aria-label={`Band ${idx + 1} filter type`}
                       value={band.filter_type}
                       onChange={(e) =>
                         setBand(idx, { filter_type: e.target.value as FilterType })
                       }
-                      className="appearance-none w-full h-6 rounded-sm bg-bg-raised bragi-inset-strong px-1 text-center font-mono text-[10px] text-ink-secondary hover:bg-bg-hover cursor-pointer"
+                      containerClassName="w-full"
+                      className="w-full text-center font-mono text-ink-secondary hover:bg-bg-hover"
                     >
                       <option value="lowshelf">LS</option>
                       <option value="peaking">PK</option>
                       <option value="highshelf">HS</option>
-                    </select>
+                    </Select>
                   </div>
                 )}
               </div>

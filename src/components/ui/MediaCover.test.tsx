@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { User } from 'lucide-react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MediaCover } from '@/components/ui';
 
@@ -151,5 +152,42 @@ describe('MediaCover', () => {
       vi.advanceTimersByTime(5000);
     });
     expect((screen.getByRole('img', { name: 'Cover' }) as HTMLImageElement).src).toBe(nextUrl);
+  });
+
+  it('omits aria-label, sets aria-hidden="true" on both fallback and retry divs when alt is empty, and renders custom fallbackIcon', () => {
+    const googleUrl = 'https://lh3.googleusercontent.com/avatar=s64';
+
+    const { container, rerender } = render(
+      <MediaCover
+        src={null}
+        alt=""
+        fallbackIcon={<User data-testid="custom-fallback" size={14} />}
+      />,
+    );
+
+    const emptyDiv = container.firstElementChild as HTMLElement;
+    expect(emptyDiv.tagName).toBe('DIV');
+    expect(emptyDiv.hasAttribute('aria-label')).toBe(false);
+    expect(emptyDiv.getAttribute('aria-hidden')).toBe('true');
+    expect(screen.getByTestId('custom-fallback')).toBeTruthy();
+
+    rerender(
+      <MediaCover
+        src={googleUrl}
+        alt=""
+        fallbackIcon={<User data-testid="custom-fallback" size={14} />}
+      />,
+    );
+
+    const img = container.querySelector('img') as HTMLImageElement;
+    expect(img).toBeTruthy();
+    expect(img.getAttribute('alt')).toBe('');
+
+    // Trigger Google CDN retry state (waitingRetry div)
+    fireEvent.error(img);
+    const retryDiv = container.firstElementChild as HTMLElement;
+    expect(retryDiv.tagName).toBe('DIV');
+    expect(retryDiv.hasAttribute('aria-label')).toBe(false);
+    expect(retryDiv.getAttribute('aria-hidden')).toBe('true');
   });
 });

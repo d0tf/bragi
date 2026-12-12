@@ -21,6 +21,7 @@ import {
   Heading,
   IconButton,
   Kbd,
+  MediaCover,
   Mono,
   SegmentedControl,
   Text,
@@ -247,18 +248,14 @@ export function AuthModal() {
           <div className="space-y-4">
             <div className="rounded-lg bg-bg-raised bragi-surface p-4 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                {auth.avatar_url ? (
-                  <img
-                    src={auth.avatar_url}
-                    alt={auth.account_name ?? 'Account'}
-                    referrerPolicy="no-referrer"
-                    className="h-10 w-10 rounded-full object-cover shrink-0 bragi-surface"
-                  />
-                ) : (
-                  <div className="h-10 w-10 rounded-full bg-bg-card bragi-surface flex items-center justify-center text-ink-secondary shrink-0">
-                    <User size={18} strokeWidth={1.75} />
-                  </div>
-                )}
+                <MediaCover
+                  src={auth.avatar_url}
+                  alt=""
+                  iconSize={18}
+                  loading="eager"
+                  fallbackIcon={<User size={18} strokeWidth={1.75} />}
+                  className="h-10 w-10 rounded-full shrink-0 bragi-surface"
+                />
                 <div className="min-w-0">
                   <Text size="md" weight="medium" tone="primary" truncate>
                     {auth.account_name ?? 'YouTube Music account'}

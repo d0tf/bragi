@@ -188,4 +188,37 @@ describe('TitleBar', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(mockClose).toHaveBeenCalledTimes(1);
   });
+
+  it('renders signed-in Google avatar via MediaCover and falls back on disallowed avatar URLs without altering button name', () => {
+    useAppStore.setState({
+      auth: {
+        is_logged_in: true,
+        account_name: 'Skald',
+        account_handle: '@skald',
+        avatar_url: 'https://lh3.googleusercontent.com/a/avatar123=s64-c',
+      },
+    });
+
+    const { rerender } = render(<TitleBar />);
+    const accountBtn = screen.getByRole('button', { name: 'Skald' });
+    const img = accountBtn.querySelector('img') as HTMLImageElement;
+    expect(img).toBeTruthy();
+    expect(img.src).toBe('https://lh3.googleusercontent.com/a/avatar123=s64-c');
+    expect(img.getAttribute('referrerpolicy')).toBe('no-referrer');
+
+    act(() => {
+      useAppStore.setState({
+        auth: {
+          is_logged_in: true,
+          account_name: 'Skald',
+          account_handle: '@skald',
+          avatar_url: 'https://evil.example.com/avatar.png',
+        },
+      });
+    });
+    rerender(<TitleBar />);
+
+    const fallbackBtn = screen.getByRole('button', { name: 'Skald' });
+    expect(fallbackBtn.querySelector('img')).toBeNull();
+  });
 });

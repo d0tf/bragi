@@ -30,6 +30,7 @@ import {
 } from '@/lib/shortcuts';
 import { cleanArtistName, formatTime, trackThumbnailFallbackUrl } from '@/lib/tauri';
 import { useSeekScrubber } from '@/lib/useSeekScrubber';
+import { useOutsideClick } from '@/lib/useOutsideClick';
 import { useAppStore } from '@/stores/appStore';
 import type { QualityPreference } from '@/types/bragi';
 
@@ -209,16 +210,7 @@ export function PlayerBar() {
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
   const qualityMenuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!qualityMenuOpen) return;
-    const handler = (e: MouseEvent) => {
-      if (qualityMenuRef.current && !qualityMenuRef.current.contains(e.target as Node)) {
-        setQualityMenuOpen(false);
-      }
-    };
-    window.addEventListener('mousedown', handler);
-    return () => window.removeEventListener('mousedown', handler);
-  }, [qualityMenuOpen]);
+  useOutsideClick(qualityMenuRef, qualityMenuOpen, () => setQualityMenuOpen(false));
 
   // Customizable in-app playback shortcuts + ArrowUp/ArrowDown volume (instant, zero animation — DESIGN.md §6)
   useEffect(() => {

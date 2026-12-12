@@ -16,10 +16,12 @@ import {
   Button,
   IconButton,
   Label,
+  MediaCover,
   SearchField,
   Text,
   Wordmark,
 } from '@/components/ui';
+import { useOutsideClick } from '@/lib/useOutsideClick';
 import { useAppStore } from '@/stores/appStore';
 
 export function TitleBar() {
@@ -94,17 +96,10 @@ export function TitleBar() {
   }, [setActiveTab, setLyricsOpen]);
 
   // Close recent searches popover when clicking outside
-  useEffect(() => {
-    if (!historyOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (searchWrapRef.current && !searchWrapRef.current.contains(e.target as Node)) {
-        setHistoryOpen(false);
-        setHighlightedIdx(-1);
-      }
-    };
-    window.addEventListener('mousedown', onMouseDown);
-    return () => window.removeEventListener('mousedown', onMouseDown);
-  }, [historyOpen]);
+  useOutsideClick(searchWrapRef, historyOpen, () => {
+    setHistoryOpen(false);
+    setHighlightedIdx(-1);
+  });
 
   const filteredHistory = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -318,16 +313,14 @@ export function TitleBar() {
       <div data-tauri-drag-region className="flex items-center justify-end gap-1.5">
         {auth.is_logged_in ? (
           <Button variant="ghost" size="sm" onClick={() => setAuthModalOpen(true)}>
-            {auth.avatar_url ? (
-              <img
-                src={auth.avatar_url}
-                alt={auth.account_name ?? 'Account'}
-                referrerPolicy="no-referrer"
-                className="h-5 w-5 rounded-full object-cover shrink-0"
-              />
-            ) : (
-              <User size={14} strokeWidth={1.75} className="shrink-0" />
-            )}
+            <MediaCover
+              src={auth.avatar_url}
+              alt=""
+              iconSize={14}
+              loading="eager"
+              fallbackIcon={<User size={14} strokeWidth={1.75} />}
+              className="h-5 w-5 rounded-full shrink-0"
+            />
             <span className="max-w-[120px] truncate">
               {auth.account_name ?? 'Account'}
             </span>

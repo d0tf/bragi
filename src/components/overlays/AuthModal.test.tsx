@@ -188,4 +188,33 @@ describe('AuthModal', () => {
     expect(mockCancelYtmLogin).toHaveBeenCalledTimes(1);
     expect(useAppStore.getState().authModalOpen).toBe(false);
   });
+
+  it('renders Google CDN avatar via MediaCover and falls back safely for disallowed avatar URLs', () => {
+    useAppStore.setState({
+      authModalOpen: true,
+      auth: {
+        ...SIGNED_IN_AUTH,
+        avatar_url: 'https://lh3.googleusercontent.com/a/profile-pic=s96-c',
+      },
+    });
+
+    const { container, rerender } = render(<AuthModal />);
+    const img = container.querySelector('img') as HTMLImageElement;
+    expect(img).toBeTruthy();
+    expect(img.src).toBe('https://lh3.googleusercontent.com/a/profile-pic=s96-c');
+    expect(img.getAttribute('referrerpolicy')).toBe('no-referrer');
+
+    act(() => {
+      useAppStore.setState({
+        auth: {
+          ...SIGNED_IN_AUTH,
+          avatar_url: 'http://insecure.googleusercontent.com/avatar.jpg',
+        },
+      });
+    });
+    rerender(<AuthModal />);
+
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.getByText('Bragi Listener')).toBeTruthy();
+  });
 });

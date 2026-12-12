@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { MoreHorizontal, RefreshCw } from 'lucide-react';
 import {
   Button,
@@ -15,6 +15,7 @@ import {
 } from '@/components/ui';
 import { AsciiField } from '@/components/ui/AsciiField';
 import { cleanArtistName, trackThumbnailFallbackUrl } from '@/lib/tauri';
+import { useOutsideClick } from '@/lib/useOutsideClick';
 import { useAppStore } from '@/stores/appStore';
 import type { HomeShelf, ShelfItem, TrackItem } from '@/types/bragi';
 
@@ -60,16 +61,7 @@ export function HomePage() {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
-  }, [menuOpen]);
+  useOutsideClick(menuRef, menuOpen, () => setMenuOpen(false));
 
   const resumeTrack = useMemo<TrackItem | null>(() => {
     if (currentTrack) return currentTrack;
