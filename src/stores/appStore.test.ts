@@ -25,14 +25,20 @@ const mockBragiApi = {
   updateConfig: vi.fn(),
   updateEqualizer: vi.fn(),
   getAuthState: vi.fn(),
+  startYtmWebviewLogin: vi.fn(),
+  cancelYtmLogin: vi.fn(),
+  loginWithCookie: vi.fn(),
+  logout: vi.fn(),
   getHomeFeed: vi.fn(),
   getLibraryData: vi.fn(),
   searchMusic: vi.fn(),
   getCollectionDetail: vi.fn(),
+  resolveAmbientVideo: vi.fn(),
   getPlayerState: vi.fn(),
   playTrack: vi.fn(),
   playNextTrack: vi.fn(),
   playPreviousTrack: vi.fn(),
+  loadMoreRadio: vi.fn(),
   enqueueTrack: vi.fn(),
   removeFromQueue: vi.fn(),
   reorderQueue: vi.fn(),
@@ -46,6 +52,8 @@ const mockBragiApi = {
   switchAudioQuality: vi.fn(),
   setRepeatShuffle: vi.fn(),
   getSyncedLyrics: vi.fn(),
+  takePendingDeepLink: vi.fn(),
+  resolveTrackMetadata: vi.fn(),
   checkForUpdate: vi.fn(),
   installUpdate: vi.fn(),
 };
@@ -211,6 +219,7 @@ const documentStub = {
 
 describe('useAppStore', () => {
   beforeEach(() => {
+    vi.useFakeTimers();
     vi.clearAllMocks();
     eventHandlers.clear();
     documentStub.documentElement.dataset = {};
@@ -265,14 +274,24 @@ describe('useAppStore', () => {
     mockBragiApi.getConfig.mockResolvedValue(makeConfig());
     mockBragiApi.getBuiltinEqPresets.mockResolvedValue([]);
     mockBragiApi.getAuthState.mockResolvedValue(DEFAULT_AUTH);
+    mockBragiApi.startYtmWebviewLogin.mockResolvedValue(undefined);
+    mockBragiApi.cancelYtmLogin.mockResolvedValue(undefined);
+    mockBragiApi.loginWithCookie.mockResolvedValue(DEFAULT_AUTH);
+    mockBragiApi.logout.mockResolvedValue(DEFAULT_AUTH);
     mockBragiApi.getPlayerState.mockResolvedValue(makePlayer());
+    mockBragiApi.loadMoreRadio.mockResolvedValue(makePlayer());
+    mockBragiApi.resolveAmbientVideo.mockResolvedValue(null);
+    mockBragiApi.takePendingDeepLink.mockResolvedValue(null);
+    mockBragiApi.resolveTrackMetadata.mockImplementation(async (videoId: string) => ({
+      ...TRACK_A,
+      video_id: videoId,
+    }));
     mockBragiApi.checkForUpdate.mockResolvedValue({
       available: false,
       current_version: '0.1.0',
       version: null,
       notes: null,
       pub_date: null,
-      download_url: null,
     });
     mockBragiApi.installUpdate.mockResolvedValue(undefined);
     mockBragiApi.getHomeFeed.mockResolvedValue([]);
@@ -363,6 +382,8 @@ describe('useAppStore', () => {
   });
 
   afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -1611,5 +1632,175 @@ describe('useAppStore', () => {
     await useAppStore.getState().stepVolume(true);
     expect(useAppStore.getState().player.volume_percent).toBe(74);
     expect(useAppStore.getState().player.queue).toBe(initialQueue);
+  });
+
+  it('drains startup deep link, triggers 4s silent update check, and reacts to bragi:deep-link events', async () => {
+    mockBragiApi.takePendingDeepLink
+      .mockResolvedValueOnce({ kind: 'track', id: 'startupVid01' })
+      .mockResolvedValueOnce({ kind: 'playlist', id: 'PL_DEEP_01' });
+    mockBragiApi.resolveTrackMetadata.mockResolvedValueOnce({
+      ...TRACK_A,
+      video_id: 'startupVid01',
+      title: 'Startup Deep Link Track',
+    });
+    mockBragiApi.getCollectionDetail.mockResolvedValueOnce({
+      id: 'PL_DEEP_01',
+      title: 'Deep Playlist',
+      subtitle: 'Playlist',
+      thumbnail_url: '',
+      kind: 'playlist',
+      tracks: [TRACK_B],
+    });
+
+    await useAppStore.getState().init();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mockBragiApi.takePendingDeepLink).toHaveBeenCalledTimes(1);
+    expect(mockBragiApi.resolveTrackMetadata).toHaveBeenCalledWith('startupVid01');
+    expect(useAppStore.getState().player.current_track?.video_id).toBe('startupVid01');
+    expect(mockBragiApi.checkForUpdate).not.toHaveBeenCalled();
+
+    // Advance past the 4s startup update check timer
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(mockBragiApi.checkForUpdate).toHaveBeenCalledTimes(1);
+
+    // Incoming bragi:deep-link event drains pending target
+    useAppStore.setState({ lyricsOpen: true });
+    eventHandlers.get('bragi:deep-link')?.({ payload: undefined });
+    await vi.waitFor(() => {
+      expect(useAppStore.getState().activeCollection?.id).toBe('PL_DEEP_01');
+    });
+    expect(useAppStore.getState().lyricsOpen).toBe(false);
+    expect(mockBragiApi.getCollectionDetail).toHaveBeenCalledWith('PL_DEEP_01', 'playlist');
+  });
+
+  it('handleDeepLink ignores blank IDs, falls back on metadata error, and drops stale track resolves', async () => {
+    await useAppStore.getState().handleDeepLink({ kind: 'track', id: '   ' });
+    expect(mockBragiApi.resolveTrackMetadata).not.toHaveBeenCalled();
+    expect(mockBragiApi.playTrack).not.toHaveBeenCalled();
+
+    // Fallback track when resolveTrackMetadata rejects
+    mockBragiApi.resolveTrackMetadata.mockRejectedValueOnce(new Error('offline'));
+    await useAppStore.getState().handleDeepLink({ kind: 'track', id: 'dQw4w9WgXcQ' });
+    expect(mockBragiApi.playTrack).toHaveBeenCalledWith(
+      expect.objectContaining({
+        video_id: 'dQw4w9WgXcQ',
+        title: 'YouTube Music Track',
+        artist: 'YouTube Music',
+        thumbnail_url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+      }),
+      expect.any(Array),
+      0,
+    );
+
+    // Superseded track deep link is ignored when a newer deep link starts
+    mockBragiApi.playTrack.mockClear();
+    let resolveFirst!: (t: TrackItem) => void;
+    mockBragiApi.resolveTrackMetadata
+      .mockImplementationOnce(() => new Promise<TrackItem>((r) => { resolveFirst = r; }))
+      .mockResolvedValueOnce({ ...TRACK_B, video_id: 'newerVid002' });
+
+    const first = useAppStore.getState().handleDeepLink({ kind: 'track', id: 'olderVid001' });
+    const second = useAppStore.getState().handleDeepLink({ kind: 'track', id: 'newerVid002' });
+    await second;
+    resolveFirst({ ...TRACK_A, video_id: 'olderVid001' });
+    await first;
+
+    expect(mockBragiApi.playTrack).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().player.current_track?.video_id).toBe('newerVid002');
+  });
+
+  it('checkForAppUpdate, installAppUpdate, and updater:progress manage update lifecycle cleanly', async () => {
+    await useAppStore.getState().init();
+    expect(eventHandlers.has('updater:progress')).toBe(true);
+
+    // 1. Silent up-to-date check keeps status idle; silent error stays idle
+    await useAppStore.getState().checkForAppUpdate({ silent: true });
+    expect(useAppStore.getState().updateStatus).toBe('idle');
+
+    mockBragiApi.checkForUpdate.mockRejectedValueOnce(new Error('network error'));
+    await useAppStore.getState().checkForAppUpdate({ silent: true });
+    expect(useAppStore.getState().updateStatus).toBe('idle');
+    expect(useAppStore.getState().updateError).toBeNull();
+
+    // 2. Manual up-to-date & error states
+    await useAppStore.getState().checkForAppUpdate();
+    expect(useAppStore.getState().updateStatus).toBe('up-to-date');
+
+    mockBragiApi.checkForUpdate.mockRejectedValueOnce('Release feed unreachable');
+    await useAppStore.getState().checkForAppUpdate();
+    expect(useAppStore.getState().updateStatus).toBe('error');
+    expect(useAppStore.getState().updateError).toBe('Release feed unreachable');
+
+    // 3. Available update -> install -> progress event -> duplicate install guard
+    const updateInfo = {
+      available: true,
+      current_version: '0.1.0',
+      version: '0.2.0',
+      notes: 'Bug fixes',
+      pub_date: '2026-12-12',
+    };
+    mockBragiApi.checkForUpdate.mockResolvedValueOnce(updateInfo);
+    await useAppStore.getState().checkForAppUpdate();
+    expect(useAppStore.getState().updateStatus).toBe('available');
+    expect(useAppStore.getState().availableUpdate).toEqual(updateInfo);
+
+    let resolveInstall!: () => void;
+    mockBragiApi.installUpdate.mockImplementationOnce(
+      () => new Promise<void>((r) => { resolveInstall = r; }),
+    );
+    const installPromise = useAppStore.getState().installAppUpdate();
+    expect(useAppStore.getState().updateStatus).toBe('downloading');
+    expect(useAppStore.getState().updateProgress).toEqual({ downloaded: 0, total: null });
+
+    // Re-entrant check or install while downloading is ignored
+    mockBragiApi.checkForUpdate.mockClear();
+    await useAppStore.getState().checkForAppUpdate();
+    await useAppStore.getState().installAppUpdate();
+    expect(mockBragiApi.checkForUpdate).not.toHaveBeenCalled();
+    expect(mockBragiApi.installUpdate).toHaveBeenCalledTimes(1);
+
+    eventHandlers.get('updater:progress')?.({
+      payload: { downloaded: 5120, total: 10240 },
+    });
+    expect(useAppStore.getState().updateProgress).toEqual({ downloaded: 5120, total: 10240 });
+
+    resolveInstall();
+    await installPromise;
+
+    // 4. Failed install surfaces error and clears progress
+    useAppStore.setState({ updateStatus: 'available' });
+    mockBragiApi.installUpdate.mockRejectedValueOnce(new Error('Checksum mismatch'));
+    await useAppStore.getState().installAppUpdate();
+    expect(useAppStore.getState().updateStatus).toBe('error');
+    expect(useAppStore.getState().updateProgress).toBeNull();
+    expect(useAppStore.getState().updateError).toBe('Checksum mismatch');
+  });
+
+  it('prefers auth:state-changed payload emitted mid-init over stale initial getAuthState()', async () => {
+    let resolveAuth!: (v: AuthState) => void;
+    mockBragiApi.getAuthState.mockImplementationOnce(
+      () => new Promise<AuthState>((r) => { resolveAuth = r; }),
+    );
+
+    const initPromise = useAppStore.getState().init();
+    await vi.waitFor(() => expect(mockBragiApi.getAuthState).toHaveBeenCalledTimes(1));
+
+    const freshAuth: AuthState = {
+      is_logged_in: true,
+      account_name: 'Skald',
+      account_handle: '@skald',
+      avatar_url: null,
+    };
+    eventHandlers.get('auth:state-changed')?.({ payload: freshAuth });
+
+    // Resolving initial guest auth afterwards must not clobber freshAuth
+    resolveAuth(DEFAULT_AUTH);
+    await initPromise;
+
+    expect(useAppStore.getState().auth).toEqual(freshAuth);
+    expect(mockBragiApi.getHomeFeed).toHaveBeenCalledWith(true);
+    expect(mockBragiApi.getLibraryData).toHaveBeenCalledWith(true);
   });
 });

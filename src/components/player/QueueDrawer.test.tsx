@@ -205,4 +205,195 @@ describe('QueueDrawer', () => {
     expect(screen.getByText('Queue Song 74')).toBeTruthy();
     expect(screen.queryByText('Queue Song 0')).toBeNull();
   });
+
+  it('reorders queue via drag-and-drop, button controls, and clears upcoming songs', () => {
+    const reorderSpy = vi.fn(async () => {});
+    const removeSpy = vi.fn(async () => {});
+    const clearSpy = vi.fn(async () => {});
+    const origReorder = useAppStore.getState().reorderQueue;
+    const origRemove = useAppStore.getState().removeFromQueue;
+    const origClear = useAppStore.getState().clearUpcomingQueue;
+
+    useAppStore.setState({
+      reorderQueue: reorderSpy,
+      removeFromQueue: removeSpy,
+      clearUpcomingQueue: clearSpy,
+    });
+
+    try {
+      const { container } = render(<QueueDrawer />);
+      const draggableItems = Array.from(
+        container.querySelectorAll('[draggable="true"]'),
+      ) as HTMLElement[];
+      expect(draggableItems).toHaveLength(3);
+
+      // Mock geometry on row 2 (Queue Song 3) so clientY in bottom half drops 'after'
+      draggableItems[2].getBoundingClientRect = () =>
+        ({ top: 100, height: 50, bottom: 150, left: 0, right: 300, width: 300, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+
+      const dataMap = new Map<string, string>();
+      const dataTransfer = {
+        effectAllowed: 'none',
+        dropEffect: 'none',
+        setData: (type: string, val: string) => {
+          dataMap.set(type, val);
+        },
+        getData: (type: string) => dataMap.get(type) ?? '',
+      };
+
+      fireEvent.dragStart(draggableItems[0], { dataTransfer });
+      fireEvent.dragOver(draggableItems[2], { clientY: 140, dataTransfer });
+      fireEvent.drop(draggableItems[2], { clientY: 140, dataTransfer });
+      fireEvent.dragEnd(draggableItems[0]);
+
+      expect(reorderSpy).toHaveBeenCalledWith(0, 2);
+
+      // Row keyboard move (Alt+ArrowDown / Alt+ArrowUp), remove, and clear actions
+      fireEvent.keyDown(draggableItems[0], { key: 'ArrowDown', altKey: true });
+      expect(reorderSpy).toHaveBeenCalledWith(0, 1);
+
+      fireEvent.keyDown(draggableItems[2], { key: 'ArrowUp', altKey: true });
+      expect(reorderSpy).toHaveBeenCalledWith(2, 1);
+
+      fireEvent.click(screen.getAllByRole('button', { name: 'Remove from queue' })[0]);
+      expect(removeSpy).toHaveBeenCalledWith(0);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      useAppStore.setState({
+        reorderQueue: origReorder,
+        removeFromQueue: origRemove,
+        clearUpcomingQueue: origClear,
+      });
+    }
+  });
+
+  it('triggers auto-discover radio near bottom once while in-flight and respects config toggle', async () => {
+    let resolveRadio!: () => void;
+    const loadMoreSpy = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRadio = resolve;
+        }),
+    );
+    const origLoadMore = useAppStore.getState().loadMoreRadio;
+    const origConfig = useAppStore.getState().config;
+
+    useAppStore.setState({
+      loadMoreRadio: loadMoreSpy,
+      config: {
+        general: {
+          minimize_to_tray: false,
+          close_to_tray: false,
+          start_at_login: false,
+          resume_last_session: true,
+          auto_discover_radio: true,
+        },
+        appearance: { theme: 'skald-dark' },
+        equalizer: {
+          enabled: false,
+          bypass: false,
+          pro_mode: false,
+          preamp_db: 0,
+          limiter_enabled: true,
+          auto_preamp: false,
+          active_preset: 'Flat',
+          bands: [],
+          custom_presets: [],
+        },
+        precise_volume: {
+          enabled: true,
+          step_percent: 2,
+          exponential_curve: true,
+          arrows_shortcut: true,
+          global_volume_up: '',
+          global_volume_down: '',
+          saved_volume: 65,
+        },
+        quality_changer: {
+          preference: 'auto',
+          codec_preference: 'auto',
+          yt_dlp_fallback: true,
+          yt_dlp_path: '',
+        },
+        sponsorblock: {
+          enabled: true,
+          api_url: 'https://sponsor.ajay.app',
+          categories: ['sponsor'],
+          show_skip_toast: true,
+        },
+        synced_lyrics: {
+          enabled: true,
+          preferred_provider: 'lrclib',
+          show_time_codes: false,
+          show_inexact: true,
+          ambient_backdrop: false,
+          show_romanization: true,
+        },
+        discord: {
+          enabled: false,
+          auto_reconnect: true,
+          hide_duration_left: false,
+          activity_timeout_enabled: true,
+          clear_on_pause_timeout_secs: 600,
+          status_display_type: 'title',
+          show_listen_button: true,
+        },
+        do_not_track: {
+          enabled: true,
+          send_dnt_headers: true,
+          strip_tracking_params: true,
+          use_sponsorblock_hash_prefix: true,
+        },
+      },
+    });
+
+    try {
+      render(<QueueDrawer />);
+      const aside = screen.getByRole('complementary', { name: /up next queue/i });
+      const listEl = aside.querySelector('div.overflow-y-auto') as HTMLDivElement;
+
+      Object.defineProperty(listEl, 'scrollHeight', { configurable: true, get: () => 1000 });
+      Object.defineProperty(listEl, 'clientHeight', { configurable: true, get: () => 400 });
+      listEl.scrollTop = 500; // distanceFromBottom = 100 <= 140
+
+      fireEvent.scroll(listEl);
+      expect(loadMoreSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Loading similar songs...')).toBeTruthy();
+
+      // Second scroll while in-flight must not start a duplicate request
+      fireEvent.scroll(listEl);
+      expect(loadMoreSpy).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        resolveRadio();
+      });
+      expect(screen.queryByText('Loading similar songs...')).toBeNull();
+
+      // Disabled auto_discover_radio suppresses subsequent scroll fetches
+      act(() => {
+        const cfg = useAppStore.getState().config!;
+        useAppStore.setState({
+          config: { ...cfg, general: { ...cfg.general, auto_discover_radio: false } },
+        });
+      });
+      fireEvent.scroll(listEl);
+      expect(loadMoreSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      useAppStore.setState({ loadMoreRadio: origLoadMore, config: origConfig });
+    }
+  });
+
+  it('renders empty state and closes drawer on Close queue button', () => {
+    useAppStore.setState({
+      queueOpen: true,
+      player: { ...useAppStore.getState().player, current_track: null, queue: [], queue_index: 0 },
+    });
+    render(<QueueDrawer />);
+
+    expect(screen.getByText(/queue is empty/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close queue' }));
+    expect(useAppStore.getState().queueOpen).toBe(false);
+  });
 });

@@ -121,6 +121,32 @@ pub async fn fetch_lrclib_lyrics(
     dnt_cfg: &DoNotTrackConfig,
     dnt_guard: &DoNotTrackGuard,
 ) -> Option<LyricsResult> {
+    fetch_lrclib_lyrics_from_base(
+        LRCLIB_BASE,
+        http,
+        title,
+        artist,
+        album,
+        duration_secs,
+        lyrics_cfg,
+        dnt_cfg,
+        dnt_guard,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_lrclib_lyrics_from_base(
+    base_url: &str,
+    http: &Client,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    duration_secs: u32,
+    lyrics_cfg: &SyncedLyricsConfig,
+    dnt_cfg: &DoNotTrackConfig,
+    dnt_guard: &DoNotTrackGuard,
+) -> Option<LyricsResult> {
     let headers = dnt_guard.privacy_headers(dnt_cfg);
     let cleaned_artist = clean_lyrics_artist(artist);
     let cleaned_title = clean_lyrics_title(title);
@@ -138,7 +164,7 @@ pub async fn fetch_lrclib_lyrics(
     // 1. Fast exact path: GET /api/get (cleaned artist & title)
     if duration_secs > 0 && !query_artist.is_empty() && !query_title.is_empty() {
         let mut req = http
-            .get(format!("{LRCLIB_BASE}/api/get"))
+            .get(format!("{base_url}/api/get"))
             .headers(headers.clone())
             .header("User-Agent", LRCLIB_UA)
             .query(&[
@@ -167,6 +193,7 @@ pub async fn fetch_lrclib_lyrics(
     // 2. Structured search: artist_name + cleaned track_name (no album filter so singles/compilations match!)
     let mut items = if !query_artist.is_empty() && !query_title.is_empty() {
         search_lrclib(
+            base_url,
             http,
             &headers,
             &[("artist_name", query_artist), ("track_name", query_title)],
@@ -181,11 +208,11 @@ pub async fn fetch_lrclib_lyrics(
     if items.is_empty() && lyrics_cfg.show_inexact {
         inexact = true;
         let q = format!("{query_title} {query_artist}");
-        items = search_lrclib(http, &headers, &[("q", q.trim())]).await;
+        items = search_lrclib(base_url, http, &headers, &[("q", q.trim())]).await;
 
         // 4. Last-resort fallback: title only (still artist-filtered via select_best_match!)
         if items.is_empty() && !query_title.is_empty() {
-            items = search_lrclib(http, &headers, &[("q", query_title)]).await;
+            items = search_lrclib(base_url, http, &headers, &[("q", query_title)]).await;
         }
     }
 
@@ -194,12 +221,13 @@ pub async fn fetch_lrclib_lyrics(
 }
 
 async fn search_lrclib(
+    base_url: &str,
     http: &Client,
     headers: &reqwest::header::HeaderMap,
     params: &[(&str, &str)],
 ) -> Vec<LrcLibItem> {
     match http
-        .get(format!("{LRCLIB_BASE}/api/search"))
+        .get(format!("{base_url}/api/search"))
         .headers(headers.clone())
         .header("User-Agent", LRCLIB_UA)
         .query(params)
@@ -424,5 +452,165 @@ mod tests {
         let items: Vec<LrcLibItem> = serde_json::from_str(raw).expect("parse null duration");
         let matched = select_best_match(items, "Jiandro", 132).expect("match");
         assert_eq!(matched.track_name, "Confess Your Love");
+    }
+
+    #[test]
+    fn select_best_match_enforces_20s_duration_boundary_and_jaro_winkler_cutoff() {
+        let mk_item = |artist: &str, dur: Option<f64>| LrcLibItem {
+            track_name: "Track".into(),
+            artist_name: artist.into(),
+            duration: dur,
+            instrumental: false,
+            plain_lyrics: Some("lyrics".into()),
+            synced_lyrics: Some("[00:01.00]lyrics".into()),
+        };
+
+        // Duration boundary: exactly +/-20s passes; >20s is rejected.
+        assert!(
+            select_best_match(vec![mk_item("Wardruna", Some(220.0))], "Wardruna", 200).is_some()
+        );
+        assert!(
+            select_best_match(vec![mk_item("Wardruna", Some(180.0))], "Wardruna", 200).is_some()
+        );
+        assert!(
+            select_best_match(vec![mk_item("Wardruna", Some(220.1))], "Wardruna", 200).is_none()
+        );
+        assert!(
+            select_best_match(vec![mk_item("Wardruna", Some(179.9))], "Wardruna", 200).is_none()
+        );
+
+        // Jaro-Winkler cutoff (>= 0.80 accepted, < 0.80 rejected without substring match).
+        assert!(jaro_winkler("abcdefg", "abcdzzz") >= 0.80);
+        assert!(jaro_winkler("abcdef", "abczzz") < 0.80);
+        assert!(
+            select_best_match(vec![mk_item("abcdzzz", Some(200.0))], "abcdefg", 200).is_some(),
+            "artist similarity >= 0.80 should match"
+        );
+        assert!(
+            select_best_match(vec![mk_item("abczzz", Some(200.0))], "abcdef", 200).is_none(),
+            "artist similarity < 0.80 should be rejected"
+        );
+    }
+
+    #[test]
+    fn instrumental_item_converts_without_text_while_empty_non_instrumental_is_rejected() {
+        let instrumental = LrcLibItem {
+            track_name: "Overture".into(),
+            artist_name: "Wardruna".into(),
+            duration: Some(180.0),
+            instrumental: true,
+            plain_lyrics: None,
+            synced_lyrics: None,
+        };
+        let matched = select_best_match(vec![instrumental], "Wardruna", 180)
+            .expect("instrumental item without lyrics text must be selected");
+        let converted = convert_item(matched, 180, false).expect("instrumental must convert");
+        assert!(converted.instrumental);
+        assert!(!converted.synced);
+        assert!(converted.lines.is_empty());
+        assert!(converted.plain_text.is_none());
+
+        let empty_vocal = LrcLibItem {
+            track_name: "Blank".into(),
+            artist_name: "Wardruna".into(),
+            duration: Some(180.0),
+            instrumental: false,
+            plain_lyrics: Some("   ".into()),
+            synced_lyrics: None,
+        };
+        assert!(select_best_match(vec![empty_vocal], "Wardruna", 180).is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_lrclib_lyrics_respects_show_inexact_false_over_loopback() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind lrclib loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let free_text_hits = Arc::new(AtomicUsize::new(0));
+        let free_text_hits_srv = Arc::clone(&free_text_hits);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let n = socket.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/get?") {
+                    ("404 Not Found", "null".to_string())
+                } else if first_line.contains("artist_name=") {
+                    ("200 OK", "[]".to_string())
+                } else if first_line.contains("?q=") {
+                    free_text_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "200 OK",
+                        r#"[{"trackName":"Helvegen","artistName":"Wardruna","duration":300.0,"instrumental":false,"plainLyrics":"Plain","syncedLyrics":"[00:05.00]Line"}]"#.to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "null".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build client");
+        let base_url = format!("http://{addr}");
+        let dnt_cfg = DoNotTrackConfig::default();
+        let dnt_guard = DoNotTrackGuard::new();
+
+        let exact_only_cfg = SyncedLyricsConfig {
+            show_inexact: false,
+            ..Default::default()
+        };
+        let res_no_inexact = fetch_lrclib_lyrics_from_base(
+            &base_url,
+            &client,
+            "Helvegen",
+            "Wardruna",
+            None,
+            300,
+            &exact_only_cfg,
+            &dnt_cfg,
+            &dnt_guard,
+        )
+        .await;
+        assert!(res_no_inexact.is_none());
+        assert_eq!(free_text_hits.load(Ordering::SeqCst), 0);
+
+        let allow_inexact_cfg = SyncedLyricsConfig {
+            show_inexact: true,
+            ..Default::default()
+        };
+        let res_inexact = fetch_lrclib_lyrics_from_base(
+            &base_url,
+            &client,
+            "Helvegen",
+            "Wardruna",
+            None,
+            300,
+            &allow_inexact_cfg,
+            &dnt_cfg,
+            &dnt_guard,
+        )
+        .await
+        .expect("inexact search should succeed when show_inexact=true");
+        assert!(res_inexact.inexact);
+        assert!(res_inexact.synced);
+        assert_eq!(free_text_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

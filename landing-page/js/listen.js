@@ -37,7 +37,7 @@
 
   function parse() {
     var params;
-    try { params = new URLSearchParams(location.search); } catch (e) { return null; }
+    try { params = new URLSearchParams(location.search); } catch (_e) { return null; }
     for (var i = 0; i < ORDER.length; i++) {
       var key = ORDER[i];
       if (!params.has(key)) continue;
@@ -56,7 +56,7 @@
     var path = location.pathname;
     var clean = link ? path + '?' + link.key + '=' + encodeURIComponent(link.id) : path;
     if (clean !== path + location.search + location.hash) {
-      try { history.replaceState(null, '', clean); } catch (e) { /* ignore */ }
+      try { history.replaceState(null, '', clean); } catch (_e) { /* ignore */ }
     }
   }
 
@@ -244,7 +244,7 @@
 
     function useShareSheet() {
       if (typeof navigator.share !== 'function') return false;
-      try { return window.matchMedia('(pointer: coarse)').matches; } catch (e) { return false; }
+      try { return window.matchMedia('(pointer: coarse)').matches; } catch (_e) { return false; }
     }
 
     btn.addEventListener('click', function () {

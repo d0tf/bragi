@@ -78,4 +78,27 @@ mod tests {
         let r3 = step_volume(f32::INFINITY, f32::NEG_INFINITY, false);
         assert!(r3.is_finite() && r3 == 0.0);
     }
+
+    #[test]
+    fn linear_volume_curve_maps_percent_linearly_and_clamps_bounds() {
+        assert_eq!(volume_percent_to_gain(0.0, false), 0.0);
+        assert_eq!(volume_percent_to_gain(0.005, false), 0.0);
+        assert_eq!(volume_percent_to_gain(-15.0, false), 0.0);
+        assert!((volume_percent_to_gain(20.0, false) - 0.2).abs() < 1e-6);
+        assert!((volume_percent_to_gain(50.0, false) - 0.5).abs() < 1e-6);
+        assert!((volume_percent_to_gain(100.0, false) - 1.0).abs() < 1e-6);
+        assert!((volume_percent_to_gain(140.0, false) - 1.0).abs() < 1e-6);
+
+        for p in 1..=100 {
+            let g = volume_percent_to_gain(p as f32, false);
+            assert!(
+                (g - (p as f32 / 100.0)).abs() < 1e-6,
+                "linear curve mismatch at {p}%: {g}"
+            );
+        }
+
+        // Step clamping (< 0.5 -> 0.5, > 25.0 -> 25.0)
+        assert_eq!(step_volume(10.0, 0.1, true), 10.5);
+        assert_eq!(step_volume(10.0, 50.0, true), 35.0);
+    }
 }

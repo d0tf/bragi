@@ -1152,17 +1152,18 @@ mod tests {
         assert!(!super::should_recreate_window_on_tray_click(false, true));
         assert!(super::should_recreate_window_on_tray_click(false, false));
 
+        let recovery = super::AtomicU8::new(super::RECOVERY_IDLE);
         {
-            let guard = super::MainWindowRecoveryGuard::try_acquire()
+            let guard = super::MainWindowRecoveryGuard::try_acquire_in(&recovery)
                 .expect("first recovery guard acquisition should succeed");
-            assert!(super::is_recovering_main_window());
+            assert!(super::is_recovering_in(&recovery));
             assert!(
-                super::MainWindowRecoveryGuard::try_acquire().is_none(),
+                super::MainWindowRecoveryGuard::try_acquire_in(&recovery).is_none(),
                 "concurrent recovery acquisition must be rejected"
             );
             drop(guard);
         }
-        assert!(!super::is_recovering_main_window());
+        assert!(!super::is_recovering_in(&recovery));
     }
 
     #[test]

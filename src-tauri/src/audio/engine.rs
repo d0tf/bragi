@@ -255,6 +255,8 @@ struct InitialAudioSettings {
     exponential: bool,
     loudness_normalization: bool,
     output_device: Option<String>,
+    #[cfg(test)]
+    headless: bool,
 }
 
 struct SpscPcmRing {
@@ -478,14 +480,50 @@ impl AudioEngineHandle {
         latest_generation: Arc<AtomicU64>,
         event_cb: impl Fn(AudioEvent) + Send + 'static,
     ) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
         let initial = InitialAudioSettings {
             eq_cfg: initial_eq,
             volume: initial_volume,
             exponential: initial_exp,
             loudness_normalization: initial_loudness_norm,
             output_device: initial_output_device,
+            #[cfg(test)]
+            headless: false,
         };
+        Self::spawn_with_settings(http, runtime, initial, latest_generation, event_cb)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_headless(
+        http: reqwest::Client,
+        runtime: tokio::runtime::Handle,
+        initial_eq: EqualizerConfig,
+        initial_volume: f32,
+        initial_exp: bool,
+        initial_loudness_norm: bool,
+        initial_output_device: Option<String>,
+        latest_generation: Arc<AtomicU64>,
+        event_cb: impl Fn(AudioEvent) + Send + 'static,
+    ) -> Self {
+        let initial = InitialAudioSettings {
+            eq_cfg: initial_eq,
+            volume: initial_volume,
+            exponential: initial_exp,
+            loudness_normalization: initial_loudness_norm,
+            output_device: initial_output_device,
+            headless: true,
+        };
+        Self::spawn_with_settings(http, runtime, initial, latest_generation, event_cb)
+    }
+
+    fn spawn_with_settings(
+        http: reqwest::Client,
+        runtime: tokio::runtime::Handle,
+        initial: InitialAudioSettings,
+        latest_generation: Arc<AtomicU64>,
+        event_cb: impl Fn(AudioEvent) + Send + 'static,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         thread::Builder::new()
             .name("bragi-audio-engine".into())
             .spawn(move || {
@@ -1179,6 +1217,11 @@ fn run_audio_thread(
     cmd_rx: mpsc::Receiver<AudioCommand>,
     event_cb: impl Fn(AudioEvent) + Send + 'static,
 ) {
+    #[cfg(test)]
+    let headless = initial.headless;
+    #[cfg(not(test))]
+    let headless = false;
+
     let mut eq_cfg = initial.eq_cfg;
     let initial_volume = initial.volume;
     let initial_exp = initial.exponential;
@@ -1193,23 +1236,27 @@ fn run_audio_thread(
 
     let stream_error_flag = Arc::new(AtomicBool::new(false));
     let mut recovery = OutputRecoveryTracker::new();
-    let mut output_stream: Option<cpal::Stream> = match open_output_stream(
-        &pipe,
-        &stream_error_flag,
-        preferred_output_device.as_deref(),
-        &eq_cfg,
-    ) {
-        Ok((stream, rate)) => {
-            pipe.output_sample_rate.store(rate, Ordering::Relaxed);
-            Some(stream)
-        }
-        Err(err) => {
-            tracing::warn!("Initial audio output stream unavailable: {err}");
-            event_cb(AudioEvent::Error {
-                generation: 0,
-                message: err,
-            });
-            None
+    let mut output_stream: Option<cpal::Stream> = if headless {
+        None
+    } else {
+        match open_output_stream(
+            &pipe,
+            &stream_error_flag,
+            preferred_output_device.as_deref(),
+            &eq_cfg,
+        ) {
+            Ok((stream, rate)) => {
+                pipe.output_sample_rate.store(rate, Ordering::Relaxed);
+                Some(stream)
+            }
+            Err(err) => {
+                tracing::warn!("Initial audio output stream unavailable: {err}");
+                event_cb(AudioEvent::Error {
+                    generation: 0,
+                    message: err,
+                });
+                None
+            }
         }
     };
 
@@ -1494,6 +1541,9 @@ fn run_audio_thread(
                 }
                 AudioCommand::SetOutputDevice(next_device) => {
                     preferred_output_device = next_device;
+                    if headless {
+                        continue;
+                    }
                     // Drop the active CPAL stream first so Windows WASAPI releases the previous
                     // endpoint handle cleanly and no audio callback can advance `samples_played`
                     // or pop from the ring buffer while we snapshot position and update the pipe.
@@ -1650,7 +1700,8 @@ fn run_audio_thread(
             }
         }
 
-        if output_stream.is_none()
+        if !headless
+            && output_stream.is_none()
             && (had_stream_error || (active.is_some() && pipe.is_playing.load(Ordering::Relaxed)))
             && recovery.can_attempt_at(now)
         {
@@ -1953,7 +2004,7 @@ fn run_audio_thread(
             && (pipe.is_playing.load(Ordering::Relaxed)
                 || (!active.as_ref().is_some_and(|d| d.eof_reached)
                     && pipe.pcm.len() < MAX_PCM_BUFFER_SAMPLES / 2)))
-            || (output_stream.is_none() && recovery.can_attempt_at(Instant::now()))
+            || (!headless && output_stream.is_none() && recovery.can_attempt_at(Instant::now()))
             || stream_error_flag.load(Ordering::Acquire);
         let wait_dur = if needs_active_loop {
             Duration::from_millis(8)
@@ -2231,7 +2282,7 @@ mod tests {
         let latest_generation = Arc::new(AtomicU64::new(5));
         let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
 
-        let engine = AudioEngineHandle::spawn(
+        let engine = AudioEngineHandle::spawn_headless(
             reqwest::Client::new(),
             tokio::runtime::Handle::current(),
             EqualizerConfig::default(),
@@ -2411,14 +2462,36 @@ mod tests {
         file
     }
 
+    struct TempWebmFile {
+        path: std::path::PathBuf,
+    }
+
+    impl TempWebmFile {
+        fn write_minimal_opus(prefix: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("bragi-{prefix}-{}-{id}.webm", std::process::id()));
+            std::fs::write(&path, build_minimal_webm_opus_bytes())
+                .expect("failed to write minimal WebM Opus fixture");
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempWebmFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     #[tokio::test]
     async fn webm_opus_reopen_recovers_after_eof_and_replays_from_zero() {
-        let temp_path = std::env::temp_dir().join(format!(
-            "bragi-webm-eof-rewind-test-{}.webm",
-            std::process::id()
-        ));
-        std::fs::write(&temp_path, build_minimal_webm_opus_bytes())
-            .expect("failed to write minimal WebM Opus fixture");
+        let temp_file = TempWebmFile::write_minimal_opus("webm-eof-rewind-test");
+        let temp_path = temp_file.path().to_path_buf();
 
         let http = reqwest::Client::new();
         let runtime = tokio::runtime::Handle::current();
@@ -2534,9 +2607,8 @@ mod tests {
         assert!(stale_res.is_err());
         assert!(active.is_none());
 
-        // Drop active decoder so Windows releases the file handle before cleanup.
+        // Drop active decoder so Windows releases the file handle before RAII TempWebmFile cleanup.
         drop(active);
-        let _ = std::fs::remove_file(&temp_path);
     }
 
     #[test]
@@ -2856,12 +2928,8 @@ mod tests {
 
     #[tokio::test]
     async fn webm_opus_seek_past_end_returns_reached_end_instead_of_rewinding_to_zero() {
-        let temp_path = std::env::temp_dir().join(format!(
-            "bragi-webm-seek-past-end-test-{}.webm",
-            std::process::id()
-        ));
-        std::fs::write(&temp_path, build_minimal_webm_opus_bytes())
-            .expect("failed to write minimal WebM Opus fixture");
+        let temp_file = TempWebmFile::write_minimal_opus("webm-seek-past-end-test");
+        let temp_path = temp_file.path().to_path_buf();
 
         let http = reqwest::Client::new();
         let runtime = tokio::runtime::Handle::current();
@@ -2939,22 +3007,17 @@ mod tests {
         assert_eq!(reopen_oor, SeekOutcome::ReachedEnd);
 
         drop(active);
-        let _ = std::fs::remove_file(&temp_path);
     }
 
     #[tokio::test]
     async fn webm_opus_sponsorblock_outro_skip_emits_track_ended_without_looping() {
-        let temp_path = std::env::temp_dir().join(format!(
-            "bragi-webm-sb-outro-test-{}.webm",
-            std::process::id()
-        ));
-        std::fs::write(&temp_path, build_minimal_webm_opus_bytes())
-            .expect("failed to write minimal WebM Opus fixture");
+        let temp_file = TempWebmFile::write_minimal_opus("webm-sb-outro-test");
+        let temp_path = temp_file.path().to_path_buf();
 
         let latest_generation = Arc::new(AtomicU64::new(9));
         let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
 
-        let engine = AudioEngineHandle::spawn(
+        let engine = AudioEngineHandle::spawn_headless(
             reqwest::Client::new(),
             tokio::runtime::Handle::current(),
             EqualizerConfig::default(),
@@ -3039,7 +3102,6 @@ mod tests {
         }
 
         drop(engine);
-        let _ = std::fs::remove_file(&temp_path);
 
         assert_eq!(
             track_ended_count, 1,
@@ -3057,17 +3119,13 @@ mod tests {
 
     #[tokio::test]
     async fn stale_set_sponsor_segments_is_ignored_by_audio_engine() {
-        let temp_path = std::env::temp_dir().join(format!(
-            "bragi-webm-stale-sb-test-{}.webm",
-            std::process::id()
-        ));
-        std::fs::write(&temp_path, build_minimal_webm_opus_bytes())
-            .expect("failed to write minimal WebM Opus fixture");
+        let temp_file = TempWebmFile::write_minimal_opus("webm-stale-sb-test");
+        let temp_path = temp_file.path().to_path_buf();
 
         let latest_generation = Arc::new(AtomicU64::new(12));
         let (evt_tx, evt_rx) = mpsc::channel::<AudioEvent>();
 
-        let engine = AudioEngineHandle::spawn(
+        let engine = AudioEngineHandle::spawn_headless(
             reqwest::Client::new(),
             tokio::runtime::Handle::current(),
             EqualizerConfig::default(),
@@ -3106,7 +3164,7 @@ mod tests {
         engine.send(AudioCommand::Load {
             generation: 12,
             stream,
-            local_path: Some(temp_path.clone()),
+            local_path: Some(temp_path),
             start_secs: 0.0,
             auto_play: true,
         });
@@ -3120,20 +3178,32 @@ mod tests {
             }],
         });
 
-        let mut saw_position_ready = false;
+        // Wait deterministically for the initial ready Position event plus at least one post-command
+        // decode/tick Position event (or an unexpected skip/end event) instead of sleeping a fixed duration.
+        let mut position_ready_count = 0usize;
         let mut saw_stale_skip = false;
-        let deadline = Instant::now() + Duration::from_millis(450);
+        let mut saw_unexpected_end = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            match evt_rx.recv_timeout(Duration::from_millis(40)) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match evt_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
                 Ok(AudioEvent::Position {
                     generation: 12,
                     is_buffering: false,
                     ..
                 }) => {
-                    saw_position_ready = true;
+                    position_ready_count += 1;
+                    if position_ready_count >= 2 {
+                        break;
+                    }
                 }
                 Ok(AudioEvent::SponsorSkipped(evt)) if evt.uuid == "stale-outro" => {
                     saw_stale_skip = true;
+                    break;
+                }
+                Ok(AudioEvent::TrackEnded { generation: 12 }) => {
+                    saw_unexpected_end = true;
+                    break;
                 }
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -3142,14 +3212,13 @@ mod tests {
         }
 
         drop(engine);
-        let _ = std::fs::remove_file(&temp_path);
 
         assert!(
-            saw_position_ready,
-            "expected generation 12 stream to load cleanly"
+            position_ready_count >= 2,
+            "expected generation 12 stream to emit load-ready and periodic Position events, got {position_ready_count}"
         );
         assert!(
-            !saw_stale_skip,
+            !saw_stale_skip && !saw_unexpected_end,
             "stale SetSponsorSegments from generation 11 must never trigger skips on generation 12"
         );
     }

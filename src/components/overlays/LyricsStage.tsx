@@ -468,6 +468,7 @@ function LyricsStageContent({ open, onExited }: { open: boolean; onExited: () =>
   );
 
   // Instant snap to live line whenever opening Lyrics, switching Cover -> Lyrics, or when lyrics arrive
+  // biome-ignore lint/correctness/useExhaustiveDependencies: snap only on stage/track/lyrics changes; line progression is handled separately below
   useEffect(() => {
     if (!open || stageMode !== 'lyrics') return;
     setUserScrolled(false);

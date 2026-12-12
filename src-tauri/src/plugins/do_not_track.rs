@@ -209,4 +209,110 @@ mod tests {
         assert_eq!(prefix.len(), 4);
         assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
     }
+
+    #[test]
+    fn privacy_headers_respect_enabled_and_send_dnt_flags() {
+        let guard = DoNotTrackGuard::new();
+
+        let enabled_cfg = DoNotTrackConfig {
+            enabled: true,
+            send_dnt_headers: true,
+            ..Default::default()
+        };
+        let headers = guard.privacy_headers(&enabled_cfg);
+        assert_eq!(headers.get("dnt").and_then(|v| v.to_str().ok()), Some("1"));
+        assert_eq!(
+            headers.get("sec-gpc").and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        let disabled_dnt = DoNotTrackConfig {
+            enabled: true,
+            send_dnt_headers: false,
+            ..Default::default()
+        };
+        assert!(guard.privacy_headers(&disabled_dnt).is_empty());
+
+        let globally_disabled = DoNotTrackConfig {
+            enabled: false,
+            send_dnt_headers: true,
+            ..Default::default()
+        };
+        assert!(guard.privacy_headers(&globally_disabled).is_empty());
+    }
+
+    #[test]
+    fn sanitize_url_clears_query_when_only_tracking_params_present_and_respects_flags() {
+        let guard = DoNotTrackGuard::new();
+        let cfg = DoNotTrackConfig::default();
+
+        // When all params are trackers, set_query(None) removes the trailing '?' cleanly.
+        let cleaned = guard.sanitize_url(
+            "https://music.youtube.com/watch?si=abc&fbclid=xyz&utm_custom=1",
+            &cfg,
+        );
+        assert_eq!(cleaned, "https://music.youtube.com/watch");
+        assert_eq!(guard.stats().params_stripped, 3);
+
+        // Disabled strip_tracking_params or disabled DNT leaves URL untouched.
+        let raw = "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=keep";
+        let no_strip = DoNotTrackConfig {
+            enabled: true,
+            strip_tracking_params: false,
+            ..Default::default()
+        };
+        assert_eq!(guard.sanitize_url(raw, &no_strip), raw);
+        let disabled = DoNotTrackConfig {
+            enabled: false,
+            strip_tracking_params: true,
+            ..Default::default()
+        };
+        assert_eq!(guard.sanitize_url(raw, &disabled), raw);
+        assert_eq!(guard.stats().params_stripped, 3);
+    }
+
+    #[test]
+    fn prunes_ad_fields_inside_nested_arrays_and_respects_disabled_flag() {
+        let guard = DoNotTrackGuard::new();
+        let mut payload = json!({
+            "items": [
+                {
+                    "playerAds": [1],
+                    "nested": [
+                        {
+                            "adBreakHeartbeatParams": "secret",
+                            "keep": true
+                        }
+                    ]
+                },
+                [
+                    {
+                        "adSlots": [{ "id": 9 }],
+                        "adPlacements": []
+                    }
+                ]
+            ]
+        });
+
+        let disabled = DoNotTrackConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        guard.prune_ad_fields(&mut payload, &disabled);
+        assert_eq!(guard.stats().ads_pruned, 0);
+        assert!(payload["items"][0].get("playerAds").is_some());
+
+        let enabled = DoNotTrackConfig::default();
+        guard.prune_ad_fields(&mut payload, &enabled);
+        assert!(payload["items"][0].get("playerAds").is_none());
+        assert!(
+            payload["items"][0]["nested"][0]
+                .get("adBreakHeartbeatParams")
+                .is_none()
+        );
+        assert_eq!(payload["items"][0]["nested"][0]["keep"], json!(true));
+        assert!(payload["items"][1][0].get("adSlots").is_none());
+        assert!(payload["items"][1][0].get("adPlacements").is_none());
+        assert_eq!(guard.stats().ads_pruned, 4);
+    }
 }

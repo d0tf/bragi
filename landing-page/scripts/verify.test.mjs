@@ -1463,7 +1463,15 @@ test('prerender-ascii.mjs uses isolated node:vm runInNewContext instead of new F
   assert.match(script, /timeout\s*:\s*1000/);
 });
 
-function runMainPage({ initialHash = '', reduceMotion = false, hasIntersectionObserver = true } = {}) {
+function runMainPage({
+  initialHash = '',
+  reduceMotion = false,
+  hasIntersectionObserver = true,
+  withHeroAscii = false,
+  prerenderedAscii = false,
+  withDlMenus = false,
+  innerHeight = 800,
+} = {}) {
   const mainJs = readFileSync(join(ROOT, 'js', 'main.js'), 'utf8');
   const detailsById = new Map([
     ['faq-privacy', { id: 'faq-privacy', tagName: 'DETAILS', open: false }],
@@ -1472,54 +1480,199 @@ function runMainPage({ initialHash = '', reduceMotion = false, hasIntersectionOb
   ]);
 
   const revealTarget = { classList: makeClassList() };
-  const windowListeners = new Map();
-  const documentListeners = new Map();
+  const windowEmitter = makeEmitter();
+  const documentEmitter = makeEmitter();
 
-  function addListener(map, type, fn) {
-    const list = map.get(type) || [];
-    list.push(fn);
-    map.set(type, list);
+  let now = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  function setTimeoutMock(fn, delay = 0) {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, runAt: now + Math.max(0, Number(delay) || 0) });
+    return id;
   }
 
-  function dispatch(map, type, event = {}) {
-    for (const fn of map.get(type) || []) fn(event);
+  function clearTimeoutMock(id) {
+    timers.delete(id);
   }
 
+  function advanceTimers(ms) {
+    const target = now + Math.max(0, Number(ms) || 0);
+    while (true) {
+      let earliest = null;
+      for (const timer of timers.values()) {
+        if (
+          timer.runAt <= target &&
+          (!earliest ||
+            timer.runAt < earliest.runAt ||
+            (timer.runAt === earliest.runAt && timer.id < earliest.id))
+        ) {
+          earliest = timer;
+        }
+      }
+      if (!earliest) break;
+      timers.delete(earliest.id);
+      now = earliest.runAt;
+      earliest.fn();
+    }
+    now = target;
+  }
+
+  let docHidden = false;
+  let activeElement = null;
+
+  const heroPreNodes = withHeroAscii
+    ? [0, 1, 2].map(() => {
+        const pre = {
+          firstChild: prerenderedAscii ? { nodeValue: 'prerendered-frame' } : null,
+          appendChild(node) {
+            this.firstChild = node;
+            return node;
+          },
+        };
+        return pre;
+      })
+    : [];
+
+  const heroAscii = withHeroAscii
+    ? {
+        querySelectorAll(selector) {
+          return selector === 'pre' ? heroPreNodes : [];
+        },
+      }
+    : null;
+
+  function makeDlMenu(opts = {}) {
+    const rootEmitter = makeEmitter();
+    const toggleEmitter = makeEmitter();
+    const toggleAttrs = { 'aria-expanded': 'false' };
+
+    const toggle = {
+      focus() {
+        activeElement = toggle;
+      },
+      setAttribute(name, value) {
+        toggleAttrs[name] = String(value);
+      },
+      getAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(toggleAttrs, name) ? toggleAttrs[name] : null;
+      },
+      addEventListener(type, fn, options) {
+        toggleEmitter.addEventListener(type, fn, options);
+      },
+      _dispatch(type, ev) {
+        toggleEmitter.dispatch(type, ev);
+      },
+    };
+
+    const items = [0, 1].map((idx) => {
+      const item = {
+        id: `dl-item-${idx}`,
+        focus() {
+          activeElement = item;
+        },
+      };
+      return item;
+    });
+
+    const menu = {
+      hidden: true,
+      querySelectorAll(selector) {
+        return selector === 'a[role="menuitem"]' ? items : [];
+      },
+      getBoundingClientRect() {
+        return opts.menuRect ?? { top: 100, bottom: 200, height: 100 };
+      },
+    };
+
+    const root = {
+      classList: makeClassList(),
+      querySelector(selector) {
+        if (selector === '.dl-toggle') return toggle;
+        if (selector === '.dl-menu') return menu;
+        return null;
+      },
+      getBoundingClientRect() {
+        return opts.rootRect ?? { top: 50, bottom: 90, height: 40 };
+      },
+      contains(target) {
+        return target === root || target === toggle || target === menu || items.includes(target);
+      },
+      addEventListener(type, fn, options) {
+        rootEmitter.addEventListener(type, fn, options);
+      },
+      _dispatch(type, ev) {
+        rootEmitter.dispatch(type, ev);
+      },
+    };
+
+    return { root, toggle, menu, items };
+  }
+
+  const dlMenus = withDlMenus
+    ? [
+        makeDlMenu(),
+        makeDlMenu({
+          rootRect: { top: 680, bottom: 720, height: 40 },
+          menuRect: { top: 724, bottom: 860, height: 136 },
+        }),
+      ]
+    : [];
+
+  const observers = [];
   const location = { hash: initialHash };
   const document = {
-    hidden: false,
+    get hidden() {
+      return docHidden;
+    },
+    get activeElement() {
+      return activeElement;
+    },
     readyState: 'complete',
+    createTextNode(value) {
+      return { nodeValue: String(value) };
+    },
     querySelector(selector) {
-      if (selector === '.hero-ascii') return null;
+      if (selector === '.hero-ascii') return heroAscii;
       return null;
     },
     querySelectorAll(selector) {
       if (selector === '[data-reveal]') return [revealTarget];
+      if (selector === '[data-dl]') return dlMenus.map((m) => m.root);
       return [];
     },
     getElementById(id) {
       return detailsById.get(id) || null;
     },
-    addEventListener(type, fn) {
-      addListener(documentListeners, type, fn);
+    addEventListener(type, fn, options) {
+      documentEmitter.addEventListener(type, fn, options);
     },
   };
 
   const sandbox = {
     location,
     document,
-    setTimeout,
-    clearTimeout,
+    innerHeight,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
     matchMedia(query) {
       return { matches: query.includes('prefers-reduced-motion') ? reduceMotion : false };
     },
-    addEventListener(type, fn) {
-      addListener(windowListeners, type, fn);
+    addEventListener(type, fn, options) {
+      windowEmitter.addEventListener(type, fn, options);
     },
   };
   if (hasIntersectionObserver) {
     sandbox.IntersectionObserver = class FakeIntersectionObserver {
-      observe() {}
+      constructor(cb) {
+        this._cb = cb;
+        this._targets = [];
+        observers.push(this);
+      }
+      observe(target) {
+        this._targets.push(target);
+      }
       unobserve() {}
     };
   }
@@ -1530,12 +1683,54 @@ function runMainPage({ initialHash = '', reduceMotion = false, hasIntersectionOb
   return {
     location,
     revealTarget,
+    heroPreNodes,
+    dlMenus,
+    pendingTimerCount() {
+      return timers.size;
+    },
+    advanceTimers,
+    setHidden(nextHidden) {
+      docHidden = Boolean(nextHidden);
+      documentEmitter.dispatch('visibilitychange', { type: 'visibilitychange' });
+    },
+    triggerHeroIntersect(isIntersecting) {
+      for (const obs of observers) {
+        if (heroAscii && obs._targets.includes(heroAscii)) {
+          obs._cb([{ target: heroAscii, isIntersecting, boundingClientRect: { top: 0 } }]);
+        }
+      }
+    },
+    clickToggle(idx) {
+      dlMenus[idx].toggle._dispatch('click', { type: 'click', target: dlMenus[idx].toggle });
+    },
+    keydownMenu(idx, key, targetOverride) {
+      let prevented = false;
+      const ev = {
+        type: 'keydown',
+        key,
+        target: targetOverride ?? activeElement ?? dlMenus[idx].toggle,
+        preventDefault() {
+          prevented = true;
+        },
+      };
+      dlMenus[idx].root._dispatch('keydown', ev);
+      return prevented;
+    },
+    focusoutMenu(idx, relatedTarget) {
+      dlMenus[idx].root._dispatch('focusout', { type: 'focusout', relatedTarget });
+    },
+    clickDocument(target) {
+      documentEmitter.dispatch('click', { type: 'click', target });
+    },
+    getActiveElement() {
+      return activeElement;
+    },
     getEl(id) {
       return detailsById.get(id);
     },
     triggerHashChange(newHash) {
       location.hash = newHash;
-      dispatch(windowListeners, 'hashchange');
+      windowEmitter.dispatch('hashchange');
     },
     clickHashLink(href) {
       const link = {
@@ -1543,7 +1738,7 @@ function runMainPage({ initialHash = '', reduceMotion = false, hasIntersectionOb
           return name === 'href' ? href : null;
         },
       };
-      dispatch(documentListeners, 'click', {
+      documentEmitter.dispatch('click', {
         target: {
           closest(selector) {
             return selector === 'a[href^="#"]' && href.startsWith('#') ? link : null;
@@ -1590,4 +1785,99 @@ test('index.html Windows download CTAs point directly to the stable latest Bragi
   const matches = indexHtml.split(directUrl).length - 1;
   assert.equal(matches, 5, `Expected 5 direct Bragi-setup.exe links (JSON-LD + 2 primary CTAs + 2 Windows menu items), found ${matches}`);
   assert.match(indexHtml, /href="https:\/\/github\.com\/d0tf\/bragi\/releases"/);
+});
+
+test('main.js [data-dl] split-button menus handle keyboard navigation, upward flip, Escape, and outside click', () => {
+  const page = runMainPage({ withDlMenus: true, innerHeight: 800 });
+  const [first, second] = page.dlMenus;
+
+  assert.equal(first.menu.hidden, true);
+  assert.equal(first.toggle.getAttribute('aria-expanded'), 'false');
+
+  // ArrowDown on toggle opens menu and focuses first menuitem
+  assert.equal(page.keydownMenu(0, 'ArrowDown', first.toggle), true);
+  assert.equal(first.menu.hidden, false);
+  assert.equal(first.toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(page.getActiveElement(), first.items[0]);
+  assert.equal(first.root.classList.contains('is-up'), false);
+
+  // ArrowDown moves to second item; ArrowDown again wraps to first; ArrowUp wraps to last
+  assert.equal(page.keydownMenu(0, 'ArrowDown'), true);
+  assert.equal(page.getActiveElement(), first.items[1]);
+  assert.equal(page.keydownMenu(0, 'ArrowDown'), true);
+  assert.equal(page.getActiveElement(), first.items[0]);
+  assert.equal(page.keydownMenu(0, 'ArrowUp'), true);
+  assert.equal(page.getActiveElement(), first.items[1]);
+
+  // Escape closes menu and restores focus to toggle
+  assert.equal(page.keydownMenu(0, 'Escape'), true);
+  assert.equal(first.menu.hidden, true);
+  assert.equal(first.toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(page.getActiveElement(), first.toggle);
+
+  // Opening second menu near viewport bottom flips upward ('is-up') and closes first when open
+  page.clickToggle(0);
+  assert.equal(first.menu.hidden, false);
+  page.clickToggle(1);
+  assert.equal(first.menu.hidden, true);
+  assert.equal(second.menu.hidden, false);
+  assert.equal(second.root.classList.contains('is-up'), true);
+
+  // Outside click closes open menu
+  page.clickDocument({ id: 'outside-node' });
+  assert.equal(second.menu.hidden, true);
+  assert.equal(second.toggle.getAttribute('aria-expanded'), 'false');
+
+  // Focusout outside root closes open menu
+  page.clickToggle(0);
+  assert.equal(first.menu.hidden, false);
+  page.focusoutMenu(0, { id: 'external-focus' });
+  assert.equal(first.menu.hidden, true);
+});
+
+test('main.js .hero-ascii animates frames, honors reduced-motion, and pauses when hidden or off-screen', () => {
+  // 1. Reduced-motion draws frame 0 once and schedules zero animation timers
+  const reduced = runMainPage({ withHeroAscii: true, reduceMotion: true });
+  assert.ok(reduced.heroPreNodes[0].firstChild.nodeValue.length > 0);
+  assert.equal(reduced.pendingTimerCount(), 0);
+
+  // 2. Active motion draws frame 0, starts animation after idle callback, and pauses on hidden / off-screen
+  const animated = runMainPage({
+    withHeroAscii: true,
+    prerenderedAscii: true,
+    reduceMotion: false,
+  });
+  assert.equal(animated.heroPreNodes[0].firstChild.nodeValue, 'prerendered-frame');
+  // Idle callback scheduled at +1ms
+  assert.equal(animated.pendingTimerCount(), 1);
+  animated.advanceTimers(1);
+  assert.equal(animated.pendingTimerCount(), 1);
+
+  // Advance one 90ms frame cadence -> updates ASCII text nodes
+  animated.advanceTimers(90);
+  const frame1 = animated.heroPreNodes[0].firstChild.nodeValue;
+  assert.notEqual(frame1, 'prerendered-frame');
+  assert.equal(animated.pendingTimerCount(), 1);
+
+  // Hidden tab stops pending timer and freezes frame
+  animated.setHidden(true);
+  assert.equal(animated.pendingTimerCount(), 0);
+  animated.advanceTimers(300);
+  assert.equal(animated.heroPreNodes[0].firstChild.nodeValue, frame1);
+
+  // Restoring visibility resumes animation
+  animated.setHidden(false);
+  assert.equal(animated.pendingTimerCount(), 1);
+  animated.advanceTimers(90);
+  const frame2 = animated.heroPreNodes[0].firstChild.nodeValue;
+  assert.notEqual(frame2, frame1);
+
+  // IntersectionObserver leaving viewport stops animation; re-entering resumes it
+  animated.triggerHeroIntersect(false);
+  assert.equal(animated.pendingTimerCount(), 0);
+  animated.advanceTimers(300);
+  assert.equal(animated.heroPreNodes[0].firstChild.nodeValue, frame2);
+
+  animated.triggerHeroIntersect(true);
+  assert.equal(animated.pendingTimerCount(), 1);
 });

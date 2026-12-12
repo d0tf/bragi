@@ -45,6 +45,9 @@ jobs:
       - name: Audit frontend dependencies
         run: pnpm audit --audit-level=high
 
+      - name: Lint frontend and landing-page scripts
+        run: pnpm lint:web
+
       - name: Typecheck & build frontend
         run: pnpm build
 

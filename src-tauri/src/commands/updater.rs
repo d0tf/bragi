@@ -29,27 +29,33 @@ pub struct UpdateProgressEvent {
     pub total: Option<u64>,
 }
 
-struct InstallGuard {
-    state: SharedAppState,
+struct InstallGuard<'a> {
+    in_progress: &'a AtomicBool,
+    quitting: &'a AtomicBool,
     reset_quitting_on_drop: bool,
 }
 
-impl InstallGuard {
-    fn acquire(state: &SharedAppState) -> Result<Self, String> {
-        if UPDATE_INSTALL_IN_PROGRESS
+impl<'a> InstallGuard<'a> {
+    fn acquire_with(in_progress: &'a AtomicBool, quitting: &'a AtomicBool) -> Result<Self, String> {
+        if in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Err("An update installation is already in progress.".to_string());
         }
         Ok(Self {
-            state: Arc::clone(state),
+            in_progress,
+            quitting,
             reset_quitting_on_drop: false,
         })
     }
 
+    fn acquire(state: &'a SharedAppState) -> Result<Self, String> {
+        Self::acquire_with(&UPDATE_INSTALL_IN_PROGRESS, &state.quitting)
+    }
+
     fn arm_quitting(&mut self) {
-        self.state.quitting.store(true, Ordering::Release);
+        self.quitting.store(true, Ordering::Release);
         self.reset_quitting_on_drop = true;
     }
 
@@ -59,12 +65,12 @@ impl InstallGuard {
     }
 }
 
-impl Drop for InstallGuard {
+impl Drop for InstallGuard<'_> {
     fn drop(&mut self) {
         if self.reset_quitting_on_drop {
-            self.state.quitting.store(false, Ordering::Release);
+            self.quitting.store(false, Ordering::Release);
         }
-        UPDATE_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+        self.in_progress.store(false, Ordering::Release);
     }
 }
 
@@ -599,5 +605,55 @@ mod tests {
 
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         server.abort();
+    }
+
+    #[test]
+    fn install_guard_rejects_concurrent_acquisition_and_resets_quitting_unless_committed() {
+        let in_progress = AtomicBool::new(false);
+        let quitting = AtomicBool::new(false);
+
+        // 1. Concurrent acquisition rejection & clean release on drop
+        {
+            let guard = InstallGuard::acquire_with(&in_progress, &quitting)
+                .expect("first InstallGuard acquisition should succeed");
+            assert!(in_progress.load(Ordering::Acquire));
+            assert!(!quitting.load(Ordering::Acquire));
+
+            let err = match InstallGuard::acquire_with(&in_progress, &quitting) {
+                Ok(_) => panic!("concurrent InstallGuard acquisition must be rejected"),
+                Err(e) => e,
+            };
+            assert!(err.contains("already in progress"));
+            drop(guard);
+        }
+        assert!(!in_progress.load(Ordering::Acquire));
+        assert!(!quitting.load(Ordering::Acquire));
+
+        // 2. Armed quitting flag resets to false if dropped without commit()
+        {
+            let mut guard = InstallGuard::acquire_with(&in_progress, &quitting)
+                .expect("re-acquire after drop should succeed");
+            guard.arm_quitting();
+            assert!(quitting.load(Ordering::Acquire));
+        }
+        assert!(!in_progress.load(Ordering::Acquire));
+        assert!(
+            !quitting.load(Ordering::Acquire),
+            "quitting must reset to false when InstallGuard drops without commit()"
+        );
+
+        // 3. Armed quitting flag is preserved after commit(), while lock is released
+        {
+            let mut guard = InstallGuard::acquire_with(&in_progress, &quitting)
+                .expect("re-acquire for commit test should succeed");
+            guard.arm_quitting();
+            assert!(quitting.load(Ordering::Acquire));
+            guard.commit();
+        }
+        assert!(!in_progress.load(Ordering::Acquire));
+        assert!(
+            quitting.load(Ordering::Acquire),
+            "quitting must remain true after InstallGuard::commit()"
+        );
     }
 }
