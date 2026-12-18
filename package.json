@@ -16,7 +16,9 @@
     "lint:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
     "lint:web": "biome lint src landing-page/js",
     "version:bump": "node scripts/bump-version.mjs",
+    "clean": "node scripts/clean-artifacts.mjs",
     "verify": "pnpm lint:rust && cargo test --manifest-path src-tauri/Cargo.toml && pnpm lint:web && pnpm test && pnpm build && pnpm test:landing",
+    "verify:clean": "pnpm verify && pnpm clean",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

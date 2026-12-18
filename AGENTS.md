@@ -19,6 +19,8 @@ Read [SPEC.md](SPEC.md) for product/technical architecture and [DESIGN.md](DESIG
 | Typecheck + production bundle | `pnpm build` | Exit 0, 0 errors & 0 Rollup warnings |
 | Landing page CSP & tests | `pnpm test:landing` | Exit 0, CSP hashes & landing-page tests pass |
 | Full local verification | `pnpm verify` | Exit 0, all Rust, Web, and Landing checks pass |
+| Verify + auto-clean artifacts | `pnpm verify:clean` | Exit 0, runs `pnpm verify` and removes `src-tauri/target` + `dist` only if all checks pass |
+| Clean build artifacts | `pnpm clean` | Removes `src-tauri/target` and `dist` (keeps `node_modules`) |
 | Dev desktop window | `pnpm tauri dev` | Opens Bragi desktop window |
 
 ## Repository Layout
@@ -71,3 +73,4 @@ src-tauri/
 - **Rust**: Keep unit tests inline in `#[cfg(test)] mod tests` at the bottom of each module. Use `tracing::warn!` / `tracing::error!` for diagnostics, `parking_lot::Mutex` for fast sync locks, and return `Result<T, String>` from fallible Tauri commands.
 - **TypeScript / React**: Strict TS (`noUnusedLocals`, `noUnusedParameters`). Keep all IPC calls typed in `src/lib/tauri.ts`. Use design-system primitives from `src/components/ui/index.tsx` (including `MediaCover` for artwork) without overriding primitive typography classes at call sites.
 - **Commits**: Conventional commits (`feat:`, `fix:`, `test:`, `docs:`, `chore:`, `refactor:`).
+- **Workspace Storage Hygiene**: Once a push, release workflow, or full QA/test handoff finishes green with zero errors and no further local Rust builds are pending, automatically run `pnpm clean` to reclaim `src-tauri/target` and `dist` without waiting for a manual cleanup request.
