@@ -1,5 +1,4 @@
 [advisories]
-warn_unused_ignores = true
 ignore = [
     # Transitive dependency via rustypipe 0.11.4 -> rquickjs 0.9.0 -> rquickjs-sys 0.9.0.
     # No upstream ThetaDev/rustypipe release upgrades rquickjs >= 0.15.0 yet.
