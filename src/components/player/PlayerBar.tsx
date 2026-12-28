@@ -284,7 +284,11 @@ export function PlayerBar() {
       if (matchesShortcut(e, shortcuts.toggle_lyrics)) {
         if (p.current_track) {
           e.preventDefault();
-          state.setLyricsOpen(!state.lyricsOpen);
+          if (state.lyricsOpen && state.stageMode === 'lyrics') {
+            state.setLyricsOpen(false);
+          } else {
+            state.openStage('lyrics');
+          }
         }
         return;
       }

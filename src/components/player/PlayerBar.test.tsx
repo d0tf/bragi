@@ -186,6 +186,7 @@ describe('PlayerBar', () => {
     const toggleShuffleSpy = vi.fn(async () => {});
     const cycleRepeatSpy = vi.fn(async () => {});
     const setLyricsOpenSpy = vi.fn();
+    const openStageSpy = vi.fn();
     const setQueueOpenSpy = vi.fn();
 
     useAppStore.setState({
@@ -198,6 +199,7 @@ describe('PlayerBar', () => {
       toggleShuffle: toggleShuffleSpy,
       cycleRepeat: cycleRepeatSpy,
       setLyricsOpen: setLyricsOpenSpy,
+      openStage: openStageSpy,
       setQueueOpen: setQueueOpenSpy,
     });
 
@@ -241,8 +243,20 @@ describe('PlayerBar', () => {
     fireEvent.keyDown(window, { key: 'ArrowLeft', code: 'ArrowLeft', shiftKey: true });
     expect(playPrevSpy).toHaveBeenCalledTimes(1);
 
+    // KeyL opens Lyrics when closed, switches Cover -> Lyrics, and closes only when already on Lyrics
     fireEvent.keyDown(window, { key: 'l', code: 'KeyL' });
-    expect(setLyricsOpenSpy).toHaveBeenCalledWith(true);
+    expect(openStageSpy).toHaveBeenNthCalledWith(1, 'lyrics');
+    expect(setLyricsOpenSpy).not.toHaveBeenCalled();
+
+    useAppStore.setState({ lyricsOpen: true, stageMode: 'cover' });
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL' });
+    expect(openStageSpy).toHaveBeenNthCalledWith(2, 'lyrics');
+    expect(setLyricsOpenSpy).not.toHaveBeenCalled();
+
+    useAppStore.setState({ lyricsOpen: true, stageMode: 'lyrics' });
+    fireEvent.keyDown(window, { key: 'l', code: 'KeyL' });
+    expect(setLyricsOpenSpy).toHaveBeenCalledWith(false);
+    useAppStore.setState({ lyricsOpen: false, stageMode: 'lyrics' });
 
     fireEvent.keyDown(window, { key: 'q', code: 'KeyQ' });
     expect(setQueueOpenSpy).toHaveBeenCalledWith(true);

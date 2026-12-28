@@ -24,6 +24,27 @@ pub(super) async fn web_remix_browse(
     dnt_cfg: Option<&DoNotTrackConfig>,
     dnt_guard: Option<&DoNotTrackGuard>,
 ) -> Result<Value, String> {
+    web_remix_browse_with_visitor(
+        http,
+        cookie,
+        browse_id,
+        continuation,
+        None,
+        dnt_cfg,
+        dnt_guard,
+    )
+    .await
+}
+
+async fn web_remix_browse_with_visitor(
+    http: &Client,
+    cookie: Option<&str>,
+    browse_id: Option<&str>,
+    continuation: Option<&str>,
+    visitor_data: Option<&str>,
+    dnt_cfg: Option<&DoNotTrackConfig>,
+    dnt_guard: Option<&DoNotTrackGuard>,
+) -> Result<Value, String> {
     let url = if let Some(ctoken) = continuation {
         format!(
             "https://music.youtube.com/youtubei/v1/browse?ctoken={}&continuation={}&type=next&prettyPrint=false",
@@ -34,18 +55,20 @@ pub(super) async fn web_remix_browse(
         YTM_BROWSE_URL.to_string()
     };
 
-    web_remix_browse_to_url(
+    web_remix_browse_to_url_inner(
         http,
         &url,
         cookie,
         browse_id,
         continuation,
+        visitor_data,
         dnt_cfg,
         dnt_guard,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn web_remix_browse_to_url(
     http: &Client,
     url: &str,
@@ -55,14 +78,42 @@ pub(super) async fn web_remix_browse_to_url(
     dnt_cfg: Option<&DoNotTrackConfig>,
     dnt_guard: Option<&DoNotTrackGuard>,
 ) -> Result<Value, String> {
+    web_remix_browse_to_url_inner(
+        http,
+        url,
+        cookie,
+        browse_id,
+        continuation,
+        None,
+        dnt_cfg,
+        dnt_guard,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn web_remix_browse_to_url_inner(
+    http: &Client,
+    url: &str,
+    cookie: Option<&str>,
+    browse_id: Option<&str>,
+    continuation: Option<&str>,
+    visitor_data: Option<&str>,
+    dnt_cfg: Option<&DoNotTrackConfig>,
+    dnt_guard: Option<&DoNotTrackGuard>,
+) -> Result<Value, String> {
+    let mut client = json!({
+        "clientName": "WEB_REMIX",
+        "clientVersion": YTM_WEB_CLIENT_VERSION,
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(vd) = visitor_data.filter(|s| !s.is_empty()) {
+        client["visitorData"] = json!(vd);
+    }
     let mut body = json!({
         "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": YTM_WEB_CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US"
-            }
+            "client": client
         }
     });
     if let Some(bid) = browse_id {
@@ -256,13 +307,16 @@ pub(super) async fn fetch_web_remix_saved_playlists(
     Ok(playlists)
 }
 
+const MAX_HOME_PAGES: usize = 4;
+const HOME_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub(super) async fn fetch_web_remix_home(
     http: &Client,
     cookie: Option<&str>,
     dnt_cfg: &DoNotTrackConfig,
     dnt_guard: &DoNotTrackGuard,
 ) -> Result<Vec<HomeShelf>, String> {
-    let json = web_remix_browse(
+    let first = web_remix_browse(
         http,
         cookie,
         Some("FEmusic_home"),
@@ -271,12 +325,75 @@ pub(super) async fn fetch_web_remix_home(
         Some(dnt_guard),
     )
     .await?;
-    parse_web_remix_home_shelves(&json)
+
+    let visitor_data = first
+        .pointer("/responseContext/visitorData")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let mut shelves = parse_web_remix_home_shelves(&first)?;
+    let mut next_token = extract_web_remix_home_continuation(&first);
+
+    for _ in 1..MAX_HOME_PAGES {
+        let Some(token) = next_token.take() else {
+            break;
+        };
+        let Ok(Ok(page)) = tokio::time::timeout(
+            HOME_CONTINUATION_TIMEOUT,
+            web_remix_browse_with_visitor(
+                http,
+                cookie,
+                None,
+                Some(&token),
+                visitor_data.as_deref(),
+                Some(dnt_cfg),
+                Some(dnt_guard),
+            ),
+        )
+        .await
+        else {
+            break;
+        };
+
+        let Ok(page_shelves) = parse_web_remix_home_shelves(&page) else {
+            break;
+        };
+        let before = shelves.len();
+        for s in page_shelves {
+            if !shelves
+                .iter()
+                .any(|existing| existing.title.eq_ignore_ascii_case(&s.title))
+            {
+                shelves.push(s);
+            }
+        }
+        next_token = extract_web_remix_home_continuation(&page);
+        if shelves.len() == before && next_token.is_none() {
+            break;
+        }
+    }
+
+    Ok(shelves)
+}
+
+fn extract_web_remix_home_continuation(json: &Value) -> Option<String> {
+    json.pointer(
+        "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/continuations/0/nextContinuationData/continuation",
+    )
+    .or_else(|| {
+        json.pointer(
+            "/continuationContents/sectionListContinuation/continuations/0/nextContinuationData/continuation",
+        )
+    })
+    .and_then(|v| v.as_str())
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
 }
 
 pub(super) fn parse_web_remix_home_shelves(json: &Value) -> Result<Vec<HomeShelf>, String> {
     let sections = json
         .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .or_else(|| json.pointer("/continuationContents/sectionListContinuation/contents"))
         .and_then(|v| v.as_array())
         .ok_or_else(|| "missing home sections".to_string())?;
 
@@ -308,6 +425,8 @@ pub(super) fn parse_web_remix_home_shelves(json: &Value) -> Result<Vec<HomeShelf
         };
 
         let mut items = Vec::new();
+        let mut responsive_row_count = 0usize;
+        let mut card_count = 0usize;
         for entry in contents {
             if let Some(card) = entry.get("musicTwoRowItemRenderer") {
                 let item_title = card
@@ -341,6 +460,7 @@ pub(super) fn parse_web_remix_home_shelves(json: &Value) -> Result<Vec<HomeShelf
                         duration_secs: None,
                         artist_id: sub_artist_id,
                     });
+                    card_count += 1;
                 } else if let Some(browse_id) = card
                     .pointer("/navigationEndpoint/browseEndpoint/browseId")
                     .and_then(|v| v.as_str())
@@ -371,6 +491,23 @@ pub(super) fn parse_web_remix_home_shelves(json: &Value) -> Result<Vec<HomeShelf
                         duration_secs: None,
                         artist_id: item_artist_id,
                     });
+                    card_count += 1;
+                } else if let Some(playlist_id) = card
+                    .pointer("/navigationEndpoint/watchPlaylistEndpoint/playlistId")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| is_valid_youtube_id(id))
+                {
+                    items.push(ShelfItem {
+                        id: playlist_id.to_string(),
+                        title: item_title,
+                        subtitle: item_sub,
+                        thumbnail_url: thumb,
+                        kind: "playlist".into(),
+                        video_id: None,
+                        duration_secs: None,
+                        artist_id: sub_artist_id,
+                    });
+                    card_count += 1;
                 }
             } else if let Some(row) = entry.get("musicResponsiveListItemRenderer") {
                 let vid = row
@@ -412,15 +549,22 @@ pub(super) fn parse_web_remix_home_shelves(json: &Value) -> Result<Vec<HomeShelf
                         duration_secs: None,
                         artist_id: row_artist_id,
                     });
+                    responsive_row_count += 1;
                 }
             }
         }
 
         if !items.is_empty() {
+            let layout = if responsive_row_count > 0 && card_count == 0 {
+                Some("track_list".into())
+            } else {
+                None
+            };
             shelves.push(HomeShelf {
                 title,
                 subtitle,
                 items,
+                layout,
             });
         }
     }

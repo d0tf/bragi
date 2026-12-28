@@ -2,7 +2,7 @@ use crate::config::{CodecPreference, QualityChangerConfig, QualityPreference};
 use crate::models::{AudioStreamInfo, ResolvedAudioStream};
 use crate::net::{MAX_INNERTUBE_JSON_BYTES, is_valid_https_public_url, read_bounded_json};
 use reqwest::Client;
-use reqwest::header::{RANGE, USER_AGENT};
+use reqwest::header::{ACCEPT_ENCODING, RANGE, USER_AGENT};
 use rustypipe::client::RustyPipe;
 use rustypipe::model::AudioCodec;
 use serde_json::{Value, json};
@@ -22,6 +22,12 @@ fn read_fresh_visitor_data(slot: &Option<(Instant, String)>, now: Instant) -> Op
     slot.as_ref()
         .filter(|(ts, _)| now.saturating_duration_since(*ts) < VISITOR_DATA_TTL)
         .map(|(_, val)| val.clone())
+}
+
+async fn clear_visitor_data_cache() {
+    if let Some(lock) = VISITOR_DATA_CACHE.get() {
+        *lock.write().await = None;
+    }
 }
 
 async fn clear_visitor_data_cache_if_matches(stale: Option<&str>) {
@@ -90,15 +96,24 @@ pub(super) async fn get_or_fetch_visitor_data(http: &Client) -> Option<String> {
     Some(fetched)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InnertubePlayerClient {
-    VisionOs,
     VisionOsLegacy,
+    VisionOs,
     AndroidVr,
     Ios,
 }
 
 impl InnertubePlayerClient {
+    pub(super) const fn source_label(self) -> &'static str {
+        match self {
+            InnertubePlayerClient::VisionOs => "innertube-visionos",
+            InnertubePlayerClient::VisionOsLegacy => "innertube-visionos-legacy",
+            InnertubePlayerClient::AndroidVr => "innertube-vr",
+            InnertubePlayerClient::Ios => "innertube-ios",
+        }
+    }
+
     pub(super) fn client_payload(self) -> (Value, &'static str, &'static str) {
         match self {
             InnertubePlayerClient::VisionOs => (
@@ -364,8 +379,28 @@ pub(super) enum TailProbeError {
     Network(reqwest::Error),
 }
 
-/// Pre-flight check on the tail 4 KB of a stream URL to catch YouTube GVS PO-token 403 cutoffs
-/// (where byte 0..65535 returns 206 but middle/tail ranges return 403 Forbidden).
+const UNKNOWN_LEN_PROBE_OFFSET: u64 = 512 * 1024;
+const PROBE_WINDOW_BYTES: u64 = 4096;
+
+fn build_probe_range(content_length: u64) -> (String, bool, bool) {
+    if content_length > PROBE_WINDOW_BYTES {
+        let start = content_length - PROBE_WINDOW_BYTES;
+        let end = content_length - 1;
+        (format!("bytes={start}-{end}"), true, false)
+    } else if content_length == 0 {
+        // When content_length is unknown, probe past the 512 KiB chunk-0 grace window
+        // so GVS PO-token 403 cutoffs are caught pre-flight; HTTP 416 means a tiny file (<512 KiB).
+        let start = UNKNOWN_LEN_PROBE_OFFSET;
+        let end = start + PROBE_WINDOW_BYTES - 1;
+        (format!("bytes={start}-{end}"), true, true)
+    } else {
+        let end = content_length - 1;
+        (format!("bytes=0-{end}"), false, false)
+    }
+}
+
+/// Pre-flight check on the tail 4 KB (or 512 KiB boundary when length is unknown) of a stream URL
+/// to catch YouTube GVS PO-token 403 cutoffs where byte 0..524287 returns 206 but chunk 1+ returns 403.
 pub(super) async fn verify_tail_range_playable(
     http: &Client,
     url: &str,
@@ -373,25 +408,30 @@ pub(super) async fn verify_tail_range_playable(
     user_agent: Option<&str>,
     timeout: Duration,
 ) -> Result<(), TailProbeError> {
-    let range_header = if content_length > 4096 {
-        let start = content_length - 4096;
-        let end = content_length - 1;
-        format!("bytes={start}-{end}")
-    } else {
-        "bytes=0-4095".to_string()
-    };
+    let (range_header, require_partial_206, accept_416) = build_probe_range(content_length);
 
-    let mut req = http.get(url).header(RANGE, range_header).timeout(timeout);
+    let mut req = http
+        .get(url)
+        .header(RANGE, range_header)
+        .header(ACCEPT_ENCODING, "identity")
+        .timeout(timeout);
     if let Some(ua) = user_agent {
         req = req.header(USER_AGENT, ua);
     }
 
     match req.send().await {
         Ok(resp) => {
-            if resp.status().is_success() || resp.status().as_u16() == 206 {
+            let status = resp.status();
+            let code = status.as_u16();
+            let playable = if require_partial_206 {
+                code == 206 || (accept_416 && code == 416)
+            } else {
+                code == 206 || code == 200
+            };
+            if playable {
                 Ok(())
             } else {
-                Err(TailProbeError::HttpStatus(resp.status()))
+                Err(TailProbeError::HttpStatus(status))
             }
         }
         Err(e) => Err(TailProbeError::Network(e)),
@@ -459,9 +499,59 @@ async fn select_verified_stream(
     None
 }
 
+/// Hint passed during mid-stream error recovery to steer resolution away from a
+/// client tier or codec that just failed mid-playback.
+#[derive(Debug, Clone, Default)]
+pub struct StreamRecoveryHint {
+    pub deprioritized_sources: Vec<String>,
+    pub prefer_alternate_codec_from: Option<String>,
+    pub force_fresh_visitor_data: bool,
+}
+
+fn ordered_innertube_clients(deprioritized_sources: &[String]) -> Vec<InnertubePlayerClient> {
+    let base = [
+        InnertubePlayerClient::VisionOsLegacy,
+        InnertubePlayerClient::VisionOs,
+        InnertubePlayerClient::AndroidVr,
+        InnertubePlayerClient::Ios,
+    ];
+    if deprioritized_sources.is_empty() {
+        return base.to_vec();
+    }
+    let mut preferred = Vec::with_capacity(base.len());
+    let mut deferred = Vec::new();
+    for client in base {
+        if deprioritized_sources
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(client.source_label()))
+        {
+            deferred.push(client);
+        } else {
+            preferred.push(client);
+        }
+    }
+    preferred.extend(deferred);
+    preferred
+}
+
+fn effective_recovery_quality_cfg(
+    quality_cfg: &QualityChangerConfig,
+    prefer_alternate_codec_from: Option<&str>,
+) -> QualityChangerConfig {
+    let mut cfg = quality_cfg.clone();
+    if let Some(failed_codec) = prefer_alternate_codec_from {
+        if failed_codec.eq_ignore_ascii_case("OPUS") {
+            cfg.codec_preference = CodecPreference::Aac;
+        } else if failed_codec.eq_ignore_ascii_case("AAC") {
+            cfg.codec_preference = CodecPreference::Opus;
+        }
+    }
+    cfg
+}
+
 /// Resolve all adaptive audio streams for `video_id` using a verified multi-tier pure-Rust cascade:
-/// 1. Direct InnerTube `VISIONOS` 1.02 + cached `visitorData` (full 206 Opus 48kHz + AAC-LC)
-/// 2. Direct InnerTube `VISIONOS` 0.1 fallback
+/// 1. Direct InnerTube `VISIONOS` 0.1 + cached `visitorData` (full 206 Opus 48kHz + AAC-LC)
+/// 2. Direct InnerTube `VISIONOS` 1.02 fallback
 /// 3. Direct InnerTube `ANDROID_VR` 1.65 + `visitorData`
 /// 4. Direct InnerTube `IOS` 20.10 + `visitorData`
 /// 5. `rustypipe` unauthenticated → authenticated fallback
@@ -475,18 +565,39 @@ pub async fn resolve_audio_streams(
     quality_cfg: &QualityChangerConfig,
     is_logged_in: bool,
 ) -> Result<(ResolvedAudioStream, Vec<AudioStreamInfo>), String> {
+    resolve_audio_streams_for_recovery(
+        http,
+        rp,
+        video_id,
+        quality_cfg,
+        is_logged_in,
+        &StreamRecoveryHint::default(),
+    )
+    .await
+}
+
+pub async fn resolve_audio_streams_for_recovery(
+    http: &Client,
+    rp: &RustyPipe,
+    video_id: &str,
+    quality_cfg: &QualityChangerConfig,
+    is_logged_in: bool,
+    hint: &StreamRecoveryHint,
+) -> Result<(ResolvedAudioStream, Vec<AudioStreamInfo>), String> {
+    if hint.force_fresh_visitor_data {
+        clear_visitor_data_cache().await;
+    }
+
+    let effective_quality =
+        effective_recovery_quality_cfg(quality_cfg, hint.prefer_alternate_codec_from.as_deref());
     let visitor_data = get_or_fetch_visitor_data(http).await;
 
     // Tiers 1–4: Direct InnerTube clients with tail-range verification
-    for client_kind in [
-        InnertubePlayerClient::VisionOs,
-        InnertubePlayerClient::VisionOsLegacy,
-        InnertubePlayerClient::AndroidVr,
-        InnertubePlayerClient::Ios,
-    ] {
+    for client_kind in ordered_innertube_clients(&hint.deprioritized_sources) {
         if let Ok(tier_streams) =
             resolve_via_innertube_client(http, video_id, client_kind, visitor_data.as_deref()).await
-            && let Some(verified) = select_verified_stream(http, tier_streams, quality_cfg).await
+            && let Some(verified) =
+                select_verified_stream(http, tier_streams, &effective_quality).await
         {
             return Ok(verified);
         }
@@ -540,20 +651,20 @@ pub async fn resolve_audio_streams(
                     loudness_db: None,
                 });
             }
-            if let Some(verified) = select_verified_stream(http, rp_candidates, quality_cfg).await {
+            if let Some(verified) =
+                select_verified_stream(http, rp_candidates, &effective_quality).await
+            {
                 return Ok(verified);
             }
         }
     }
 
-    // Tier 6: Optional yt-dlp fallback
-    if let Ok(mut fallback_streams) = resolve_via_yt_dlp(video_id, &quality_cfg.yt_dlp_path).await {
-        fallback_streams.sort_by_key(|a| std::cmp::Reverse(a.info.bitrate_kbps));
-        let available_infos: Vec<AudioStreamInfo> =
-            fallback_streams.iter().map(|c| c.info.clone()).collect();
-        if let Some(chosen) = pick_preferred_stream(&fallback_streams, quality_cfg) {
-            return Ok((chosen, available_infos));
-        }
+    // Tier 6: Optional yt-dlp fallback (verified with the same pre-flight range probe)
+    if let Ok(fallback_streams) = resolve_via_yt_dlp(video_id, &quality_cfg.yt_dlp_path).await
+        && let Some(verified) =
+            select_verified_stream(http, fallback_streams, &effective_quality).await
+    {
+        return Ok(verified);
     }
 
     Err("Unable to resolve a playable audio stream from YouTube Music (all clients returned 403 or unavailable; enable yt-dlp fallback in Settings if needed)".into())
@@ -1085,5 +1196,165 @@ mod tests {
             Some("visitor-token-123")
         );
         assert_eq!(read_fresh_visitor_data(&slot, t0 + VISITOR_DATA_TTL), None);
+    }
+
+    #[test]
+    fn ordered_innertube_clients_puts_visionos_01_first_and_deprioritizes_failed_sources() {
+        assert_eq!(
+            ordered_innertube_clients(&[]),
+            vec![
+                InnertubePlayerClient::VisionOsLegacy,
+                InnertubePlayerClient::VisionOs,
+                InnertubePlayerClient::AndroidVr,
+                InnertubePlayerClient::Ios,
+            ]
+        );
+        assert_eq!(
+            ordered_innertube_clients(&["innertube-visionos-legacy".to_string()]),
+            vec![
+                InnertubePlayerClient::VisionOs,
+                InnertubePlayerClient::AndroidVr,
+                InnertubePlayerClient::Ios,
+                InnertubePlayerClient::VisionOsLegacy,
+            ]
+        );
+        assert_eq!(
+            ordered_innertube_clients(&[
+                "innertube-visionos-legacy".to_string(),
+                "innertube-visionos".to_string(),
+            ]),
+            vec![
+                InnertubePlayerClient::AndroidVr,
+                InnertubePlayerClient::Ios,
+                InnertubePlayerClient::VisionOsLegacy,
+                InnertubePlayerClient::VisionOs,
+            ]
+        );
+
+        let base = QualityChangerConfig::default();
+        assert_eq!(
+            effective_recovery_quality_cfg(&base, Some("OPUS")).codec_preference,
+            CodecPreference::Aac
+        );
+        assert_eq!(
+            effective_recovery_quality_cfg(&base, Some("AAC")).codec_preference,
+            CodecPreference::Opus
+        );
+        assert_eq!(
+            effective_recovery_quality_cfg(&base, None).codec_preference,
+            CodecPreference::Auto
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_tail_range_playable_checks_chunk1_on_unknown_len_and_rejects_200_and_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let has_identity = req.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("accept-encoding: identity")
+                });
+                let range_val = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
+                    })
+                    .unwrap_or("");
+
+                let resp = match path {
+                    "/ok-tail" if has_identity && range_val == "bytes=995904-999999" => {
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD"
+                    }
+                    "/ok-unknown-len" if has_identity && range_val == "bytes=524288-528383" => {
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD"
+                    }
+                    "/small-416" if has_identity && range_val == "bytes=524288-528383" => {
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    "/ignored-range-200" => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nABCD"
+                    }
+                    _ => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let timeout = Duration::from_secs(3);
+
+        assert!(
+            verify_tail_range_playable(
+                &client,
+                &format!("http://{addr}/ok-tail"),
+                1_000_000,
+                None,
+                timeout,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            verify_tail_range_playable(
+                &client,
+                &format!("http://{addr}/ok-unknown-len"),
+                0,
+                None,
+                timeout,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            verify_tail_range_playable(
+                &client,
+                &format!("http://{addr}/small-416"),
+                0,
+                None,
+                timeout,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_tail_range_playable(
+                &client,
+                &format!("http://{addr}/ignored-range-200"),
+                1_000_000,
+                None,
+                timeout,
+            )
+            .await,
+            Err(TailProbeError::HttpStatus(s)) if s.as_u16() == 200
+        ));
+        assert!(matches!(
+            verify_tail_range_playable(
+                &client,
+                &format!("http://{addr}/forbidden"),
+                0,
+                None,
+                timeout,
+            )
+            .await,
+            Err(TailProbeError::HttpStatus(s)) if s.as_u16() == 403
+        ));
+
+        server.abort();
     }
 }

@@ -7,7 +7,10 @@ use crate::models::{PlayerControlsPatch, PlayerStateSnapshot, TrackItem};
 use crate::state::SharedAppState;
 use tauri::{AppHandle, State};
 
-pub use orchestrator::{advance_playback_next, advance_playback_previous, resume_restored_track};
+pub use orchestrator::{
+    StreamRecoveryRequest, advance_playback_next, advance_playback_previous,
+    recover_interrupted_stream, resume_restored_track,
+};
 pub(crate) use orchestrator::{
     pause_internal, play_internal, play_track_internal, seek_delta_internal,
     seek_to_clamped_internal, seek_to_internal, stop_internal, toggle_play_pause_internal,

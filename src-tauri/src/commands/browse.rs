@@ -333,6 +333,7 @@ mod tests {
             title: "Quick Picks".into(),
             subtitle: None,
             items: Vec::new(),
+            layout: None,
         };
         assert!(!should_cache_home_shelves(1, 1, &[]));
         assert!(!should_cache_home_shelves(
@@ -363,6 +364,7 @@ mod tests {
             title: "Home".into(),
             subtitle: None,
             items: Vec::new(),
+            layout: None,
         }];
         cache.put_home(home.clone());
         assert!(should_use_cache(None));

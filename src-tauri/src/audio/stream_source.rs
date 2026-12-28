@@ -100,13 +100,19 @@ fn validate_range_status(status: u16, start: u64) -> io::Result<()> {
     if status == 206 || (start == 0 && status == 200) {
         return Ok(());
     }
-    if start > 0 {
+    if start > 0 && status == 200 {
         return Err(io::Error::other(format!(
             "Upstream ignored Range header at offset {start} (HTTP {status})"
         )));
     }
+    if status == 403 || status == 410 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("Audio stream URL expired or rejected (HTTP {status} at offset {start})"),
+        ));
+    }
     Err(io::Error::other(format!(
-        "HTTP status {status} for audio range"
+        "HTTP status {status} for audio range at offset {start}"
     )))
 }
 
@@ -512,6 +518,29 @@ mod tests {
         assert!(
             err.to_string().contains("524288"),
             "unexpected error message: {err}"
+        );
+
+        let err_403 = validate_range_status(403, 524_288).unwrap_err();
+        assert_eq!(err_403.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err_403.to_string().contains("HTTP 403")
+                && !err_403.to_string().contains("ignored Range header"),
+            "unexpected 403 error message: {err_403}"
+        );
+
+        let err_410 = validate_range_status(410, 0).unwrap_err();
+        assert_eq!(err_410.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err_410.to_string().contains("HTTP 410"),
+            "unexpected 410 error message: {err_410}"
+        );
+
+        let err_503 = validate_range_status(503, 524_288).unwrap_err();
+        assert_eq!(err_503.kind(), io::ErrorKind::Other);
+        assert!(
+            err_503.to_string().contains("HTTP status 503")
+                && !err_503.to_string().contains("ignored Range header"),
+            "unexpected 503 error message: {err_503}"
         );
 
         // End-to-end check: a server ignoring Range and always returning 200 OK

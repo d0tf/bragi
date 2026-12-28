@@ -65,6 +65,7 @@ pub enum AudioEvent {
     Error {
         generation: u64,
         message: String,
+        recoverable_position_secs: Option<f64>,
     },
 }
 
@@ -414,6 +415,18 @@ mod tests {
     fn error_abort_threshold_separates_io_and_corrupt_packets() {
         assert!(!should_abort_on_error(true, 2));
         assert!(should_abort_on_error(true, 3));
+        assert!(loop_runner::should_abort_on_io_error(
+            std::io::ErrorKind::PermissionDenied,
+            1
+        ));
+        assert!(!loop_runner::should_abort_on_io_error(
+            std::io::ErrorKind::TimedOut,
+            1
+        ));
+        assert!(loop_runner::should_abort_on_io_error(
+            std::io::ErrorKind::TimedOut,
+            3
+        ));
         assert!(!should_abort_on_error(false, 15));
         assert!(should_abort_on_error(false, 16));
     }
@@ -1345,6 +1358,7 @@ mod tests {
                 Ok(AudioEvent::Error {
                     generation: 9,
                     message,
+                    ..
                 }) => {
                     track_errors.push(message);
                 }

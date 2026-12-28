@@ -22,7 +22,8 @@ pub use parsers::{
     is_duplicate_track, parse_data_api_playlist_items,
 };
 pub use resolver::{
-    parse_innertube_player_audio_streams, pick_preferred_stream, resolve_audio_streams,
+    StreamRecoveryHint, parse_innertube_player_audio_streams, pick_preferred_stream,
+    resolve_audio_streams, resolve_audio_streams_for_recovery,
 };
 
 use crate::models::{ShelfItem, TrackItem};

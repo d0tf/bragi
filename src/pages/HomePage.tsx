@@ -225,7 +225,10 @@ export function HomePage() {
             <ShelfSection
               key={`${shelf.title}-${sIdx}`}
               shelf={shelf}
-              quickPicks={sIdx === 0 && shelf.items.every((i) => i.kind === 'track')}
+              quickPicks={
+                shelf.layout === 'track_list' ||
+                (sIdx === 0 && shelf.items.every((i) => i.kind === 'track'))
+              }
               currentVideoId={currentTrack?.video_id ?? null}
               isPlaying={isPlaying}
               onSelect={handleShelfItemClick}
@@ -271,7 +274,9 @@ function ShelfSection({
   const [expanded, setExpanded] = useState(false);
 
   if (quickPicks) {
-    const visible = shelf.items.slice(0, 9);
+    const initialTrackLimit = 12;
+    const visible = expanded ? shelf.items : shelf.items.slice(0, initialTrackLimit);
+    const canExpandTracks = shelf.items.length > initialTrackLimit;
     const allTracks = shelf.items.filter((i) => i.video_id).map(shelfItemToTrack);
 
     return (
@@ -281,11 +286,18 @@ function ShelfSection({
             {shelf.subtitle && <Label>{shelf.subtitle}</Label>}
             <Heading level={2}>{shelf.title}</Heading>
           </div>
-          {allTracks.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={() => onPlayAll(allTracks)}>
-              Play all
-            </Button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {allTracks.length > 0 && (
+              <Button variant="ghost" size="sm" onClick={() => onPlayAll(allTracks)}>
+                Play all
+              </Button>
+            )}
+            {canExpandTracks && (
+              <Button variant="ghost" size="sm" onClick={() => setExpanded((v) => !v)}>
+                {expanded ? 'Show less' : 'Show all'}
+              </Button>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-3 gap-y-1">

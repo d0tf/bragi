@@ -34,6 +34,7 @@ fn build_listen_again_shelf(local_recent: &[TrackItem]) -> Option<HomeShelf> {
             .take(12)
             .map(track_to_shelf_item)
             .collect(),
+        layout: None,
     })
 }
 
@@ -79,40 +80,45 @@ pub async fn fetch_home_shelves(
     let mut shelves: Vec<HomeShelf> = Vec::new();
     let q = rp.query();
 
-    // Run primary personalized/public home feed + RustyPipe Charts & New Releases concurrently!
+    // Signed-in WEB_REMIX path: fetch up to 4 pages of personalized FEmusic_home shelves
+    // (Listen again, New releases, Forgotten favorites, Song mixes, etc.).
+    // Keep Home 100% authentic to the user's YouTube Music feed and only fall back to
+    // public Home + generic Charts/New Releases if FEmusic_home returned 0 shelves.
     if let Some(cookie) = ytm_cookie {
-        let (ytm_res, charts_res, albums_res) = tokio::join!(
+        if let Ok(Ok(mut ytm_shelves)) = timeout(
+            Duration::from_secs(14),
+            fetch_web_remix_home(http, Some(cookie), dnt_cfg, dnt_guard),
+        )
+        .await
+        {
+            shelves.append(&mut ytm_shelves);
+        }
+
+        if !should_fallback_to_public_home(&shelves) {
+            maybe_append_listen_again_shelf(&mut shelves, local_recent);
+            return shelves;
+        }
+
+        let (pub_res, charts_res, albums_res) = tokio::join!(
             timeout(
-                Duration::from_secs(9),
-                fetch_web_remix_home(http, Some(cookie), dnt_cfg, dnt_guard)
+                Duration::from_secs(12),
+                fetch_web_remix_home(http, None, dnt_cfg, dnt_guard)
             ),
             timeout(Duration::from_secs(8), q.music_charts(None)),
             timeout(Duration::from_secs(8), q.music_new_albums()),
         );
 
-        if let Ok(Ok(mut ytm_shelves)) = ytm_res {
-            shelves.append(&mut ytm_shelves);
-        }
-
         maybe_append_listen_again_shelf(&mut shelves, local_recent);
-
-        if should_fallback_to_public_home(&shelves)
-            && let Ok(Ok(mut pub_shelves)) = timeout(
-                Duration::from_secs(8),
-                fetch_web_remix_home(http, None, dnt_cfg, dnt_guard),
-            )
-            .await
-        {
-            shelves.append(&mut pub_shelves);
+        if let Ok(Ok(pub_shelves)) = pub_res {
+            merge_unique_shelves(&mut shelves, pub_shelves);
         }
-
         append_charts_and_new_releases(&mut shelves, charts_res, albums_res);
         return shelves;
     }
 
     let (pub_home_res, charts_res, albums_res) = tokio::join!(
         timeout(
-            Duration::from_secs(9),
+            Duration::from_secs(14),
             fetch_web_remix_home(http, None, dnt_cfg, dnt_guard)
         ),
         timeout(Duration::from_secs(8), q.music_charts(None)),
@@ -139,6 +145,7 @@ pub async fn fetch_home_shelves(
                         title: "Quick Picks For You".into(),
                         subtitle: Some(format!("Inspired by {}", seed.title)),
                         items: radio.iter().take(12).map(track_to_shelf_item).collect(),
+                        layout: Some("track_list".into()),
                     });
                 }
             }
@@ -152,6 +159,7 @@ pub async fn fetch_home_shelves(
                     title: "Your Playlists".into(),
                     subtitle: Some("Synced from your Google account".into()),
                     items: lib.playlists.iter().take(12).cloned().collect(),
+                    layout: None,
                 });
             }
 
@@ -165,6 +173,7 @@ pub async fn fetch_home_shelves(
                         .take(12)
                         .map(track_to_shelf_item)
                         .collect(),
+                    layout: None,
                 });
             }
 
@@ -176,6 +185,7 @@ pub async fn fetch_home_shelves(
                         title: "Recommended For You".into(),
                         subtitle: Some("YouTube Music picks".into()),
                         items: rec_tracks.iter().map(track_to_shelf_item).collect(),
+                        layout: None,
                     });
                 }
             }
@@ -203,9 +213,10 @@ fn append_charts_and_new_releases(
         tokio::time::error::Elapsed,
     >,
 ) {
+    let mut extras = Vec::new();
     if let Ok(Ok(charts)) = charts_res {
         if !charts.top_tracks.is_empty() {
-            shelves.push(HomeShelf {
+            extras.push(HomeShelf {
                 title: "Top Songs".into(),
                 subtitle: Some("Popular on YouTube Music".into()),
                 items: charts
@@ -214,10 +225,11 @@ fn append_charts_and_new_releases(
                     .take(12)
                     .map(|t| track_to_shelf_item(&map_rp_track(t)))
                     .collect(),
+                layout: None,
             });
         }
         if !charts.trending_tracks.is_empty() {
-            shelves.push(HomeShelf {
+            extras.push(HomeShelf {
                 title: "Trending Now".into(),
                 subtitle: Some("Rising tracks".into()),
                 items: charts
@@ -226,6 +238,7 @@ fn append_charts_and_new_releases(
                     .take(12)
                     .map(|t| track_to_shelf_item(&map_rp_track(t)))
                     .collect(),
+                layout: None,
             });
         }
     }
@@ -233,7 +246,7 @@ fn append_charts_and_new_releases(
     if let Ok(Ok(albums)) = albums_res
         && !albums.is_empty()
     {
-        shelves.push(HomeShelf {
+        extras.push(HomeShelf {
             title: "New Releases".into(),
             subtitle: Some("Fresh albums & singles".into()),
             items: albums
@@ -255,8 +268,10 @@ fn append_charts_and_new_releases(
                     artist_id: a.artists.first().and_then(|ar| ar.id.clone()),
                 })
                 .collect(),
+            layout: None,
         });
     }
+    merge_unique_shelves(shelves, extras);
 }
 
 pub async fn search_tracks(rp: &RustyPipe, query: &str) -> Result<Vec<TrackItem>, String> {
@@ -570,6 +585,7 @@ mod tests {
             title: "listen again".into(),
             subtitle: Some("From YTM".into()),
             items: Vec::new(),
+            layout: None,
         }];
         maybe_append_listen_again_shelf(&mut with_existing, &recent);
         assert_eq!(with_existing.len(), 1);
@@ -583,11 +599,13 @@ mod tests {
                     title: "Listen Again".into(),
                     subtitle: None,
                     items: Vec::new(),
+                    layout: None,
                 },
                 HomeShelf {
                     title: "Quick Picks".into(),
                     subtitle: None,
                     items: Vec::new(),
+                    layout: None,
                 },
             ],
         );
@@ -696,6 +714,71 @@ mod tests {
         assert_eq!(shelves[0].items[0].video_id.as_deref(), Some("vid_track_1"));
         assert_eq!(shelves[0].items[1].kind, "album");
         assert_eq!(shelves[0].items[2].kind, "artist");
+        assert_eq!(shelves[0].layout, None);
+
+        // Continuation page payload with Forgotten favorites (including watchPlaylistEndpoint mix)
+        // and Song mixes (pure musicResponsiveListItemRenderer -> layout: "track_list")
+        let continuation_payload = json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [
+                        {
+                            "musicCarouselShelfRenderer": {
+                                "header": {
+                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                        "title": { "runs": [{ "text": "Forgotten favorites" }] }
+                                    }
+                                },
+                                "contents": [
+                                    {
+                                        "musicTwoRowItemRenderer": {
+                                            "title": { "runs": [{ "text": "Archive Mix" }] },
+                                            "subtitle": { "runs": [{ "text": "Mix • YouTube Music" }] },
+                                            "navigationEndpoint": {
+                                                "watchPlaylistEndpoint": { "playlistId": "RDTMAK5uy_archive123" }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "musicCarouselShelfRenderer": {
+                                "header": {
+                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                        "title": { "runs": [{ "text": "Song mixes" }] }
+                                    }
+                                },
+                                "contents": [
+                                    {
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "mixVid001" },
+                                            "flexColumns": [
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Money Twërk" }] } } },
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Yeat" }, { "text": " • 23M plays" }] } } }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+        let cont_shelves =
+            parse_web_remix_home_shelves(&continuation_payload).expect("continuation should parse");
+        assert_eq!(cont_shelves.len(), 2);
+        assert_eq!(cont_shelves[0].title, "Forgotten favorites");
+        assert_eq!(cont_shelves[0].layout, None);
+        assert_eq!(cont_shelves[0].items[0].kind, "playlist");
+        assert_eq!(cont_shelves[0].items[0].id, "RDTMAK5uy_archive123");
+        assert_eq!(cont_shelves[1].title, "Song mixes");
+        assert_eq!(cont_shelves[1].layout.as_deref(), Some("track_list"));
+        assert_eq!(
+            cont_shelves[1].items[0].video_id.as_deref(),
+            Some("mixVid001")
+        );
     }
 
     #[test]

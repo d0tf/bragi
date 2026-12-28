@@ -45,6 +45,19 @@ pub(super) fn should_abort_on_error(is_io_error: bool, consecutive_errors: u32) 
     consecutive_errors >= limit
 }
 
+#[inline]
+pub(super) fn should_abort_on_io_error(kind: std::io::ErrorKind, consecutive_errors: u32) -> bool {
+    kind == std::io::ErrorKind::PermissionDenied || should_abort_on_error(true, consecutive_errors)
+}
+
+#[inline]
+fn current_decoder_position_secs(dec: &ActiveDecoder, pipe: &SharedAudioPipe) -> f64 {
+    let played_frames = pipe.samples_played.load(Ordering::Relaxed);
+    let output_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(1) as f64;
+    let pos = dec.base_position_secs + (played_frames as f64 / output_rate);
+    if pos.is_finite() { pos.max(0.0) } else { 0.0 }
+}
+
 pub(super) const MAX_PCM_BUFFER_SAMPLES: usize = 48_000 * 2 * 3; // ~3 seconds stereo buffer
 
 pub(super) const MAX_IGNORED_SPONSOR_UUIDS: usize = 64;
@@ -116,6 +129,7 @@ pub(super) fn run_audio_thread(
                 event_cb(AudioEvent::Error {
                     generation: 0,
                     message: err,
+                    recoverable_position_secs: None,
                 });
                 None
             }
@@ -224,6 +238,7 @@ pub(super) fn run_audio_thread(
                                 event_cb(AudioEvent::Error {
                                     generation,
                                     message: err.into_message(),
+                                    recoverable_position_secs: None,
                                 });
                             } else {
                                 pipe.clear_playback_state();
@@ -283,6 +298,7 @@ pub(super) fn run_audio_thread(
                                             message: format!(
                                                 "Failed to rewind track for replay: {e}"
                                             ),
+                                            recoverable_position_secs: None,
                                         });
                                     } else {
                                         pipe.clear_playback_state();
@@ -321,9 +337,9 @@ pub(super) fn run_audio_thread(
                         active = None;
                         continue;
                     }
-                    if let Some((generation, was_ended)) = active
+                    if let Some((generation, was_ended, is_network_stream)) = active
                         .as_ref()
-                        .map(|dec| (dec.generation, dec.ended_emitted))
+                        .map(|dec| (dec.generation, dec.ended_emitted, dec.local_path.is_none()))
                     {
                         match seek_or_reopen_active_decoder(&decoder_ctx, &mut active, &pipe, secs)
                         {
@@ -366,11 +382,15 @@ pub(super) fn run_audio_thread(
                             }
                             Err(e) => {
                                 pipe.clear_playback_state();
+                                active = None;
                                 if is_generation_current(&latest_generation, generation) {
                                     tracing::warn!("Seek to {secs:.2}s failed: {e}");
                                     event_cb(AudioEvent::Error {
                                         generation,
                                         message: format!("Failed to seek audio stream: {e}"),
+                                        recoverable_position_secs: is_network_stream.then_some(
+                                            if secs.is_finite() { secs.max(0.0) } else { 0.0 },
+                                        ),
                                     });
                                 }
                             }
@@ -526,6 +546,7 @@ pub(super) fn run_audio_thread(
                                     event_cb(AudioEvent::Error {
                                         generation,
                                         message: format!("Failed to undo SponsorBlock skip: {e}"),
+                                        recoverable_position_secs: None,
                                     });
                                 }
                             }
@@ -608,6 +629,7 @@ pub(super) fn run_audio_thread(
                             event_cb(AudioEvent::Error {
                                 generation: err_generation,
                                 message: format!("Audio output device unavailable: {err}"),
+                                recoverable_position_secs: None,
                             });
                         }
                     }
@@ -616,7 +638,7 @@ pub(super) fn run_audio_thread(
         }
 
         // 2. Decode packets ahead to keep the CPAL PCM ring comfortably fed
-        let mut abort_error: Option<(u64, String)> = None;
+        let mut abort_error: Option<(u64, String, Option<f64>)> = None;
         let mut stale_active = false;
         let mut pending_sponsor_skip: Option<SponsorSkipEvent> = None;
         if let Some(dec) = active.as_mut() {
@@ -677,6 +699,7 @@ pub(super) fn run_audio_thread(
                                             abort_error = Some((
                                                 dec.generation,
                                                 format!("Audio decode failed: {e}"),
+                                                None,
                                             ));
                                         }
                                     }
@@ -693,18 +716,26 @@ pub(super) fn run_audio_thread(
                         }
                         Err(symphonia::core::errors::Error::IoError(ref e)) => {
                             dec.consecutive_errors += 1;
-                            if should_abort_on_error(true, dec.consecutive_errors) {
+                            if should_abort_on_io_error(e.kind(), dec.consecutive_errors) {
+                                let recoverable_pos = dec
+                                    .local_path
+                                    .is_none()
+                                    .then(|| current_decoder_position_secs(dec, &pipe));
                                 abort_error = Some((
                                     dec.generation,
                                     format!("Audio stream interrupted: {e}"),
+                                    recoverable_pos,
                                 ));
                             }
                         }
                         Err(e) => {
                             dec.consecutive_errors += 1;
                             if should_abort_on_error(false, dec.consecutive_errors) {
-                                abort_error =
-                                    Some((dec.generation, format!("Audio decode failed: {e}")));
+                                abort_error = Some((
+                                    dec.generation,
+                                    format!("Audio decode failed: {e}"),
+                                    None,
+                                ));
                             }
                         }
                     }
@@ -838,13 +869,14 @@ pub(super) fn run_audio_thread(
             continue;
         }
 
-        if let Some((err_generation, msg)) = abort_error {
+        if let Some((err_generation, msg, recoverable_position_secs)) = abort_error {
             pipe.clear_playback_state();
             active = None;
             if is_generation_current(&latest_generation, err_generation) {
                 event_cb(AudioEvent::Error {
                     generation: err_generation,
                     message: msg,
+                    recoverable_position_secs,
                 });
             }
             continue;

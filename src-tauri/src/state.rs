@@ -26,6 +26,8 @@ const MAX_CACHED_SEARCHES: usize = 48;
 const MAX_AMBIENT_VIDEOS: usize = 8;
 const AMBIENT_VIDEO_TTL: Duration = Duration::from_secs(25 * 60);
 const PREFETCH_STREAM_TTL: Duration = Duration::from_secs(25 * 60);
+const STREAM_RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+const MAX_STREAM_RECOVERY_ATTEMPTS: u8 = 2;
 
 type CachedSearchResult = (Vec<TrackItem>, Vec<ShelfItem>);
 
@@ -300,6 +302,87 @@ impl NextTrackPrefetchState {
         self.suppressed_key = None;
         self.ready = None;
     }
+
+    pub fn invalidate_video(&mut self, video_id: &str) {
+        if self
+            .ready
+            .as_ref()
+            .is_some_and(|entry| entry.video_id == video_id)
+        {
+            self.ready = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryAttemptPlan {
+    pub attempt_number: u8,
+    pub deprioritized_sources: Vec<String>,
+    pub prefer_alternate_codec_from: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct StreamRecoveryBudget {
+    video_id: String,
+    window_start: Option<Instant>,
+    attempts: u8,
+    failed_sources: Vec<String>,
+}
+
+impl StreamRecoveryBudget {
+    /// Claims up to `MAX_STREAM_RECOVERY_ATTEMPTS` (2) automatic mid-stream recoveries per track
+    /// within a 60-second sliding window. Attempt #1 deprioritizes the failed client tier;
+    /// Attempt #2 deprioritizes all previously failed tiers AND requests the alternate codec.
+    pub fn try_claim(
+        &mut self,
+        video_id: &str,
+        failed_source: Option<&str>,
+        failed_codec: Option<&str>,
+        now: Instant,
+    ) -> Option<RecoveryAttemptPlan> {
+        let same_window = self.video_id == video_id
+            && self
+                .window_start
+                .is_some_and(|start| now.saturating_duration_since(start) < STREAM_RECOVERY_WINDOW);
+        if !same_window {
+            self.video_id = video_id.to_string();
+            self.window_start = Some(now);
+            self.attempts = 0;
+            self.failed_sources.clear();
+        }
+        if self.attempts >= MAX_STREAM_RECOVERY_ATTEMPTS {
+            return None;
+        }
+        self.attempts += 1;
+        if let Some(src) = failed_source.map(str::trim).filter(|s| !s.is_empty())
+            && !self
+                .failed_sources
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(src))
+        {
+            self.failed_sources.push(src.to_string());
+        }
+        let prefer_alternate_codec_from = if self.attempts >= 2 {
+            failed_codec
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        Some(RecoveryAttemptPlan {
+            attempt_number: self.attempts,
+            deprioritized_sources: self.failed_sources.clone(),
+            prefer_alternate_codec_from,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.video_id.clear();
+        self.window_start = None;
+        self.attempts = 0;
+        self.failed_sources.clear();
+    }
 }
 
 pub fn select_prefetch_candidate(
@@ -362,6 +445,7 @@ pub struct AppState {
     pub window_parked_in_tray: AtomicBool,
     pub saved_window_geometry: Mutex<Option<SavedWindowGeometry>>,
     pub next_prefetch: Mutex<NextTrackPrefetchState>,
+    pub stream_recovery: Mutex<StreamRecoveryBudget>,
     pub pending_deep_link: Mutex<Option<DeepLinkTarget>>,
 }
 
@@ -1757,6 +1841,7 @@ mod tests {
             title: "Quick picks".into(),
             subtitle: None,
             items: vec![make_shelf_item(1)],
+            layout: None,
         }];
         cache.put_home(shelves);
 
@@ -1819,5 +1904,83 @@ mod tests {
         assert_eq!(loaded.precise_volume.saved_volume, 88.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_recovery_budget_allows_two_tiered_attempts_per_window_and_resets() {
+        let mut budget = super::StreamRecoveryBudget::default();
+        let t0 = Instant::now();
+
+        let p1 = budget
+            .try_claim("vidA", Some("innertube-visionos-legacy"), Some("OPUS"), t0)
+            .expect("attempt 1 allowed");
+        assert_eq!(p1.attempt_number, 1);
+        assert_eq!(p1.deprioritized_sources, vec!["innertube-visionos-legacy"]);
+        assert_eq!(p1.prefer_alternate_codec_from, None);
+
+        let p2 = budget
+            .try_claim(
+                "vidA",
+                Some("innertube-visionos"),
+                Some("OPUS"),
+                t0 + Duration::from_secs(10),
+            )
+            .expect("attempt 2 allowed");
+        assert_eq!(p2.attempt_number, 2);
+        assert_eq!(
+            p2.deprioritized_sources,
+            vec!["innertube-visionos-legacy", "innertube-visionos"]
+        );
+        assert_eq!(p2.prefer_alternate_codec_from.as_deref(), Some("OPUS"));
+
+        // Attempt 3 within 60s window is blocked
+        assert!(
+            budget
+                .try_claim(
+                    "vidA",
+                    Some("innertube-vr"),
+                    Some("AAC"),
+                    t0 + Duration::from_secs(20),
+                )
+                .is_none()
+        );
+
+        // After 60s cooldown, recovery resets cleanly (e.g., after long pause)
+        let p_after = budget
+            .try_claim(
+                "vidA",
+                Some("innertube-visionos-legacy"),
+                Some("OPUS"),
+                t0 + Duration::from_secs(61),
+            )
+            .expect("recovery allowed after cooldown");
+        assert_eq!(p_after.attempt_number, 1);
+        assert_eq!(
+            p_after.deprioritized_sources,
+            vec!["innertube-visionos-legacy"]
+        );
+        assert_eq!(p_after.prefer_alternate_codec_from, None);
+
+        // Switching to a different track resets immediately
+        let p_other = budget
+            .try_claim(
+                "vidB",
+                Some("innertube-visionos"),
+                Some("OPUS"),
+                t0 + Duration::from_secs(62),
+            )
+            .expect("different track gets fresh budget");
+        assert_eq!(p_other.attempt_number, 1);
+
+        budget.reset();
+        let p_reset = budget
+            .try_claim(
+                "vidB",
+                Some("innertube-visionos"),
+                Some("OPUS"),
+                t0 + Duration::from_secs(63),
+            )
+            .expect("reset clears budget");
+        assert_eq!(p_reset.attempt_number, 1);
     }
 }

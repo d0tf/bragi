@@ -164,6 +164,7 @@ struct ResolvedTrackDispatch {
     chosen: ResolvedAudioStream,
     local_path: Option<PathBuf>,
     start_secs: f64,
+    auto_play: bool,
     duration_secs: f64,
     effective_segments: Vec<SponsorSegment>,
     needs_sb_refresh: Option<(SponsorBlockConfig, DoNotTrackConfig, u64)>,
@@ -185,7 +186,7 @@ fn load_resolved_track(app: &AppHandle, state: &SharedAppState, req: ResolvedTra
             stream: req.chosen.clone(),
             local_path: req.local_path,
             start_secs: req.start_secs,
-            auto_play: true,
+            auto_play: req.auto_play,
             segments: req.effective_segments,
         },
     );
@@ -223,10 +224,10 @@ fn load_resolved_track(app: &AppHandle, state: &SharedAppState, req: ResolvedTra
 
     // Promote Bragi as the active Windows SMTC media session so hardware media keys route here
     state.update_smtc_metadata(&req.track);
-    state.update_smtc_playback(true, req.start_secs);
+    state.update_smtc_playback(req.auto_play, req.start_secs);
     state
         .discord
-        .update_track(req.track, true, req.start_secs, req.duration_secs);
+        .update_track(req.track, req.auto_play, req.start_secs, req.duration_secs);
     state.persist_session_async();
     let _ = app.emit("player:state", req.snap);
 }
@@ -377,6 +378,7 @@ async fn resolve_and_load_prepared_track(
                     chosen,
                     local_path,
                     start_secs: 0.0,
+                    auto_play: true,
                     duration_secs: resolved_dur,
                     effective_segments,
                     needs_sb_refresh,
@@ -475,6 +477,7 @@ pub(crate) async fn play_track_internal(
         super::apply_play_track_state(&mut ps, &track, queue, queue_index);
         (generation, ps.clone())
     };
+    state.stream_recovery.lock().reset();
     state.set_has_loaded_stream(false);
     state.audio.send(AudioCommand::Stop);
     state.push_recent(track.clone());
@@ -812,6 +815,7 @@ pub async fn resume_restored_track(
                     chosen,
                     local_path,
                     start_secs: clamped_start,
+                    auto_play: true,
                     duration_secs: snap.duration_secs,
                     effective_segments,
                     needs_sb_refresh,
@@ -836,6 +840,172 @@ pub async fn resume_restored_track(
                 ps.error_message = Some(err);
                 ps.clone()
             };
+            state.update_smtc_playback(false, snap.position_secs);
+            if let Some(ref current) = snap.current_track {
+                state.discord.update_track(
+                    current.clone(),
+                    false,
+                    snap.position_secs,
+                    snap.duration_secs,
+                );
+            }
+            let _ = app.emit("player:state", snap);
+        }
+    }
+}
+
+pub struct StreamRecoveryRequest {
+    pub track: TrackItem,
+    pub resume_secs: f64,
+    pub was_playing: bool,
+    pub generation: u64,
+    pub original_error: String,
+    pub plan: crate::state::RecoveryAttemptPlan,
+}
+
+/// Transparently recover an interrupted mid-stream HTTP playback failure (e.g., HTTP 403/410
+/// URL expiry or GVS cutoff) by checking local disk cache first and otherwise re-resolving
+/// with fresh `visitorData`, deprioritized failed tiers, and alternate codec fallback on attempt 2.
+pub async fn recover_interrupted_stream(
+    app: AppHandle,
+    state: SharedAppState,
+    req: StreamRecoveryRequest,
+) {
+    if !state.is_playback_generation_current(req.generation)
+        || !ytm::is_valid_youtube_id(&req.track.video_id)
+    {
+        return;
+    }
+
+    tracing::warn!(
+        video_id = %req.track.video_id,
+        attempt = req.plan.attempt_number,
+        resume_secs = req.resume_secs,
+        deprioritized = ?req.plan.deprioritized_sources,
+        alt_codec_from = ?req.plan.prefer_alternate_codec_from,
+        "Attempting mid-stream audio recovery"
+    );
+
+    state
+        .next_prefetch
+        .lock()
+        .invalidate_video(&req.track.video_id);
+
+    let (q_cfg, sb_cfg, dnt_cfg, cache_enabled, sb_seq) = {
+        let cfg = state.config.lock();
+        (
+            cfg.quality_changer.clone(),
+            cfg.sponsorblock.clone(),
+            cfg.do_not_track.clone(),
+            cfg.audio_cache.enabled,
+            state.sponsorblock_seq.load(Ordering::SeqCst),
+        )
+    };
+
+    let (stream_res, local_path) = if cache_enabled
+        && let CacheLookup::ExactHit(cached_path, cached_stream) = state
+            .audio_cache
+            .get_for_quality(&req.track.video_id, &q_cfg)
+    {
+        let available = vec![cached_stream.info.clone()];
+        (Ok((cached_stream, available)), Some(cached_path))
+    } else {
+        let is_logged_in = state.auth.get_state().await.is_logged_in;
+        if !state.is_playback_generation_current(req.generation) {
+            return;
+        }
+        let hint = ytm::StreamRecoveryHint {
+            deprioritized_sources: req.plan.deprioritized_sources,
+            prefer_alternate_codec_from: req.plan.prefer_alternate_codec_from,
+            force_fresh_visitor_data: true,
+        };
+        let res = ytm::resolve_audio_streams_for_recovery(
+            &state.http,
+            &state.rustypipe,
+            &req.track.video_id,
+            &q_cfg,
+            is_logged_in,
+            &hint,
+        )
+        .await;
+        (res, None)
+    };
+
+    if !state.is_playback_generation_current(req.generation) {
+        return;
+    }
+
+    match stream_res {
+        Ok((chosen, available)) => {
+            let final_dur = if chosen.duration_secs > 1.0 {
+                chosen.duration_secs
+            } else {
+                req.track.duration_secs as f64
+            };
+            let clamped_start = clamp_restored_start_secs(req.resume_secs, final_dur);
+
+            let (snap, existing_segments) = {
+                let mut ps = state.player_state.lock();
+                if !state.is_playback_generation_current(req.generation) {
+                    return;
+                }
+                ps.is_buffering = false;
+                ps.is_playing = req.was_playing;
+                ps.position_secs = clamped_start;
+                if final_dur > 1.0 {
+                    ps.duration_secs = final_dur;
+                }
+                ps.active_stream = Some(chosen.info.clone());
+                ps.available_streams = available;
+                ps.error_message = None;
+                (ps.clone(), ps.sponsor_segments.clone())
+            };
+
+            if !state.is_playback_generation_current(req.generation) {
+                return;
+            }
+            load_resolved_track(
+                &app,
+                &state,
+                ResolvedTrackDispatch {
+                    generation: req.generation,
+                    track: req.track,
+                    chosen,
+                    local_path,
+                    start_secs: clamped_start,
+                    auto_play: req.was_playing,
+                    duration_secs: snap.duration_secs,
+                    effective_segments: existing_segments,
+                    needs_sb_refresh: None,
+                    sponsorblock_resolved: true,
+                    sb_cfg,
+                    dnt_cfg,
+                    sb_seq,
+                    quality_cfg: q_cfg,
+                    cache_enabled,
+                    snap: snap.clone(),
+                },
+            );
+        }
+        Err(err) => {
+            let snap = {
+                let mut ps = state.player_state.lock();
+                if !state.is_playback_generation_current(req.generation) {
+                    return;
+                }
+                ps.is_buffering = false;
+                ps.is_playing = false;
+                ps.position_secs = req.resume_secs.max(0.0);
+                ps.error_message = Some(if err.is_empty() {
+                    req.original_error
+                } else {
+                    format!("Audio stream interrupted and recovery failed: {err}")
+                });
+                ps.clone()
+            };
+            if state.is_playback_generation_current(req.generation) {
+                state.set_has_loaded_stream(false);
+            }
             state.update_smtc_playback(false, snap.position_secs);
             if let Some(ref current) = snap.current_track {
                 state.discord.update_track(

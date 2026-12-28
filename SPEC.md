@@ -32,8 +32,8 @@ flowchart LR
 
 ### 3.1 Pure-Rust Audio & DSP Pipeline
 - **Stream Resolution** (`src-tauri/src/ytm/`):
-  1. Direct InnerTube `VISIONOS` (`1.02` + cached `visitorData`) — full-range unencrypted Opus (`251` @ 48 kHz) and AAC-LC (`140` @ 44.1 kHz).
-  2. Direct InnerTube `VISIONOS` (`0.1`) fallback.
+  1. Direct InnerTube `VISIONOS` (`0.1` + cached `visitorData`) — full-range unencrypted Opus (`251` @ 48 kHz) and AAC-LC (`140` @ 44.1 kHz).
+  2. Direct InnerTube `VISIONOS` (`1.02`) fallback.
   3. Direct InnerTube `ANDROID_VR` (`1.65.10`) & `IOS` (`20.10.4`) fallbacks.
   4. `rustypipe` unauthenticated → authenticated fallback.
   5. Optional `yt-dlp` fallback (path-validated).

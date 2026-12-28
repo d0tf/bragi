@@ -243,4 +243,54 @@ describe('HomePage', () => {
       collection: { id: 'MPREb_2', kind: 'album', title: 'Album 2' },
     });
   });
+
+  it('renders Song mixes (layout: track_list) below shelf 0 as a 12-item compact grid with Play all and Show all', () => {
+    const playTrackSpy = vi.fn(async () => {});
+    const songMixesShelf: HomeShelf = {
+      title: 'Song mixes',
+      subtitle: null,
+      layout: 'track_list',
+      items: Array.from({ length: 14 }, (_, idx) => ({
+        id: `mixVid${idx + 1}`,
+        title: `Mix Song ${idx + 1}`,
+        subtitle: `Mix Artist ${idx + 1}`,
+        thumbnail_url: `https://i.ytimg.com/vi/mixVid${idx + 1}/hqdefault.jpg`,
+        kind: 'track' as const,
+        video_id: `mixVid${idx + 1}`,
+        duration_secs: 180,
+        artist_id: `UC_MIX_${idx + 1}`,
+      })),
+    };
+
+    useAppStore.setState({
+      homeShelves: [ALBUMS_SHELF, songMixesShelf],
+      playTrack: playTrackSpy,
+    });
+
+    render(<HomePage />);
+
+    expect(screen.getByText('Mix Song 12')).toBeTruthy();
+    expect(screen.queryByText('Mix Song 13')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Play all' }));
+    expect(playTrackSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ video_id: 'mixVid1' }),
+      expect.arrayContaining([
+        expect.objectContaining({ video_id: 'mixVid1' }),
+        expect.objectContaining({ video_id: 'mixVid14' }),
+      ]),
+      0,
+    );
+
+    const showAllButtons = screen.getAllByRole('button', { name: 'Show all' });
+    fireEvent.click(showAllButtons[showAllButtons.length - 1]);
+    expect(screen.getByText('Mix Song 14')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('Mix Song 2'));
+    expect(playTrackSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ video_id: 'mixVid2', artist: 'Mix Artist 2' }),
+      [expect.objectContaining({ video_id: 'mixVid2' })],
+      0,
+    );
+  });
 });

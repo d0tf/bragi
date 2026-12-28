@@ -221,9 +221,86 @@ pub fn run() {
                         AudioEvent::Error {
                             generation,
                             message,
+                            recoverable_position_secs,
                         } => {
                             if generation != 0 && !st.is_playback_generation_current(generation) {
                                 return;
+                            }
+                            if generation != 0
+                                && let Some(resume_secs) = recoverable_position_secs
+                            {
+                                let recovery_dispatch = {
+                                    let mut ps = st.player_state.lock();
+                                    if !st.is_playback_generation_current(generation) {
+                                        None
+                                    } else {
+                                        let is_cache = ps
+                                            .active_stream
+                                            .as_ref()
+                                            .is_some_and(|s| s.source == "cache");
+                                        if is_cache {
+                                            None
+                                        } else if let Some(track) = ps.current_track.clone() {
+                                            let failed_source = ps
+                                                .active_stream
+                                                .as_ref()
+                                                .map(|s| s.source.clone());
+                                            let failed_codec = ps
+                                                .active_stream
+                                                .as_ref()
+                                                .map(|s| s.codec.clone());
+                                            let plan_opt = st.stream_recovery.lock().try_claim(
+                                                &track.video_id,
+                                                failed_source.as_deref(),
+                                                failed_codec.as_deref(),
+                                                std::time::Instant::now(),
+                                            );
+                                            if let Some(plan) = plan_opt
+                                                && let Some(next_gen) = st
+                                                    .advance_playback_generation_if_current(
+                                                        generation,
+                                                    )
+                                            {
+                                                let was_playing = ps.is_playing;
+                                                let safe_resume = if resume_secs.is_finite() {
+                                                    resume_secs.max(0.0)
+                                                } else {
+                                                    ps.position_secs.max(0.0)
+                                                };
+                                                ps.is_buffering = true;
+                                                ps.error_message = None;
+                                                ps.position_secs = safe_resume;
+                                                Some((
+                                                    ps.clone(),
+                                                    crate::commands::StreamRecoveryRequest {
+                                                        track,
+                                                        resume_secs: safe_resume,
+                                                        was_playing,
+                                                        generation: next_gen,
+                                                        original_error: message.clone(),
+                                                        plan,
+                                                    },
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some((snap, req)) = recovery_dispatch {
+                                    let _ = app_handle_audio.emit("player:state", snap);
+                                    let app_h = app_handle_audio.clone();
+                                    let st_rec = st.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        crate::commands::recover_interrupted_stream(
+                                            app_h, st_rec, req,
+                                        )
+                                        .await;
+                                    });
+                                    return;
+                                }
                             }
                             let Some((snap, pos, corrupt_vid)) = ({
                                 let mut ps = st.player_state.lock();
@@ -318,6 +395,7 @@ pub fn run() {
                 window_parked_in_tray: AtomicBool::new(false),
                 saved_window_geometry: Mutex::new(None),
                 next_prefetch: Mutex::new(NextTrackPrefetchState::default()),
+                stream_recovery: Mutex::new(state::StreamRecoveryBudget::default()),
                 pending_deep_link: Mutex::new(None),
             });
 

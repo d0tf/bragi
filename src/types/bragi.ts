@@ -167,6 +167,7 @@ export interface HomeShelf {
   title: string;
   subtitle?: string | null;
   items: ShelfItem[];
+  layout?: 'cards' | 'track_list' | null;
 }
 
 export interface CollectionDetail {
