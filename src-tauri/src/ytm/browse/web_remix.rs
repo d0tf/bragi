@@ -4,7 +4,7 @@ use crate::models::{HomeShelf, ShelfItem, TrackItem};
 use crate::net::{MAX_INNERTUBE_JSON_BYTES, read_bounded_json};
 use crate::plugins::do_not_track::DoNotTrackGuard;
 use crate::ytm::parsers::{
-    clean_ytm_track_subtitle, extract_next_radio_tracks, extract_web_remix_continuation,
+    clean_ytm_track_subtitle, extract_next_radio_tracks_for_seed, extract_web_remix_continuation,
     extract_web_remix_playlists, extract_web_remix_tracks,
 };
 use crate::ytm::{
@@ -629,7 +629,7 @@ pub(super) async fn fetch_web_remix_radio_at(
         && let Ok(val) = read_bounded_json::<Value>(resp, MAX_INNERTUBE_JSON_BYTES).await
     {
         let mut tracks = Vec::new();
-        extract_next_radio_tracks(&val, &mut tracks, 28);
+        extract_next_radio_tracks_for_seed(&val, Some(video_id), &mut tracks, 28);
         let tracks = exclude_radio_seed_track(tracks, video_id);
         if !tracks.is_empty() {
             return Some(tracks);

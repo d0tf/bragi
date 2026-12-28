@@ -846,11 +846,100 @@ mod tests {
                                                             "playlistPanelRenderer": {
                                                                 "contents": [
                                                                     {
-                                                                        "playlistPanelVideoRenderer": {
-                                                                            "videoId": "dQw4w9WgXcQ",
-                                                                            "title": { "runs": [{ "text": "Seed Track" }] },
-                                                                            "longBylineText": { "runs": [{ "text": "Seed Artist" }] },
-                                                                            "lengthText": { "simpleText": "3:32" }
+                                                                        "playlistPanelVideoWrapperRenderer": {
+                                                                            "primaryRenderer": {
+                                                                                "playlistPanelVideoRenderer": {
+                                                                                    "videoId": "dQw4w9WgXcQ",
+                                                                                    "title": { "runs": [{ "text": "Seed Track (Official Video)" }] },
+                                                                                    "longBylineText": { "runs": [{ "text": "Seed Artist" }] },
+                                                                                    "lengthText": { "simpleText": "3:32" },
+                                                                                    "navigationEndpoint": {
+                                                                                        "watchEndpoint": {
+                                                                                            "watchEndpointMusicSupportedConfigs": {
+                                                                                                "watchEndpointMusicConfig": {
+                                                                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            },
+                                                                            "counterpart": [{
+                                                                                "counterpartRenderer": {
+                                                                                    "playlistPanelVideoRenderer": {
+                                                                                        "videoId": "seed_atv_01",
+                                                                                        "title": { "runs": [{ "text": "Seed Track" }] },
+                                                                                        "longBylineText": { "runs": [{ "text": "Seed Artist" }] },
+                                                                                        "lengthText": { "simpleText": "3:30" },
+                                                                                        "navigationEndpoint": {
+                                                                                            "watchEndpoint": {
+                                                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                                                    "watchEndpointMusicConfig": {
+                                                                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }]
+                                                                        }
+                                                                    },
+                                                                    {
+                                                                        "playlistPanelVideoWrapperRenderer": {
+                                                                            "primaryRenderer": {
+                                                                                "playlistPanelVideoRenderer": {
+                                                                                    "videoId": "DJCB1ZlseJ8",
+                                                                                    "title": { "runs": [{ "text": "Show Me How" }] },
+                                                                                    "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                                                                    "longBylineText": {
+                                                                                        "runs": [
+                                                                                            {
+                                                                                                "text": "Men I Trust",
+                                                                                                "navigationEndpoint": {
+                                                                                                    "browseEndpoint": { "browseId": "UCaPOa_Tg0TThuYSVtUEXb8g" }
+                                                                                                }
+                                                                                            },
+                                                                                            { "text": " • " },
+                                                                                            {
+                                                                                                "text": "Show Me How",
+                                                                                                "navigationEndpoint": {
+                                                                                                    "browseEndpoint": { "browseId": "MPREb_showmehow1" }
+                                                                                                }
+                                                                                            }
+                                                                                        ]
+                                                                                    },
+                                                                                    "lengthText": { "simpleText": "3:36" },
+                                                                                    "navigationEndpoint": {
+                                                                                        "watchEndpoint": {
+                                                                                            "watchEndpointMusicSupportedConfigs": {
+                                                                                                "watchEndpointMusicConfig": {
+                                                                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            },
+                                                                            "counterpart": [{
+                                                                                "counterpartRenderer": {
+                                                                                    "playlistPanelVideoRenderer": {
+                                                                                        "videoId": "OZRYzH0Q0pU",
+                                                                                        "title": { "runs": [{ "text": "Show Me How (Garage Session)" }] },
+                                                                                        "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                                                                        "lengthText": { "simpleText": "3:43" },
+                                                                                        "navigationEndpoint": {
+                                                                                            "watchEndpoint": {
+                                                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                                                    "watchEndpointMusicConfig": {
+                                                                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }]
                                                                         }
                                                                     },
                                                                     {
@@ -913,8 +1002,16 @@ mod tests {
             fetch_web_remix_radio_at(&client, &format!("http://{addr}/next"), None, "dQw4w9WgXcQ")
                 .await
                 .expect("loopback radio should return non-seed tracks");
-        assert_eq!(radio.len(), 1);
-        assert_eq!(radio[0].video_id, "next_track_99");
+        assert_eq!(radio.len(), 2);
+        assert_eq!(radio[0].video_id, "DJCB1ZlseJ8");
+        assert_eq!(radio[0].title, "Show Me How");
+        assert_eq!(
+            radio[0].artist_id.as_deref(),
+            Some("UCaPOa_Tg0TThuYSVtUEXb8g")
+        );
+        assert_eq!(radio[0].album.as_deref(), Some("Show Me How"));
+        assert_eq!(radio[0].album_id.as_deref(), Some("MPREb_showmehow1"));
+        assert_eq!(radio[1].video_id, "next_track_99");
 
         server.abort();
     }

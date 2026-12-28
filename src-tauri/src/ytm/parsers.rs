@@ -968,67 +968,243 @@ pub fn clean_ytm_track_subtitle(raw: &str) -> String {
     }
 }
 
-/// Extract `playlistPanelVideoRenderer` tracks from a `music.youtube.com/youtubei/v1/next` Radio response.
-pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
+fn playlist_panel_music_video_type(item: &Value) -> &str {
+    item.pointer(
+        "/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType",
+    )
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+}
+
+fn is_audio_music_video_type(mvt: &str) -> bool {
+    matches!(
+        mvt,
+        "MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"
+    )
+}
+
+fn is_unplayable_panel_item(item: &Value) -> bool {
+    item.get("unplayableText").is_some()
+}
+
+fn extract_album_from_runs(runs: Option<&[Value]>) -> (Option<String>, Option<String>) {
+    let Some(runs) = runs else {
+        return (None, None);
+    };
+    for run in runs {
+        let Some(browse_id) = run
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(|v| v.as_str())
+            .filter(|id| {
+                (id.starts_with("MPREb") || id.starts_with("OLAK")) && is_valid_youtube_id(id)
+            })
+        else {
+            continue;
+        };
+        if let Some(name) = run
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (Some(name.to_string()), Some(browse_id.to_string()));
+        }
+    }
+    (None, None)
+}
+
+fn parse_playlist_panel_video_renderer(item: &Value) -> Option<TrackItem> {
+    if is_unplayable_panel_item(item) {
+        return None;
+    }
+    let vid = item
+        .get("videoId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?;
+    let title = extract_text(item.get("title"));
+    if title.is_empty() {
+        return None;
+    }
+
+    let short_byline = item.get("shortBylineText");
+    let long_byline = item.get("longBylineText");
+    let short_runs = short_byline
+        .and_then(|v| v.get("runs"))
+        .and_then(|r| r.as_array())
+        .map(Vec::as_slice);
+    let long_runs = long_byline
+        .and_then(|v| v.get("runs"))
+        .and_then(|r| r.as_array())
+        .map(Vec::as_slice);
+
+    let (album, album_id) = extract_album_from_runs(long_runs);
+    let artist_id =
+        extract_artist_id_from_runs(short_runs).or_else(|| extract_artist_id_from_runs(long_runs));
+
+    let short_artist = short_byline
+        .map(|v| clean_ytm_track_subtitle(&extract_text(Some(v))))
+        .unwrap_or_default();
+    let artist = if !short_artist.is_empty() {
+        short_artist
+    } else if album.is_some()
+        && let Some(runs) = long_runs
+    {
+        let mut parts: Vec<&str> = Vec::new();
+        for run in runs {
+            let browse_id = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if browse_id.starts_with("MPREb") || browse_id.starts_with("OLAK") {
+                break;
+            }
+            let text = run
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim();
+            if !text.is_empty()
+                && text != "•"
+                && text != "·"
+                && text != ","
+                && text != "&"
+                && !(text.len() == 4 && text.chars().all(|c| c.is_ascii_digit()))
+            {
+                parts.push(text);
+            }
+        }
+        if parts.is_empty() {
+            clean_ytm_track_subtitle(&extract_text(long_byline))
+        } else {
+            parts.join(", ")
+        }
+    } else {
+        clean_ytm_track_subtitle(&extract_text(long_byline))
+    };
+
+    let dur_text = extract_text(item.get("lengthText"));
+    let thumb = best_json_thumbnail(
+        item.pointer("/thumbnail/thumbnails")
+            .unwrap_or(&Value::Null),
+    );
+    Some(TrackItem {
+        video_id: vid.to_string(),
+        title,
+        artist: if artist.is_empty() {
+            "YouTube Music".into()
+        } else {
+            artist
+        },
+        artist_id,
+        album,
+        album_id,
+        duration_secs: parse_duration_text(&dur_text),
+        thumbnail_url: if thumb.is_empty() {
+            format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+        } else {
+            thumb
+        },
+    })
+}
+
+fn select_wrapper_panel_renderer<'a>(
+    wrapper: &'a Value,
+    seed_video_id: Option<&str>,
+) -> Option<&'a Value> {
+    let primary = wrapper.pointer("/primaryRenderer/playlistPanelVideoRenderer");
+    let counterparts: Vec<&Value> = wrapper
+        .get("counterpart")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.pointer("/counterpartRenderer/playlistPanelVideoRenderer"))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(seed) = seed_video_id {
+        let matches_seed = primary
+            .into_iter()
+            .chain(counterparts.iter().copied())
+            .any(|item| item.get("videoId").and_then(|v| v.as_str()) == Some(seed));
+        if matches_seed {
+            return None;
+        }
+    }
+
+    if let Some(p) = primary.filter(|item| !is_unplayable_panel_item(item)) {
+        if is_audio_music_video_type(playlist_panel_music_video_type(p)) {
+            return Some(p);
+        }
+        if let Some(atv_cp) = counterparts.iter().copied().find(|c| {
+            !is_unplayable_panel_item(c)
+                && is_audio_music_video_type(playlist_panel_music_video_type(c))
+        }) {
+            return Some(atv_cp);
+        }
+        return Some(p);
+    }
+
+    counterparts
+        .iter()
+        .copied()
+        .find(|c| {
+            !is_unplayable_panel_item(c)
+                && is_audio_music_video_type(playlist_panel_music_video_type(c))
+        })
+        .or_else(|| {
+            counterparts
+                .into_iter()
+                .find(|c| !is_unplayable_panel_item(c))
+        })
+}
+
+fn push_deduped_radio_track(out: &mut Vec<TrackItem>, cand: TrackItem) {
+    if let Some(pos) = out.iter().position(|t| tracks_are_duplicate(t, &cand)) {
+        if track_metadata_score(&cand) > track_metadata_score(&out[pos]) {
+            out[pos] = cand;
+        }
+    } else {
+        out.push(cand);
+    }
+}
+
+/// Extract radio tracks from a `music.youtube.com/youtubei/v1/next` response,
+/// unwrapping `playlistPanelVideoWrapperRenderer` into at most one track (preferring
+/// official `ATV` audio over `OMV` video counterparts) and skipping any entry whose
+/// primary or counterpart video matches `seed_video_id`.
+pub fn extract_next_radio_tracks_for_seed(
+    val: &Value,
+    seed_video_id: Option<&str>,
+    out: &mut Vec<TrackItem>,
+    limit: usize,
+) {
     if out.len() >= limit {
         return;
     }
     match val {
         Value::Object(map) => {
-            if let Some(item) = map.get("playlistPanelVideoRenderer")
-                && let Some(vid) = item.get("videoId").and_then(|v| v.as_str())
-            {
-                let title = extract_text(item.get("title"));
-                let byline_val = item
-                    .get("shortBylineText")
-                    .or_else(|| item.get("longBylineText"));
-                let byline = extract_text(byline_val);
-                let artist = clean_ytm_track_subtitle(&byline);
-                let artist_id = extract_artist_id_from_runs(
-                    byline_val
-                        .and_then(|v| v.get("runs"))
-                        .and_then(|r| r.as_array())
-                        .map(Vec::as_slice),
-                );
-                let dur_text = extract_text(item.get("lengthText"));
-                let thumb = best_json_thumbnail(
-                    item.pointer("/thumbnail/thumbnails")
-                        .unwrap_or(&Value::Null),
-                );
-                if !vid.is_empty() && !title.is_empty() {
-                    let cand = TrackItem {
-                        video_id: vid.to_string(),
-                        title,
-                        artist: if artist.is_empty() {
-                            "YouTube Music".into()
-                        } else {
-                            artist
-                        },
-                        artist_id,
-                        album: None,
-                        album_id: None,
-                        duration_secs: parse_duration_text(&dur_text),
-                        thumbnail_url: if thumb.is_empty() {
-                            format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
-                        } else {
-                            thumb
-                        },
-                    };
-                    if let Some(pos) = out.iter().position(|t| tracks_are_duplicate(t, &cand)) {
-                        if track_metadata_score(&cand) > track_metadata_score(&out[pos]) {
-                            out[pos] = cand;
-                        }
-                    } else {
-                        out.push(cand);
-                    }
-                    return;
+            if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
+                if let Some(selected) = select_wrapper_panel_renderer(wrapper, seed_video_id)
+                    && let Some(cand) = parse_playlist_panel_video_renderer(selected)
+                {
+                    push_deduped_radio_track(out, cand);
                 }
+                return;
+            }
+            if let Some(item) = map.get("playlistPanelVideoRenderer") {
+                let is_seed = seed_video_id
+                    .is_some_and(|seed| item.get("videoId").and_then(|v| v.as_str()) == Some(seed));
+                if !is_seed && let Some(cand) = parse_playlist_panel_video_renderer(item) {
+                    push_deduped_radio_track(out, cand);
+                }
+                return;
             }
             for child in map.values() {
                 if out.len() >= limit {
                     break;
                 }
-                extract_next_radio_tracks(child, out, limit);
+                extract_next_radio_tracks_for_seed(child, seed_video_id, out, limit);
             }
         }
         Value::Array(arr) => {
@@ -1036,11 +1212,16 @@ pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: u
                 if out.len() >= limit {
                     break;
                 }
-                extract_next_radio_tracks(entry, out, limit);
+                extract_next_radio_tracks_for_seed(entry, seed_video_id, out, limit);
             }
         }
         _ => {}
     }
+}
+
+/// Extract `playlistPanelVideoRenderer` tracks from a `music.youtube.com/youtubei/v1/next` Radio response.
+pub fn extract_next_radio_tracks(val: &Value, out: &mut Vec<TrackItem>, limit: usize) {
+    extract_next_radio_tracks_for_seed(val, None, out, limit);
 }
 
 #[cfg(test)]
@@ -1607,5 +1788,258 @@ mod tests {
         extract_tv_playlists(&tv_json, &mut tv_playlists, 10);
         assert_eq!(tv_playlists.len(), 1);
         assert_eq!(tv_playlists[0].id, "PL_1");
+    }
+
+    #[test]
+    fn extract_next_radio_tracks_handles_wrapper_without_duplicating_counterpart() {
+        let radio = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [{
+                        "playlistPanelVideoWrapperRenderer": {
+                            "primaryRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "DJCB1ZlseJ8",
+                                    "title": { "runs": [{ "text": "Show Me How" }] },
+                                    "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                    "lengthText": { "runs": [{ "text": "3:36" }] },
+                                    "navigationEndpoint": {
+                                        "watchEndpoint": {
+                                            "watchEndpointMusicSupportedConfigs": {
+                                                "watchEndpointMusicConfig": {
+                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            "counterpart": [{
+                                "counterpartRenderer": {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "OZRYzH0Q0pU",
+                                        "title": { "runs": [{ "text": "Show Me How (Garage Session)" }] },
+                                        "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                        "lengthText": { "runs": [{ "text": "3:43" }] },
+                                        "navigationEndpoint": {
+                                            "watchEndpoint": {
+                                                "watchEndpointMusicSupportedConfigs": {
+                                                    "watchEndpointMusicConfig": {
+                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+
+        let mut tracks = Vec::new();
+        extract_next_radio_tracks(&radio, &mut tracks, 28);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "DJCB1ZlseJ8");
+        assert_eq!(tracks[0].title, "Show Me How");
+        assert_eq!(tracks[0].duration_secs, 216);
+    }
+
+    #[test]
+    fn extract_next_radio_tracks_prefers_atv_counterpart_when_wrapper_primary_is_omv() {
+        let radio = json!({
+            "contents": [{
+                "playlistPanelVideoWrapperRenderer": {
+                    "primaryRenderer": {
+                        "playlistPanelVideoRenderer": {
+                            "videoId": "OZRYzH0Q0pU",
+                            "title": { "runs": [{ "text": "Show Me How (Garage Session)" }] },
+                            "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                            "lengthText": { "runs": [{ "text": "3:43" }] },
+                            "navigationEndpoint": {
+                                "watchEndpoint": {
+                                    "watchEndpointMusicSupportedConfigs": {
+                                        "watchEndpointMusicConfig": {
+                                            "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "counterpart": [{
+                        "counterpartRenderer": {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "DJCB1ZlseJ8",
+                                "title": { "runs": [{ "text": "Show Me How" }] },
+                                "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                "lengthText": { "runs": [{ "text": "3:36" }] },
+                                "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+
+        let mut tracks = Vec::new();
+        extract_next_radio_tracks(&radio, &mut tracks, 28);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "DJCB1ZlseJ8");
+        assert_eq!(tracks[0].title, "Show Me How");
+    }
+
+    #[test]
+    fn extract_next_radio_tracks_for_seed_skips_wrapper_matching_seed_in_primary_or_counterpart() {
+        let radio = json!({
+            "contents": [
+                {
+                    "playlistPanelVideoWrapperRenderer": {
+                        "primaryRenderer": {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "OZRYzH0Q0pU",
+                                "title": { "runs": [{ "text": "Show Me How (Garage Session)" }] },
+                                "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                "lengthText": { "runs": [{ "text": "3:43" }] },
+                                "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "counterpart": [{
+                            "counterpartRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "DJCB1ZlseJ8",
+                                    "title": { "runs": [{ "text": "Show Me How" }] },
+                                    "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                    "lengthText": { "runs": [{ "text": "3:36" }] },
+                                    "navigationEndpoint": {
+                                        "watchEndpoint": {
+                                            "watchEndpointMusicSupportedConfigs": {
+                                                "watchEndpointMusicConfig": {
+                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                },
+                {
+                    "playlistPanelVideoRenderer": {
+                        "videoId": "HwBFSyIcIFI",
+                        "title": { "runs": [{ "text": "Numb" }] },
+                        "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                        "lengthText": { "runs": [{ "text": "3:40" }] }
+                    }
+                }
+            ]
+        });
+
+        let mut from_omv_seed = Vec::new();
+        extract_next_radio_tracks_for_seed(&radio, Some("OZRYzH0Q0pU"), &mut from_omv_seed, 28);
+        assert_eq!(from_omv_seed.len(), 1);
+        assert_eq!(from_omv_seed[0].video_id, "HwBFSyIcIFI");
+
+        let mut from_atv_seed = Vec::new();
+        extract_next_radio_tracks_for_seed(&radio, Some("DJCB1ZlseJ8"), &mut from_atv_seed, 28);
+        assert_eq!(from_atv_seed.len(), 1);
+        assert_eq!(from_atv_seed[0].video_id, "HwBFSyIcIFI");
+    }
+
+    #[test]
+    fn extract_next_radio_tracks_extracts_long_byline_album_and_artist_id_and_skips_unplayable() {
+        let radio = json!({
+            "contents": [
+                {
+                    "playlistPanelVideoRenderer": {
+                        "videoId": "blocked_vid1",
+                        "title": { "runs": [{ "text": "Unavailable Track" }] },
+                        "shortBylineText": { "runs": [{ "text": "Blocked Artist" }] },
+                        "unplayableText": { "runs": [{ "text": "Song is unavailable" }] }
+                    }
+                },
+                {
+                    "playlistPanelVideoWrapperRenderer": {
+                        "primaryRenderer": {
+                            "playlistPanelVideoRenderer": {
+                                "videoId": "HwBFSyIcIFI",
+                                "title": { "runs": [{ "text": "Numb" }] },
+                                "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                "longBylineText": {
+                                    "runs": [
+                                        {
+                                            "text": "Men I Trust",
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "UCaPOa_Tg0TThuYSVtUEXb8g" }
+                                            }
+                                        },
+                                        { "text": " • " },
+                                        {
+                                            "text": "Oncle Jazz",
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "MPREb_XCh3l68KVmY" }
+                                            }
+                                        },
+                                        { "text": " • " },
+                                        { "text": "2019" }
+                                    ]
+                                },
+                                "lengthText": { "runs": [{ "text": "3:40" }] },
+                                "navigationEndpoint": {
+                                    "watchEndpoint": {
+                                        "watchEndpointMusicSupportedConfigs": {
+                                            "watchEndpointMusicConfig": {
+                                                "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "counterpart": [{
+                            "counterpartRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "xAz_DzPUjrM",
+                                    "title": { "runs": [{ "text": "Numb (Album V)" }] },
+                                    "shortBylineText": { "runs": [{ "text": "Men I Trust" }] },
+                                    "lengthText": { "runs": [{ "text": "3:38" }] }
+                                }
+                            }
+                        }]
+                    }
+                }
+            ]
+        });
+
+        let mut tracks = Vec::new();
+        extract_next_radio_tracks(&radio, &mut tracks, 28);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "HwBFSyIcIFI");
+        assert_eq!(tracks[0].artist, "Men I Trust");
+        assert_eq!(
+            tracks[0].artist_id.as_deref(),
+            Some("UCaPOa_Tg0TThuYSVtUEXb8g")
+        );
+        assert_eq!(tracks[0].album.as_deref(), Some("Oncle Jazz"));
+        assert_eq!(tracks[0].album_id.as_deref(), Some("MPREb_XCh3l68KVmY"));
     }
 }
