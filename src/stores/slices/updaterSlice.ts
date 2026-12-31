@@ -8,6 +8,7 @@ export const createUpdaterSlice: StateCreator<AppStore, [], [], UpdaterSlice> = 
   availableUpdate: null,
   updateProgress: null,
   updateError: null,
+  dismissedUpdateVersion: null,
 
   checkForAppUpdate: async (opts) => {
     const silent = opts?.silent === true;
@@ -17,22 +18,26 @@ export const createUpdaterSlice: StateCreator<AppStore, [], [], UpdaterSlice> = 
 
     const seq = ++storeCoord.updateCheckSeq;
     if (!silent) {
-      set({ updateStatus: 'checking', updateError: null });
+      set({ updateStatus: 'checking', updateError: null, dismissedUpdateVersion: null });
     }
     try {
       const result = await bragiApi.checkForUpdate();
       if (seq !== storeCoord.updateCheckSeq || get().updateStatus === 'downloading') return;
       if (result.available && result.version) {
+        const prevDismissed = get().dismissedUpdateVersion;
         set({
           updateStatus: 'available',
           availableUpdate: result,
           updateError: null,
+          dismissedUpdateVersion:
+            !silent || prevDismissed !== result.version ? null : prevDismissed,
         });
       } else if (!silent) {
         set({
           updateStatus: 'up-to-date',
           availableUpdate: null,
           updateError: null,
+          dismissedUpdateVersion: null,
         });
       }
     } catch (err) {
@@ -54,6 +59,7 @@ export const createUpdaterSlice: StateCreator<AppStore, [], [], UpdaterSlice> = 
       updateStatus: 'downloading',
       updateProgress: { downloaded: 0, total: null },
       updateError: null,
+      dismissedUpdateVersion: null,
     });
     try {
       await bragiApi.installUpdate();
@@ -64,5 +70,11 @@ export const createUpdaterSlice: StateCreator<AppStore, [], [], UpdaterSlice> = 
         updateError: extractErrorMessage(err, 'Update installation failed.'),
       });
     }
+  },
+
+  dismissUpdateToast: () => {
+    set((s) => ({
+      dismissedUpdateVersion: s.availableUpdate?.version ?? s.dismissedUpdateVersion,
+    }));
   },
 });

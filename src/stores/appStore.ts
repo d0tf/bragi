@@ -189,9 +189,18 @@ export const useAppStore = create<AppStore>((set, get, store) => ({
     }
     void drainPendingDeepLink();
 
-    // Non-blocking silent check for signed GitHub Releases updates after startup settles
-    setTimeout(() => {
+    // Non-blocking silent check for signed GitHub Releases updates after startup settles,
+    // plus a lightweight 6-hour periodic check for long-running / tray sessions.
+    if (storeCoord.updateCheckTimer) clearTimeout(storeCoord.updateCheckTimer);
+    if (storeCoord.updateCheckInterval) clearInterval(storeCoord.updateCheckInterval);
+    storeCoord.updateCheckTimer = setTimeout(() => {
       void get().checkForAppUpdate({ silent: true });
     }, 4000);
+    storeCoord.updateCheckInterval = setInterval(() => {
+      const status = get().updateStatus;
+      if (status !== 'available' && status !== 'downloading') {
+        void get().checkForAppUpdate({ silent: true });
+      }
+    }, 6 * 60 * 60 * 1000);
   },
 }));

@@ -8,6 +8,7 @@ import { Sidebar } from '@/components/layout/Sidebar';
 import { PlayerBar } from '@/components/player/PlayerBar';
 import { QueueDrawer } from '@/components/player/QueueDrawer';
 import { SponsorBlockToast } from '@/components/player/SponsorBlockToast';
+import { UpdateToast } from '@/components/overlays/UpdateToast';
 import { AppContextMenu } from '@/components/overlays/AppContextMenu';
 import { HomePage } from '@/pages/HomePage';
 import { Mono, Text } from '@/components/ui';
@@ -352,6 +353,7 @@ export default function App() {
         </div>
       )}
       <SponsorBlockToast />
+      <UpdateToast />
       {authMounted && (
         <Suspense fallback={null}>
           <AuthModal />

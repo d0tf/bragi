@@ -58,7 +58,17 @@ fn current_decoder_position_secs(dec: &ActiveDecoder, pipe: &SharedAudioPipe) ->
     if pos.is_finite() { pos.max(0.0) } else { 0.0 }
 }
 
-pub(super) const MAX_PCM_BUFFER_SAMPLES: usize = 48_000 * 2 * 3; // ~3 seconds stereo buffer
+pub(super) const MAX_PCM_BUFFER_SAMPLES: usize = 48_000 * 2 * 6; // ~6 seconds stereo ring baseline
+const MAX_DECODE_PACKETS_PER_ITER: usize = 24; // ~480 ms Opus burst per loop tick (<2 ms CPU)
+
+/// Target ~4 seconds of decoded stereo PCM at the active output sample rate,
+/// safely capped at 75% of the power-of-two ring capacity (handles 44.1–192 kHz WASAPI endpoints).
+pub(super) fn pcm_refill_target_samples(output_sample_rate: u32, ring_capacity: usize) -> usize {
+    let rate = output_sample_rate.max(8_000) as usize;
+    let desired = rate.saturating_mul(2).saturating_mul(4);
+    let max_safe = (ring_capacity / 4).saturating_mul(3);
+    desired.min(max_safe).max(2)
+}
 
 pub(super) const MAX_IGNORED_SPONSOR_UUIDS: usize = 64;
 
@@ -637,20 +647,48 @@ pub(super) fn run_audio_thread(
             }
         }
 
-        // 2. Decode packets ahead to keep the CPAL PCM ring comfortably fed
+        // 2. Decode packets ahead in responsive bursts to keep the CPAL PCM ring comfortably fed
         let mut abort_error: Option<(u64, String, Option<f64>)> = None;
         let mut stale_active = false;
         let mut pending_sponsor_skip: Option<SponsorSkipEvent> = None;
+        let mut hit_decode_or_io_error = false;
+        let ring_capacity = pipe.pcm.capacity();
         if let Some(dec) = active.as_mut() {
             if !is_generation_current(&latest_generation, dec.generation) {
                 stale_active = true;
             } else if !dec.ended_emitted {
-                let queued = pipe.pcm.len();
-                if !dec.eof_reached && queued < MAX_PCM_BUFFER_SAMPLES / 2 {
+                let out_rate_for_target = pipe.output_sample_rate.load(Ordering::Relaxed).max(1);
+                let refill_target = pcm_refill_target_samples(out_rate_for_target, ring_capacity);
+                for pkt_idx in 0..MAX_DECODE_PACKETS_PER_ITER {
+                    if dec.eof_reached
+                        || pipe.pcm.len() >= refill_target
+                        || stale_active
+                        || abort_error.is_some()
+                    {
+                        break;
+                    }
+                    if pkt_idx > 0 {
+                        if !is_generation_current(&latest_generation, dec.generation) {
+                            stale_active = true;
+                            break;
+                        }
+                        if pending_cmd.is_none() {
+                            match cmd_rx.try_recv() {
+                                Ok(cmd) => {
+                                    pending_cmd = Some(cmd);
+                                    break;
+                                }
+                                Err(mpsc::TryRecvError::Empty) => {}
+                                Err(mpsc::TryRecvError::Disconnected) => return,
+                            }
+                        }
+                    }
+
                     match dec.format.next_packet() {
                         Ok(Some(packet)) => {
                             if !is_generation_current(&latest_generation, dec.generation) {
                                 stale_active = true;
+                                break;
                             } else if packet.track_id == dec.track_id {
                                 match dec.decoder.decode(&packet) {
                                     Ok(audio_buf) => {
@@ -660,6 +698,7 @@ pub(super) fn run_audio_thread(
                                             dec.generation,
                                         ) {
                                             stale_active = true;
+                                            break;
                                         } else {
                                             scratch_interleaved.clear();
                                             audio_buf
@@ -689,11 +728,13 @@ pub(super) fn run_audio_thread(
                                                     }
                                                 } else {
                                                     stale_active = true;
+                                                    break;
                                                 }
                                             }
                                         }
                                     }
                                     Err(e) => {
+                                        hit_decode_or_io_error = true;
                                         dec.consecutive_errors += 1;
                                         if should_abort_on_error(false, dec.consecutive_errors) {
                                             abort_error = Some((
@@ -702,19 +743,23 @@ pub(super) fn run_audio_thread(
                                                 None,
                                             ));
                                         }
+                                        break;
                                     }
                                 }
                             }
                         }
                         Ok(None) => {
                             dec.eof_reached = true;
+                            break;
                         }
                         Err(symphonia::core::errors::Error::IoError(ref e))
                             if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                         {
                             dec.eof_reached = true;
+                            break;
                         }
                         Err(symphonia::core::errors::Error::IoError(ref e)) => {
+                            hit_decode_or_io_error = true;
                             dec.consecutive_errors += 1;
                             if should_abort_on_io_error(e.kind(), dec.consecutive_errors) {
                                 let recoverable_pos = dec
@@ -727,8 +772,10 @@ pub(super) fn run_audio_thread(
                                     recoverable_pos,
                                 ));
                             }
+                            break;
                         }
                         Err(e) => {
+                            hit_decode_or_io_error = true;
                             dec.consecutive_errors += 1;
                             if should_abort_on_error(false, dec.consecutive_errors) {
                                 abort_error = Some((
@@ -737,6 +784,7 @@ pub(super) fn run_audio_thread(
                                     None,
                                 ));
                             }
+                            break;
                         }
                     }
                 }
@@ -882,14 +930,27 @@ pub(super) fn run_audio_thread(
             continue;
         }
 
+        if pending_cmd.is_some() {
+            continue;
+        }
+
+        let refill_target = pcm_refill_target_samples(
+            pipe.output_sample_rate.load(Ordering::Relaxed).max(1),
+            ring_capacity,
+        );
+        let needs_refill = active.is_some()
+            && !active
+                .as_ref()
+                .is_some_and(|d| d.ended_emitted || d.eof_reached)
+            && pipe.pcm.len() < refill_target;
         let needs_active_loop = (active.is_some()
             && !active.as_ref().is_some_and(|d| d.ended_emitted)
-            && (pipe.is_playing.load(Ordering::Relaxed)
-                || (!active.as_ref().is_some_and(|d| d.eof_reached)
-                    && pipe.pcm.len() < MAX_PCM_BUFFER_SAMPLES / 2)))
+            && (pipe.is_playing.load(Ordering::Relaxed) || needs_refill))
             || (!headless && output_stream.is_none() && recovery.can_attempt_at(Instant::now()))
             || stream_error_flag.load(Ordering::Acquire);
-        let wait_dur = if needs_active_loop {
+        let wait_dur = if needs_refill && !hit_decode_or_io_error {
+            Duration::from_millis(2)
+        } else if needs_active_loop {
             Duration::from_millis(8)
         } else {
             Duration::from_millis(250)

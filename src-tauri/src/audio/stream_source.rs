@@ -1,14 +1,17 @@
 use reqwest::header::{ACCEPT_ENCODING, RANGE, USER_AGENT};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::time::Duration;
 use symphonia::core::io::MediaSource;
+use tokio::task::JoinHandle;
 
-const CHUNK_SIZE: u64 = 512 * 1024; // 512 KB range chunks for fast startup & instant seeking
-const MAX_CACHED_CHUNKS: usize = 16; // ~8 MB max per active track for lean memory footprint
+const CHUNK_SIZE: u64 = 256 * 1024; // 256 KB (~14.5s OPUS 140k) for snappy startup & seeking
+const MAX_CACHED_CHUNKS: usize = 32; // ~8 MB max per active track for lean memory footprint
+const PREFETCH_AHEAD_CHUNKS: u64 = 2; // Keep next ~512 KB (~29s OPUS) prefetched ahead in RAM
 
-/// Seekable HTTP Range-buffered MediaSource for Symphonia.
-/// Streams audio chunks on demand using a Tokio runtime handle so playback starts
-/// in <500ms and seeking jumps straight to the target byte range.
+/// Seekable HTTP Range-buffered MediaSource for Symphonia with single-flight background prefetching.
+/// Streams audio chunks asynchronously ahead of the read head so playback stays smooth even when
+/// YouTube's CDN paces individual range requests below 150 KB/s.
 pub struct HttpRangeMediaSource {
     url: String,
     user_agent: Option<String>,
@@ -16,8 +19,10 @@ pub struct HttpRangeMediaSource {
     runtime: tokio::runtime::Handle,
     total_len: u64,
     pos: u64,
+    supports_ranges: bool,
     chunks: HashMap<u64, Vec<u8>>,
     chunk_order: Vec<u64>,
+    in_flight: HashMap<u64, JoinHandle<io::Result<Vec<u8>>>>,
 }
 
 impl HttpRangeMediaSource {
@@ -37,8 +42,9 @@ impl HttpRangeMediaSource {
             CHUNK_SIZE - 1
         };
 
-        let (first_bytes, discovered_len) =
-            fetch_range(&http, &runtime, &url, user_agent.as_deref(), 0, first_end)?;
+        let (first_bytes, discovered_len, first_status) = runtime.block_on(
+            fetch_range_with_retry(http.clone(), url.clone(), user_agent.clone(), 0, first_end),
+        )?;
 
         if let Some(len) = discovered_len {
             total_len = len;
@@ -49,50 +55,171 @@ impl HttpRangeMediaSource {
         let mut chunks = HashMap::new();
         chunks.insert(0, first_bytes);
 
-        Ok(Self {
+        let mut source = Self {
             url,
             user_agent,
             http,
             runtime,
             total_len,
             pos: 0,
+            supports_ranges: first_status == 206,
             chunks,
             chunk_order: vec![0],
-        })
+            in_flight: HashMap::new(),
+        };
+        source.schedule_prefetch(0);
+        Ok(source)
+    }
+
+    fn insert_chunk(&mut self, chunk_idx: u64, bytes: Vec<u8>, protected_start: u64) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.chunks.entry(chunk_idx) {
+            e.insert(bytes);
+            return;
+        }
+        let protected_end = protected_start.saturating_add(PREFETCH_AHEAD_CHUNKS);
+        while self.chunk_order.len() >= MAX_CACHED_CHUNKS {
+            // Keep chunk 0 (container headers / moov atom) and the active read-ahead window
+            let evict_pos = self
+                .chunk_order
+                .iter()
+                .position(|&idx| idx != 0 && (idx < protected_start || idx > protected_end))
+                .or_else(|| self.chunk_order.iter().position(|&idx| idx != 0));
+            if let Some(pos) = evict_pos {
+                let evicted = self.chunk_order.remove(pos);
+                self.chunks.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.chunks.insert(chunk_idx, bytes);
+        self.chunk_order.push(chunk_idx);
+    }
+
+    fn reap_finished_prefetches(&mut self, active_chunk: u64) {
+        let finished_keys: Vec<u64> = self
+            .in_flight
+            .iter()
+            .filter_map(|(&idx, handle)| handle.is_finished().then_some(idx))
+            .collect();
+        for idx in finished_keys {
+            if let Some(handle) = self.in_flight.remove(&idx)
+                && let Ok(Ok(bytes)) = self.runtime.block_on(handle)
+            {
+                self.insert_chunk(idx, bytes, active_chunk);
+            }
+        }
+    }
+
+    fn cancel_stale_prefetches(&mut self, active_chunk: u64) {
+        let max_keep = active_chunk.saturating_add(PREFETCH_AHEAD_CHUNKS);
+        let stale_keys: Vec<u64> = self
+            .in_flight
+            .keys()
+            .copied()
+            .filter(|&idx| idx < active_chunk || idx > max_keep)
+            .collect();
+        for idx in stale_keys {
+            if let Some(handle) = self.in_flight.remove(&idx) {
+                handle.abort();
+            }
+        }
+    }
+
+    fn schedule_prefetch(&mut self, from_chunk: u64) {
+        if !self.supports_ranges || self.total_len <= CHUNK_SIZE {
+            return;
+        }
+        self.reap_finished_prefetches(from_chunk);
+        self.cancel_stale_prefetches(from_chunk);
+
+        let max_chunk = self.total_len.saturating_sub(1) / CHUNK_SIZE;
+        let last_target = from_chunk
+            .saturating_add(PREFETCH_AHEAD_CHUNKS)
+            .min(max_chunk);
+        for target in from_chunk.saturating_add(1)..=last_target {
+            if self.chunks.contains_key(&target) || self.in_flight.contains_key(&target) {
+                continue;
+            }
+            let start = target * CHUNK_SIZE;
+            if start >= self.total_len {
+                break;
+            }
+            let end = (start + CHUNK_SIZE - 1).min(self.total_len.saturating_sub(1));
+            let http = self.http.clone();
+            let url = self.url.clone();
+            let ua = self.user_agent.clone();
+            let handle = self.runtime.spawn(async move {
+                fetch_range_async(&http, &url, ua.as_deref(), start, end)
+                    .await
+                    .map(|(bytes, _, _)| bytes)
+            });
+            self.in_flight.insert(target, handle);
+        }
     }
 
     fn ensure_chunk(&mut self, chunk_idx: u64) -> io::Result<&[u8]> {
-        if !self.chunks.contains_key(&chunk_idx) {
-            let start = chunk_idx * CHUNK_SIZE;
-            if start >= self.total_len {
-                return Ok(&[]);
-            }
-            let end = (start + CHUNK_SIZE - 1).min(self.total_len.saturating_sub(1));
-            let (bytes, _) = fetch_range(
-                &self.http,
-                &self.runtime,
-                &self.url,
-                self.user_agent.as_deref(),
-                start,
-                end,
-            )?;
+        let start = chunk_idx * CHUNK_SIZE;
+        if start >= self.total_len {
+            return Ok(&[]);
+        }
 
-            if self.chunk_order.len() >= MAX_CACHED_CHUNKS {
-                // Keep chunk 0 (container headers / moov atom) and evict oldest non-zero chunk
-                if let Some(evict_pos) = self.chunk_order.iter().position(|&idx| idx != 0) {
-                    let evicted = self.chunk_order.remove(evict_pos);
-                    self.chunks.remove(&evicted);
+        self.reap_finished_prefetches(chunk_idx);
+
+        if self.chunks.contains_key(&chunk_idx) {
+            self.schedule_prefetch(chunk_idx);
+            return Ok(self
+                .chunks
+                .get(&chunk_idx)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]));
+        }
+
+        if let Some(handle) = self.in_flight.remove(&chunk_idx) {
+            match self.runtime.block_on(handle) {
+                Ok(Ok(bytes)) => {
+                    self.insert_chunk(chunk_idx, bytes, chunk_idx);
+                    self.schedule_prefetch(chunk_idx);
+                    return Ok(self
+                        .chunks
+                        .get(&chunk_idx)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]));
+                }
+                Ok(Err(e)) if !is_retryable_range_error(&e) => {
+                    return Err(e);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Transient speculative prefetch failure: fall through to one fresh synchronous fetch.
                 }
             }
-            self.chunks.insert(chunk_idx, bytes);
-            self.chunk_order.push(chunk_idx);
         }
+
+        self.cancel_stale_prefetches(chunk_idx);
+        let end = (start + CHUNK_SIZE - 1).min(self.total_len.saturating_sub(1));
+        let (bytes, _, _) = self.runtime.block_on(fetch_range_with_retry(
+            self.http.clone(),
+            self.url.clone(),
+            self.user_agent.clone(),
+            start,
+            end,
+        ))?;
+
+        self.insert_chunk(chunk_idx, bytes, chunk_idx);
+        self.schedule_prefetch(chunk_idx);
 
         Ok(self
             .chunks
             .get(&chunk_idx)
             .map(|v| v.as_slice())
             .unwrap_or(&[]))
+    }
+}
+
+impl Drop for HttpRangeMediaSource {
+    fn drop(&mut self) {
+        for (_, handle) in self.in_flight.drain() {
+            handle.abort();
+        }
     }
 }
 
@@ -116,98 +243,118 @@ fn validate_range_status(status: u16, start: u64) -> io::Result<()> {
     )))
 }
 
-fn fetch_range(
-    http: &reqwest::Client,
-    runtime: &tokio::runtime::Handle,
+fn is_retryable_range_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return false;
+    }
+    let msg = err.to_string();
+    !(msg.contains("ignored Range header")
+        || msg.contains("exceeded requested range length")
+        || msg.contains("HTTP status 4"))
+}
+
+async fn fetch_range_with_retry(
+    http: reqwest::Client,
+    url: String,
+    user_agent: Option<String>,
+    start: u64,
+    end: u64,
+) -> io::Result<(Vec<u8>, Option<u64>, u16)> {
+    match fetch_range_async(&http, &url, user_agent.as_deref(), start, end).await {
+        Ok(ok) => Ok(ok),
+        Err(err) if is_retryable_range_error(&err) => {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            fetch_range_async(&http, &url, user_agent.as_deref(), start, end).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn fetch_range_async(
+    client: &reqwest::Client,
     url: &str,
     user_agent: Option<&str>,
     start: u64,
     end: u64,
-) -> io::Result<(Vec<u8>, Option<u64>)> {
+) -> io::Result<(Vec<u8>, Option<u64>, u16)> {
     let range_header = format!("bytes={start}-{end}");
-    let url = url.to_string();
-    let ua = user_agent.map(str::to_string);
-    let client = http.clone();
+    let mut req = client
+        .get(url)
+        .header(RANGE, range_header)
+        .header(ACCEPT_ENCODING, "identity")
+        .timeout(Duration::from_secs(12));
+    if let Some(ua_val) = user_agent {
+        req = req.header(USER_AGENT, ua_val);
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| io::Error::other(format!("HTTP range error: {e}")))?;
 
-    runtime.block_on(async move {
-        let mut req = client
-            .get(&url)
-            .header(RANGE, range_header)
-            .header(ACCEPT_ENCODING, "identity")
-            .timeout(std::time::Duration::from_secs(12));
-        if let Some(ua_val) = ua {
-            req = req.header(USER_AGENT, ua_val);
-        }
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| io::Error::other(format!("HTTP range error: {e}")))?;
+    let status = resp.status().as_u16();
+    validate_range_status(status, start)?;
 
-        let status = resp.status().as_u16();
-        validate_range_status(status, start)?;
+    let total_from_header = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit('/').next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .or_else(|| {
+            if status == 200 {
+                resp.content_length()
+            } else {
+                None
+            }
+        });
 
-        let total_from_header = resp
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.rsplit('/').next())
-            .and_then(|n| n.parse::<u64>().ok())
-            .or_else(|| {
-                if status == 200 {
-                    resp.content_length()
-                } else {
-                    None
+    let expected_len = (end.saturating_sub(start).saturating_add(1)) as usize;
+    let data = if status == 200 {
+        let mut buf = Vec::with_capacity(expected_len.min(CHUNK_SIZE as usize));
+        while buf.len() < expected_len {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = expected_len - buf.len();
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
                 }
-            });
-
-        let expected_len = (end.saturating_sub(start).saturating_add(1)) as usize;
-        let data = if status == 200 {
-            let mut buf = Vec::with_capacity(expected_len.min(CHUNK_SIZE as usize));
-            while buf.len() < expected_len {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let remaining = expected_len - buf.len();
-                        let take = chunk.len().min(remaining);
-                        buf.extend_from_slice(&chunk[..take]);
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        return Err(io::Error::other(format!("HTTP body error: {e}")));
-                    }
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(io::Error::other(format!("HTTP body error: {e}")));
                 }
             }
-            buf
-        } else {
-            if resp
-                .content_length()
-                .is_some_and(|len| len > expected_len as u64)
-            {
+        }
+        buf
+    } else {
+        if resp
+            .content_length()
+            .is_some_and(|len| len > expected_len as u64)
+        {
+            return Err(io::Error::other(format!(
+                "HTTP 206 body exceeded requested range length ({expected_len} bytes)"
+            )));
+        }
+        let initial_cap = resp
+            .content_length()
+            .map(|len| (len as usize).min(expected_len))
+            .unwrap_or_else(|| expected_len.min(64 * 1024));
+        let mut buf = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| io::Error::other(format!("HTTP body error: {e}")))?
+        {
+            if buf.len().saturating_add(chunk.len()) > expected_len {
                 return Err(io::Error::other(format!(
                     "HTTP 206 body exceeded requested range length ({expected_len} bytes)"
                 )));
             }
-            let initial_cap = resp
-                .content_length()
-                .map(|len| (len as usize).min(expected_len))
-                .unwrap_or_else(|| expected_len.min(64 * 1024));
-            let mut buf = Vec::with_capacity(initial_cap);
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| io::Error::other(format!("HTTP body error: {e}")))?
-            {
-                if buf.len().saturating_add(chunk.len()) > expected_len {
-                    return Err(io::Error::other(format!(
-                        "HTTP 206 body exceeded requested range length ({expected_len} bytes)"
-                    )));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            buf
-        };
+            buf.extend_from_slice(&chunk);
+        }
+        buf
+    };
 
-        Ok((data, total_from_header))
-    })
+    Ok((data, total_from_header, status))
 }
 
 impl Read for HttpRangeMediaSource {
@@ -665,5 +812,212 @@ mod tests {
             err.to_string().contains("exceeded requested range length"),
             "unexpected error message (streaming): {err}"
         );
+    }
+
+    #[test]
+    fn prefetches_next_chunks_in_background_for_zero_wait_boundary_reads() {
+        let rt = test_runtime();
+        let total = (CHUNK_SIZE as usize) * 3 + 4096;
+        let expected = Arc::new(synthetic_buffer(total));
+        let request_counts = Arc::new(std::sync::Mutex::new(HashMap::<usize, usize>::new()));
+        let req_counts_srv = Arc::clone(&request_counts);
+        let data_srv = Arc::clone(&expected);
+
+        let addr = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let data = Arc::clone(&data_srv);
+                    let counts = Arc::clone(&req_counts_srv);
+                    tokio::spawn(async move {
+                        let mut req_buf = Vec::with_capacity(1024);
+                        let mut chunk = [0u8; 512];
+                        loop {
+                            let n = match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 8192
+                            {
+                                break;
+                            }
+                        }
+                        let req_str = String::from_utf8_lossy(&req_buf);
+                        let mut range_bounds: Option<(usize, usize)> = None;
+                        for line in req_str.lines() {
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.trim().eq_ignore_ascii_case("range")
+                                && let Some(spec) = value.trim().strip_prefix("bytes=")
+                                && let Some((s, e)) = spec.split_once('-')
+                                && let (Ok(start), Ok(end)) =
+                                    (s.parse::<usize>(), e.parse::<usize>())
+                            {
+                                range_bounds = Some((start, end));
+                            }
+                        }
+                        let (start, end) = range_bounds.unwrap_or((0, data.len() - 1));
+                        let clamped_end = end.min(data.len() - 1);
+                        let chunk_idx = start / (CHUNK_SIZE as usize);
+                        *counts.lock().unwrap().entry(chunk_idx).or_insert(0) += 1;
+                        if chunk_idx > 0 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let slice = &data[start..=clamped_end];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            addr
+        });
+
+        let url = format!("http://{addr}/prefetch.webm");
+        let mut source =
+            HttpRangeMediaSource::open(url, 0, None, loopback_client(), rt.handle().clone())
+                .expect("open range source");
+
+        // Allow background prefetches for chunk 1 and chunk 2 to complete while chunk 0 "plays"
+        std::thread::sleep(Duration::from_millis(260));
+
+        let t0 = std::time::Instant::now();
+        source.seek(SeekFrom::Start(CHUNK_SIZE)).unwrap();
+        let mut b1 = [0u8; 32];
+        source.read_exact(&mut b1).unwrap();
+        source.seek(SeekFrom::Start(CHUNK_SIZE * 2)).unwrap();
+        let mut b2 = [0u8; 32];
+        source.read_exact(&mut b2).unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(
+            &b1[..],
+            &expected[CHUNK_SIZE as usize..CHUNK_SIZE as usize + 32]
+        );
+        assert_eq!(
+            &b2[..],
+            &expected[(CHUNK_SIZE * 2) as usize..(CHUNK_SIZE * 2) as usize + 32]
+        );
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "prefetched chunk boundary reads should hit RAM with near-zero wait, got {elapsed:?}"
+        );
+
+        let counts = request_counts.lock().unwrap();
+        assert_eq!(counts.get(&0), Some(&1));
+        assert_eq!(counts.get(&1), Some(&1));
+        assert_eq!(counts.get(&2), Some(&1));
+    }
+
+    #[test]
+    fn drop_aborts_in_flight_prefetch_tasks_cleanly() {
+        let rt = test_runtime();
+        let total = (CHUNK_SIZE as usize) * 3;
+        let payload = Arc::new(synthetic_buffer(CHUNK_SIZE as usize));
+        let payload_srv = Arc::clone(&payload);
+
+        let addr = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let body = Arc::clone(&payload_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("bytes=0-") {
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len() - 1,
+                                body.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&body).await;
+                            let _ = socket.shutdown().await;
+                        } else {
+                            // Stall prefetch connections indefinitely
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
+                    });
+                }
+            });
+            addr
+        });
+
+        let source = HttpRangeMediaSource::open(
+            format!("http://{addr}/slow-prefetch.webm"),
+            total as u64,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        )
+        .expect("open chunk 0");
+        assert!(!source.in_flight.is_empty());
+
+        let t0 = std::time::Instant::now();
+        drop(source);
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "dropping source must abort in-flight prefetch handles immediately"
+        );
+    }
+
+    #[test]
+    fn preserves_permission_denied_fast_fail_from_in_flight_prefetch() {
+        let rt = test_runtime();
+        let total = (CHUNK_SIZE as usize) * 2;
+        let payload = Arc::new(synthetic_buffer(CHUNK_SIZE as usize));
+        let payload_srv = Arc::clone(&payload);
+
+        let addr = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let body = Arc::clone(&payload_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("bytes=0-") {
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len() - 1,
+                                body.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&body).await;
+                        } else {
+                            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            addr
+        });
+
+        let mut source = HttpRangeMediaSource::open(
+            format!("http://{addr}/expiring.webm"),
+            total as u64,
+            None,
+            loopback_client(),
+            rt.handle().clone(),
+        )
+        .expect("open chunk 0");
+
+        source.seek(SeekFrom::Start(CHUNK_SIZE)).unwrap();
+        let mut buf = [0u8; 16];
+        let err = source.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("HTTP 403"));
     }
 }

@@ -269,6 +269,7 @@ describe('useAppStore', () => {
       availableUpdate: null,
       updateProgress: null,
       updateError: null,
+      dismissedUpdateVersion: null,
     });
 
     mockBragiApi.getConfig.mockResolvedValue(makeConfig());
@@ -1769,7 +1770,24 @@ describe('useAppStore', () => {
     resolveInstall();
     await installPromise;
 
-    // 4. Failed install surfaces error and clears progress
+    // 4. Dismissing update toast suppresses the current version until a newer version or manual recheck
+    useAppStore.setState({ updateStatus: 'available', availableUpdate: updateInfo });
+    useAppStore.getState().dismissUpdateToast();
+    expect(useAppStore.getState().dismissedUpdateVersion).toBe('0.2.0');
+
+    // Silent recheck for same version preserves dismissal
+    mockBragiApi.checkForUpdate.mockResolvedValueOnce(updateInfo);
+    await useAppStore.getState().checkForAppUpdate({ silent: true });
+    expect(useAppStore.getState().dismissedUpdateVersion).toBe('0.2.0');
+
+    // Silent check discovering a newer version clears dismissal
+    const newerUpdateInfo = { ...updateInfo, version: '0.2.1' };
+    mockBragiApi.checkForUpdate.mockResolvedValueOnce(newerUpdateInfo);
+    await useAppStore.getState().checkForAppUpdate({ silent: true });
+    expect(useAppStore.getState().dismissedUpdateVersion).toBeNull();
+    expect(useAppStore.getState().availableUpdate?.version).toBe('0.2.1');
+
+    // 5. Failed install surfaces error and clears progress
     useAppStore.setState({ updateStatus: 'available' });
     mockBragiApi.installUpdate.mockRejectedValueOnce(new Error('Checksum mismatch'));
     await useAppStore.getState().installAppUpdate();

@@ -19,6 +19,8 @@ describe('Sidebar', () => {
         avatar_url: null,
       },
       libraryData: null,
+      updateStatus: 'idle',
+      availableUpdate: null,
     });
   });
 
@@ -90,5 +92,21 @@ describe('Sidebar', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Late Night Coding/i }));
     expect(openCollection).toHaveBeenCalledWith('PL123456', 'playlist');
+  });
+
+  it('shows a neutral version badge on Settings when an app update is available', () => {
+    useAppStore.setState({
+      updateStatus: 'available',
+      availableUpdate: {
+        available: true,
+        current_version: '0.1.2',
+        version: '0.1.3',
+        notes: null,
+        pub_date: null,
+      },
+    });
+
+    render(<Sidebar />);
+    expect(screen.getByText('v0.1.3')).toBeTruthy();
   });
 });

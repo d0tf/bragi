@@ -214,11 +214,12 @@ fn load_resolved_track(app: &AppHandle, state: &SharedAppState, req: ResolvedTra
             );
         }
     } else if req.cache_enabled {
-        super::prefetch::spawn_background_cache_download(
+        super::prefetch::spawn_background_cache_download_delayed(
             state,
             req.track.video_id.clone(),
             req.chosen,
             req.quality_cfg,
+            Some((std::time::Duration::from_secs(4), req.generation)),
         );
     }
 
@@ -1403,11 +1404,12 @@ pub(super) async fn switch_audio_quality_internal(
                     },
                 );
                 if cache_enabled {
-                    super::prefetch::spawn_background_cache_download(
+                    super::prefetch::spawn_background_cache_download_delayed(
                         state,
                         track.video_id.clone(),
                         chosen,
                         q_cfg,
+                        Some((std::time::Duration::from_secs(4), next_generation)),
                     );
                 }
             }

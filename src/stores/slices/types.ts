@@ -156,9 +156,11 @@ export interface UpdaterSlice {
   availableUpdate: UpdateCheckResult | null;
   updateProgress: UpdateProgressEvent | null;
   updateError: string | null;
+  dismissedUpdateVersion: string | null;
 
   checkForAppUpdate: (opts?: { silent?: boolean }) => Promise<void>;
   installAppUpdate: () => Promise<void>;
+  dismissUpdateToast: () => void;
 }
 
 export type AppStore = NavigationSlice &

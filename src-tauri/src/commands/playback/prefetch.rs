@@ -33,15 +33,32 @@ pub(super) fn spawn_background_cache_download(
     stream: ResolvedAudioStream,
     quality_cfg: QualityChangerConfig,
 ) {
+    spawn_background_cache_download_delayed(state, video_id, stream, quality_cfg, None);
+}
+
+pub(super) fn spawn_background_cache_download_delayed(
+    state: &SharedAppState,
+    video_id: String,
+    stream: ResolvedAudioStream,
+    quality_cfg: QualityChangerConfig,
+    delay: Option<(std::time::Duration, u64)>,
+) {
     if stream.url.is_empty() {
         return;
     }
     let Some(guard) = state.audio_cache.try_begin_download(&video_id) else {
         return;
     };
+    let st = state.clone();
     let cache = state.audio_cache.clone();
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
+        if let Some((wait_dur, expected_generation)) = delay {
+            tokio::time::sleep(wait_dur).await;
+            if !st.is_playback_generation_current(expected_generation) {
+                return;
+            }
+        }
         cache
             .download_and_store(
                 video_id,

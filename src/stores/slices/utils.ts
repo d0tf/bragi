@@ -125,6 +125,8 @@ export const storeCoord = {
   shareToastTimer: null as ReturnType<typeof setTimeout> | null,
   zoomHudTimer: null as ReturnType<typeof setTimeout> | null,
   sponsorTimer: null as ReturnType<typeof setTimeout> | null,
+  updateCheckTimer: null as ReturnType<typeof setTimeout> | null,
+  updateCheckInterval: null as ReturnType<typeof setInterval> | null,
   collectionRequestSeq: 0,
   deepLinkRequestSeq: 0,
   lyricsRequestSeq: 0,

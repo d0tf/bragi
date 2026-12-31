@@ -26,6 +26,8 @@ export function Sidebar() {
   const setLibraryFilter = useAppStore((s) => s.setLibraryFilter);
   const openCollection = useAppStore((s) => s.openCollection);
   const setContextMenuTarget = useAppStore((s) => s.setContextMenuTarget);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const availableUpdate = useAppStore((s) => s.availableUpdate);
 
   const navRef = useRef<HTMLElement>(null);
   const indicatorRef = useRef<HTMLDivElement>(null);
@@ -70,6 +72,12 @@ export function Sidebar() {
   if (sidebarCollapsed) return null;
 
   const eqActive = Boolean(config?.equalizer.enabled && !config?.equalizer.bypass);
+  const settingsBadge =
+    updateStatus === 'available' && availableUpdate?.version
+      ? `v${availableUpdate.version}`
+      : updateStatus === 'downloading'
+        ? 'Updating'
+        : undefined;
   const likedCount = libraryData?.liked_tracks.length ?? 0;
   const playlists = libraryData?.playlists ?? [];
   const showQuickPlaylists = auth.is_logged_in && (likedCount > 0 || playlists.length > 0);
@@ -90,6 +98,7 @@ export function Sidebar() {
       id: 'settings',
       label: 'Settings',
       icon: <Settings size={18} strokeWidth={1.75} />,
+      badge: settingsBadge,
     },
   ];
 

@@ -135,7 +135,6 @@ impl SpscPcmRing {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn capacity(&self) -> usize {
         self.capacity
     }
@@ -429,6 +428,29 @@ mod tests {
         ));
         assert!(!should_abort_on_error(false, 15));
         assert!(should_abort_on_error(false, 16));
+    }
+
+    #[test]
+    fn pcm_refill_target_scales_with_output_sample_rate_and_respects_ring_cap() {
+        let cap = SpscPcmRing::new(MAX_PCM_BUFFER_SAMPLES).capacity();
+        assert_eq!(cap, 1_048_576);
+        assert_eq!(
+            loop_runner::pcm_refill_target_samples(44_100, cap),
+            44_100 * 2 * 4
+        );
+        assert_eq!(
+            loop_runner::pcm_refill_target_samples(48_000, cap),
+            48_000 * 2 * 4
+        );
+        assert_eq!(
+            loop_runner::pcm_refill_target_samples(96_000, cap),
+            96_000 * 2 * 4
+        );
+        // 192 kHz 4s stereo (1,536,000) is safely capped at 75% of ring capacity (786,432)
+        assert_eq!(
+            loop_runner::pcm_refill_target_samples(192_000, cap),
+            (cap / 4) * 3
+        );
     }
 
     #[test]
