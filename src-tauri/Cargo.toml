@@ -1,6 +1,6 @@
 [package]
 name = "bragi"
-version = "0.1.2"
+version = "0.1.3"
 description = "Bragi — Lightweight Rust + Tauri desktop YouTube Music client"
 authors = ["Bragi"]
 edition = "2024"
